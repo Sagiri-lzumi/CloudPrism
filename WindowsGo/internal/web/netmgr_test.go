@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -265,5 +266,58 @@ func TestGuardProxyAuthAndOpenRedirect(t *testing.T) {
 	u, _ := url.Parse("//evil.com/?token=secret-tok")
 	if loc := stripToken(u); loc != "/" {
 		t.Fatalf("stripToken 未拦住开放重定向: %q", loc)
+	}
+}
+
+// TestNetworkSnapshotJSONNeverNullSlices 回归防线：验证无论网卡是否启用、是否在线、
+// allowedHosts 是否为空，Snapshot 与 /api/net/* 返回的 JSON 均绝不出现 null 切片，
+// 防止前端模板读取 .length 时抛 TypeError 导致网络管理页空白。
+func TestNetworkSnapshotJSONNeverNullSlices(t *testing.T) {
+	srv, _, nm, _ := newTestNetEnv(t)
+	defer nm.Stop()
+
+	nm.ifaceScan = func() []sysIface {
+		return []sysIface{
+			{name: "WLAN", kind: "lan", ips: []string{"192.168.1.10"}},
+			{name: "WireGuard", kind: "vpn", ips: []string{"10.10.0.2"}},
+		}
+	}
+	// 保存一条离线网卡规则 + 默认关闭在线网卡，覆盖在线未监听与离线两类零切片场景
+	if err := nm.ApplyRules([]bind.NicRule{
+		{Iface: "wg-offline", Enabled: false, Port: 80},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := json.Marshal(nm.Snapshot(true, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	if strings.Contains(body, ":null") {
+		t.Fatalf("NetworkSnapshot JSON 不得包含 null 切片字段，实得：%s", body)
+	}
+	for _, want := range []string{`"allowedHosts":[]`, `"urls":[]`, `"baseUrls":[]`, `"ips":[]`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("JSON 缺少预期空数组 %s，实得：%s", want, body)
+		}
+	}
+
+	// 通过真实 HTTP 路由校验 /api/net/status 与 /api/net/refresh
+	mux := http.NewServeMux()
+	srv.registerAPI(mux)
+	handler := srv.guard.wrap(mux)
+	for _, path := range []string{"/api/net/status", "/api/net/refresh"} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Host = "127.0.0.1:7840"
+		req.RemoteAddr = "127.0.0.1:50000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s 期望 200，实得 %d: %s", path, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), ":null") {
+			t.Fatalf("%s 返回包含 null 字段：%s", path, rec.Body.String())
+		}
 	}
 }

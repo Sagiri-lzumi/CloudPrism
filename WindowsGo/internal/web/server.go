@@ -590,14 +590,14 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	// Network 域（单列「网络管理」：逐网卡开关 + 独立端口绑定 + 动态热重载）
 	mux.HandleFunc("/api/net/status", s.wrapErr(func(r *http.Request) (any, error) {
 		if s.netMgr == nil {
-			return NetworkSnapshot{}, nil
+			return NetworkSnapshot{AllowedHosts: []string{}, Interfaces: []NicState{}}, nil
 		}
 		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
 		return s.netMgr.Snapshot(isLocal, s.allowedHosts), nil
 	}))
 	mux.HandleFunc("/api/net/refresh", s.wrapErr(func(r *http.Request) (any, error) {
 		if s.netMgr == nil {
-			return NetworkSnapshot{}, nil
+			return NetworkSnapshot{AllowedHosts: []string{}, Interfaces: []NicState{}}, nil
 		}
 		s.netMgr.Reconcile()
 		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)

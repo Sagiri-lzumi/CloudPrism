@@ -35,6 +35,7 @@ const loading = ref(false)
 const busy = ref(false)
 const showToken = ref(false)
 const lastSyncText = ref('')
+const loadErr = ref('')
 // 每张网卡端口输入框的草稿值（输入期间不因 5 秒自动刷新而覆盖用户光标）
 const portDrafts = reactive<Record<string, string>>({})
 const dirtyPorts = reactive<Record<string, boolean>>({})
@@ -44,12 +45,53 @@ const AUTO_REFRESH_MS = 5000
 
 const canEdit = computed(() => snap.value.isLocal && ui.isLocal)
 
+const headerSub = computed(() =>
+  snap.value.activeCount > 0 ? `活跃监听 ${snap.value.activeCount} 项` : '仅本机访问',
+)
+
 const maskedToken = computed(() => {
   const t = snap.value.token
   if (!t) return '（尚未启用远端网卡）'
   if (showToken.value || t.length <= 8) return t
   return `${t.slice(0, 4)}••••••••••••${t.slice(-4)}`
 })
+
+/** 防御性归一化快照：确保全部切片字段均为数组，杜绝 null 引发模板渲染崩溃。 */
+function normalizeSnapshot(raw?: Partial<NetworkSnapshot> | null): NetworkSnapshot {
+  const src = raw ?? {}
+  const list = Array.isArray(src.interfaces) ? src.interfaces : []
+  return {
+    localUrl: typeof src.localUrl === 'string' ? src.localUrl : '',
+    localPort: typeof src.localPort === 'number' && src.localPort > 0 ? src.localPort : 7840,
+    token: typeof src.token === 'string' ? src.token : '',
+    activeCount: typeof src.activeCount === 'number' ? src.activeCount : 0,
+    legacyLan: !!src.legacyLan,
+    allowedHosts: Array.isArray(src.allowedHosts) ? src.allowedHosts : [],
+    isLocal: src.isLocal !== false,
+    interfaces: list.map((nic) => ({
+      iface: nic?.iface ?? '',
+      kind: nic?.kind === 'vpn' || nic?.kind === 'lan' || nic?.kind === 'virtual' ? nic.kind : 'lan',
+      online: !!nic?.online,
+      ips: Array.isArray(nic?.ips) ? nic.ips : [],
+      enabled: !!nic?.enabled,
+      port: typeof nic?.port === 'number' ? nic.port : 0,
+      activePort: typeof nic?.activePort === 'number' ? nic.activePort : 0,
+      listening: !!nic?.listening,
+      error: typeof nic?.error === 'string' ? nic.error : '',
+      urls: Array.isArray(nic?.urls) ? nic.urls : [],
+      baseUrls: Array.isArray(nic?.baseUrls) ? nic.baseUrls : [],
+    })),
+  }
+}
+
+function applySnapshot(raw?: Partial<NetworkSnapshot> | null) {
+  const next = normalizeSnapshot(raw)
+  snap.value = next
+  loadErr.value = ''
+  syncDrafts(next)
+  markSyncNow()
+  return next
+}
 
 function syncDrafts(next: NetworkSnapshot) {
   for (const nic of next.interfaces) {
@@ -70,11 +112,13 @@ async function fetchStatus(forceReconcile = false, silent = false) {
   if (!silent) loading.value = true
   try {
     const res = forceReconcile ? await Network.Refresh() : await Network.Status()
-    snap.value = res
-    syncDrafts(res)
-    markSyncNow()
+    applySnapshot(res)
   } catch (e) {
-    if (!silent) showError('刷新网络状态失败：' + unwrap(e).message)
+    const msg = unwrap(e).message
+    if (!silent) {
+      loadErr.value = msg
+      showError('刷新网络状态失败：' + msg)
+    }
   } finally {
     if (!silent) loading.value = false
   }
@@ -98,8 +142,12 @@ function buildRules(override?: {iface: string; enabled?: boolean; port?: number}
 }
 
 function parsePortInput(iface: string): number | null {
-  const raw = (portDrafts[iface] ?? '').trim()
+  const raw = String(portDrafts[iface] ?? '').trim()
   if (!raw) return 0 // 空 = 跟随本机主端口
+  if (!/^\d+$/.test(raw)) {
+    showWarning('端口必须是 1 ~ 65535 之间的整数（留空表示跟随主端口）')
+    return null
+  }
   const n = Number(raw)
   if (!Number.isInteger(n) || n < 1 || n > 65535) {
     showWarning('端口必须是 1 ~ 65535 之间的整数（留空表示跟随主端口）')
@@ -114,11 +162,9 @@ async function onToggleNic(nic: NicState, on: boolean) {
   if (port === null) return
   busy.value = true
   try {
-    const res = await Network.Apply(buildRules({iface: nic.iface, enabled: on, port}))
+    const raw = await Network.Apply(buildRules({iface: nic.iface, enabled: on, port}))
     dirtyPorts[nic.iface] = false
-    snap.value = res
-    syncDrafts(res)
-    markSyncNow()
+    const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
     if (on && updated?.error) {
       showError(`${nic.iface} 监听失败：${updated.error}`)
@@ -146,11 +192,9 @@ async function onApplyPort(nic: NicState, presetPort?: number) {
   if (port === null) return
   busy.value = true
   try {
-    const res = await Network.Apply(buildRules({iface: nic.iface, port}))
+    const raw = await Network.Apply(buildRules({iface: nic.iface, port}))
     dirtyPorts[nic.iface] = false
-    snap.value = res
-    syncDrafts(res)
-    markSyncNow()
+    const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
     if (updated?.error) {
       showError(`${nic.iface} 端口绑定失败：${updated.error}`)
@@ -170,12 +214,10 @@ async function onRemoveOffline(nic: NicState) {
   if (!canEdit.value || busy.value) return
   busy.value = true
   try {
-    const res = await Network.RemoveRule(nic.iface)
+    const raw = await Network.RemoveRule(nic.iface)
     delete dirtyPorts[nic.iface]
     delete portDrafts[nic.iface]
-    snap.value = res
-    syncDrafts(res)
-    markSyncNow()
+    applySnapshot(raw)
     showInfo(`已移除离线规则：${nic.iface}`)
   } catch (e) {
     showError('移除失败：' + unwrap(e).message)
@@ -185,7 +227,7 @@ async function onRemoveOffline(nic: NicState) {
 }
 
 async function onRotateToken() {
-  if (busy.value) return
+  if (!canEdit.value || busy.value) return
   busy.value = true
   try {
     await Network.RotateToken()
@@ -211,7 +253,7 @@ function kindLabel(k: NicState['kind']): string {
 }
 
 onMounted(() => {
-  void fetchStatus(true, false)
+  void fetchStatus(ui.isLocal, false)
   refreshTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return
     void fetchStatus(false, true)
@@ -228,15 +270,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="net-page">
-    <PageHeader
-      title="网络管理"
-      subtitle="按网卡独立控制访问权限与绑定端口（动态热生效，本机 127.0.0.1 始终可用）"
-    >
+    <PageHeader title="网络管理" icon="globe" :sub="headerSub">
       <template #actions>
         <span v-if="lastSyncText" class="sync-stamp" title="每 5 秒自动检测网卡上下线与 IP 变化">
           动态同步 {{ lastSyncText }}
         </span>
-        <Button icon="update" :disabled="loading || busy" @click="fetchStatus(true, false)">
+        <Button icon="update" :disabled="loading || busy" @click="fetchStatus(canEdit, false)">
           立即刷新
         </Button>
       </template>
@@ -244,6 +283,10 @@ onBeforeUnmount(() => {
 
     <div class="net-scroll">
       <div class="net-col">
+        <div v-if="loadErr" class="err-box">
+          加载网络状态失败：{{ loadErr }}（请点击右上角「立即刷新」重试）
+        </div>
+
         <!-- 本机常驻回环 -->
         <div class="group-title">本机常驻入口（始终允许）</div>
         <div class="net-card local-card">
@@ -285,7 +328,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="!snap.interfaces.length" class="net-card empty-card">
-          暂未检测到可用非回环网卡，请检查网络连接或点击右上角「立即刷新」。
+          {{ loading ? '正在扫描本机网卡…' : '暂未检测到可用非回环网卡，请检查网络连接或点击右上角「立即刷新」。' }}
         </div>
 
         <div
@@ -326,9 +369,9 @@ onBeforeUnmount(() => {
                 移除
               </Button>
               <Switch
-                :checked="nic.enabled"
+                :model-value="nic.enabled"
                 :disabled="!canEdit || busy"
-                @change="(v: boolean) => onToggleNic(nic, v)"
+                @update:model-value="(v: boolean) => onToggleNic(nic, v)"
               />
             </div>
           </div>
@@ -338,9 +381,9 @@ onBeforeUnmount(() => {
             <span class="port-label">释放端口</span>
             <input
               v-model="portDrafts[nic.iface]"
-              type="number"
-              min="1"
-              max="65535"
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
               class="port-input"
               :placeholder="`默认 ${snap.localPort}`"
               :disabled="!canEdit || busy"
@@ -393,15 +436,17 @@ onBeforeUnmount(() => {
           <div class="card-head">
             <div class="nic-title-wrap">
               <span class="nic-icon"><Icon name="lock" :size="17" /></span>
-              <div>
+              <div class="nic-meta">
                 <div class="nic-name">全局访问令牌</div>
                 <div class="nic-sub">
                   非本机设备首次访问需凭此令牌认证（种 HttpOnly Cookie）；重置后所有旧设备立即失效
                 </div>
               </div>
             </div>
+          </div>
+          <div class="port-row token-row">
+            <code class="addr-pill token-pill selectable" dir="ltr">{{ maskedToken }}</code>
             <div class="head-right token-acts">
-              <code class="addr-pill" dir="ltr">{{ maskedToken }}</code>
               <Button
                 :icon="showToken ? 'hide' : 'eye'"
                 iconOnly
@@ -416,7 +461,9 @@ onBeforeUnmount(() => {
               >
                 复制
               </Button>
-              <Button icon="update" :disabled="busy" @click="onRotateToken">重置令牌</Button>
+              <Button v-if="canEdit" icon="update" :disabled="busy" @click="onRotateToken">
+                重置令牌
+              </Button>
             </div>
           </div>
         </div>
@@ -526,7 +573,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 12px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 280px;
 }
 
 .nic-icon {
@@ -693,6 +740,15 @@ onBeforeUnmount(() => {
   font-size: 0.857rem;
   font-weight: 500;
   color: var(--text);
+  word-break: break-all;
+}
+
+.token-row {
+  justify-content: space-between;
+}
+
+.token-pill {
+  max-width: 100%;
   word-break: break-all;
 }
 

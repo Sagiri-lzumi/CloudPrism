@@ -455,13 +455,15 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 		seenIface[ifc.name] = true
 		r := rulesCopy[ifc.name]
 		st := NicState{
-			Iface:   ifc.name,
-			Kind:    ifc.kind,
-			Online:  true,
-			IPs:     ifc.ips,
-			Enabled: r.Enabled,
-			Port:    r.Port,
-			Error:   errCopy[ifc.name],
+			Iface:    ifc.name,
+			Kind:     ifc.kind,
+			Online:   true,
+			IPs:      nonNilStrings(ifc.ips),
+			Enabled:  r.Enabled,
+			Port:     r.Port,
+			Error:    errCopy[ifc.name],
+			URLs:     []string{},
+			BaseURLs: []string{},
 		}
 		if bs := bindByIface[ifc.name]; len(bs) > 0 {
 			st.Listening = true
@@ -495,13 +497,15 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 			continue
 		}
 		list = append(list, NicState{
-			Iface:   name,
-			Kind:    classifyIface(name),
-			Online:  false,
-			IPs:     []string{},
-			Enabled: r.Enabled,
-			Port:    r.Port,
-			Error:   errCopy[name],
+			Iface:    name,
+			Kind:     classifyIface(name),
+			Online:   false,
+			IPs:      []string{},
+			Enabled:  r.Enabled,
+			Port:     r.Port,
+			Error:    errCopy[name],
+			URLs:     []string{},
+			BaseURLs: []string{},
 		})
 	}
 
@@ -536,10 +540,21 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 		Token:        tok,
 		ActiveCount:  activeCount,
 		LegacyLan:    m.srv.LanActive(),
-		AllowedHosts: allowedHosts,
+		AllowedHosts: nonNilStrings(allowedHosts),
 		IsLocal:      isLocal,
 		Interfaces:   list,
 	}
+}
+
+// nonNilStrings 将 nil 字符串切片归一为空切片 []string{}，
+// 防止 Go encoding/json 输出 null 导致前端访问 .length 抛出渲染异常。
+func nonNilStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 // formatOriginURL 拼装干净的 HTTP 根地址：80 端口省略 ":80"（如 http://10.0.0.2）。
