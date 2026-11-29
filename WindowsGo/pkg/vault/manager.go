@@ -135,6 +135,10 @@ func (m *Manager) downloadMarker(ctx context.Context, vaultPath string) ([]byte,
 		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrIsDir) {
 			return nil, ErrNoVault
 		}
+		// WebDAV 的 HEAD 404 按约定返回 ErrBackend，需通过 Exists 区分「无密库」与真实后端故障
+		if exists, exErr := m.backend.Exists(ctx, p); exErr == nil && !exists {
+			return nil, ErrNoVault
+		}
 		return nil, err
 	}
 	if size <= 0 {

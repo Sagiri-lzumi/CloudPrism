@@ -44,10 +44,11 @@ func (s *State) RequestStats(ctx context.Context) {
 		total, files, err := walkStats(statsCtx, backend, rootPath)
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.statsRunning = false
 		if seq != s.statsSeq {
-			return // 期间锁库/切库：作废在飞结果
+			// 期间已锁库或发起新一轮统计：直接作废，绝不可清掉新轮次的 statsRunning
+			return
 		}
+		s.statsRunning = false
 		s.statsCancel = nil
 		if err != nil {
 			s.statsFailed = true
@@ -73,7 +74,11 @@ func walkStats(ctx context.Context, backend storage.Backend, root string) (total
 		stack = stack[:len(stack)-1]
 		entries, listErr := backend.ListDir(ctx, cur)
 		if listErr != nil {
-			continue // 单目录失败不拖累整体（远端目录被删等瞬态）
+			// 根目录都列不出说明后端异常/鉴权失败，应向上报错而非静默显示 0 字节
+			if cur == root {
+				return 0, 0, listErr
+			}
+			continue // 单个子目录瞬态缺失不拖累整体
 		}
 		for _, e := range entries {
 			if e.IsDir {

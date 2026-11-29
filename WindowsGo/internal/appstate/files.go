@@ -29,6 +29,52 @@ type FileEntry struct {
 	Remote  string `json:"remote"`
 }
 
+// cleanSubPath 清洗并校验密库内相对路径（空串合法，代表根）：
+// 拒绝反斜杠、控制字符、驱动器盘符冒号以及 "." / ".." 穿越段，防止逃出当前密库根。
+func cleanSubPath(p string) (string, error) {
+	raw := strings.TrimSpace(p)
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return "", errors.New("路径不得包含反斜杠")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("路径包含非法控制字符")
+		}
+	}
+	trimmed := strings.Trim(raw, "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	parts := strings.Split(trimmed, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." || strings.ContainsRune(seg, ':') {
+			return "", errors.New("路径包含非法段（禁止 . / .. 或盘符）")
+		}
+		out = append(out, seg)
+	}
+	return strings.Join(out, "/"), nil
+}
+
+// isReservedVaultEntry 判断路径是否命中系统内部元数据文件（密库 Marker 或同步索引），
+// 禁止经文件重命名/删除接口破坏密库完整性。
+func isReservedVaultEntry(remote string) bool {
+	if remote == "" {
+		return false
+	}
+	base := remote
+	if i := strings.LastIndex(remote, "/"); i >= 0 {
+		base = remote[i+1:]
+	}
+	return base == protocol.VaultMarkerName || base == protocol.SyncIndexName
+}
+
 // ListDir 列出目录条目：过滤系统内部文件（密库 Marker 与同步索引），
 // 解密展示名并按「目录在前、展示名升序」排序（对照 dir_tree_model.py
 // 的过滤与排序规则）。remote 为空串表示密库根目录。
@@ -37,13 +83,17 @@ func (s *State) ListDir(ctx context.Context, remote string) ([]FileEntry, error)
 	if err != nil {
 		return nil, err
 	}
+	cleanRemote, err := cleanSubPath(remote)
+	if err != nil {
+		return nil, err
+	}
 	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
 	defer cancel()
 
 	// 子目录密库：UI 传入的 remote 以密库根为基准，拼上 vault 前缀
 	full := conn.vaultPath
-	if remote != "" {
-		full = joinRemote(conn.vaultPath, trimSlash(remote))
+	if cleanRemote != "" {
+		full = joinRemote(conn.vaultPath, cleanRemote)
 	}
 
 	entries, err := conn.backend.ListDir(opCtx, full)
@@ -59,7 +109,7 @@ func (s *State) ListDir(ctx context.Context, remote string) ([]FileEntry, error)
 			Name:   e.Name,
 			IsDir:  e.IsDir,
 			Size:   e.Size, // 密文大小（与 Python 端展示一致）
-			Remote: joinRemote(trimSlash(remote), e.Name),
+			Remote: joinRemote(cleanRemote, e.Name),
 		}
 		if e.IsDir {
 			fe.Display = s.decryptName(conn, e.Name)
@@ -142,15 +192,21 @@ func (s *State) NewFolder(ctx context.Context, parentRemote, displayName string)
 	if err != nil {
 		return err
 	}
+	cleanParent, err := cleanSubPath(parentRemote)
+	if err != nil {
+		return err
+	}
 	displayName = trimSpace(displayName)
-	if displayName == "" || strings.ContainsAny(displayName, "/\\") {
-		return errors.New("文件夹名不能为空或包含路径分隔符")
+	if displayName == "" || displayName == "." || displayName == ".." ||
+		strings.ContainsAny(displayName, "/\\") ||
+		displayName == protocol.VaultMarkerName || displayName == protocol.SyncIndexName {
+		return errors.New("文件夹名非法或包含路径分隔符")
 	}
 	enc, err := s.encryptName(conn, displayName, false)
 	if err != nil {
 		return err
 	}
-	remote := joinRemote(trimSlash(parentRemote), enc)
+	remote := joinRemote(cleanParent, enc)
 	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
 	defer cancel()
 	if err := conn.backend.Mkdir(opCtx, joinRemote(conn.vaultPath, remote)); err != nil {
@@ -165,32 +221,41 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	if err != nil {
 		return err
 	}
-	newDisplay = trimSpace(newDisplay)
-	if newDisplay == "" || strings.ContainsAny(newDisplay, "/\\") {
-		return errors.New("名称不能为空或包含路径分隔符")
+	cleanRemote, err := cleanSubPath(remote)
+	if err != nil || cleanRemote == "" {
+		return errors.New("目标路径非法")
 	}
-	isFile := strings.HasSuffix(remote, protocol.FileExtension)
+	if isReservedVaultEntry(cleanRemote) {
+		return errors.New("禁止重命名密库系统文件")
+	}
+	newDisplay = trimSpace(newDisplay)
+	if newDisplay == "" || newDisplay == "." || newDisplay == ".." ||
+		strings.ContainsAny(newDisplay, "/\\") ||
+		newDisplay == protocol.VaultMarkerName || newDisplay == protocol.SyncIndexName {
+		return errors.New("名称非法或包含路径分隔符")
+	}
+	isFile := strings.HasSuffix(cleanRemote, protocol.FileExtension)
 	enc, err := s.encryptName(conn, newDisplay, isFile)
 	if err != nil {
 		return err
 	}
 	dir := ""
-	if idx := strings.LastIndex(remote, "/"); idx >= 0 {
-		dir = remote[:idx]
+	if idx := strings.LastIndex(cleanRemote, "/"); idx >= 0 {
+		dir = cleanRemote[:idx]
 	}
 	dest := joinRemote(dir, enc)
-	if dest == remote {
+	if dest == cleanRemote {
 		return nil // 名字未变
 	}
 	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
 	defer cancel()
-	oldFull := joinRemote(conn.vaultPath, remote)
+	oldFull := joinRemote(conn.vaultPath, cleanRemote)
 	newFull := joinRemote(conn.vaultPath, dest)
 	if err := conn.backend.Rename(opCtx, oldFull, newFull); err != nil {
 		return err
 	}
-	// 旧名已不存在、新名可能是覆盖目标：两边的派生缓存都要丢
-	invalidateCaches(conn, oldFull, newFull)
+	// 旧名已不存在、新名可能是覆盖目标；目录改名同时需要前缀级作废全部子路径缓存与流令牌
+	invalidateCachesPrefix(conn, oldFull, newFull)
 	return nil
 }
 
@@ -218,9 +283,17 @@ func (s *State) DeleteRemotes(ctx context.Context, remotes []string) (int, error
 	// 即可同时完成去重（child == parent）与包含判定（child 以 parent+"/" 开头）。
 	cleaned := make([]string, 0, len(remotes))
 	for _, r := range remotes {
-		if r = trimSlash(r); r != "" {
-			cleaned = append(cleaned, r)
+		cr, cerr := cleanSubPath(r)
+		if cerr != nil {
+			return 0, cerr
 		}
+		if cr == "" {
+			continue
+		}
+		if isReservedVaultEntry(cr) {
+			return 0, errors.New("禁止删除密库系统文件")
+		}
+		cleaned = append(cleaned, cr)
 	}
 	sort.Strings(cleaned)
 	roots := cleaned[:0]
@@ -284,7 +357,7 @@ func deleteRemoteFull(ctx context.Context, conn *connState, full string, onItem 
 	if err := conn.backend.Delete(ctx, full); err != nil {
 		return err
 	}
-	invalidateCaches(conn, full)
+	invalidateCachesPrefix(conn, full)
 	onItemDone(onItem)
 	return nil
 }
@@ -348,16 +421,20 @@ func (s *State) ExportRemote(ctx context.Context, remote, localDir string) (stri
 	if err != nil {
 		return "", err
 	}
+	cleanRemote, err := cleanSubPath(remote)
+	if err != nil || cleanRemote == "" {
+		return "", errors.New("目标路径非法")
+	}
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		return "", err
 	}
-	name := filepath.Base(remote)
+	name := filepath.Base(cleanRemote)
 	name = strings.TrimSuffix(name, protocol.FileExtension)
 	display := sanitizeLocalSegment(s.decryptName(conn, name))
 	dest := uniqueLocalPath(filepath.Join(localDir, display))
 	opts := s.cfg.Queue.Options()
 	dec := &pipeline.Decryptor{Sess: conn.sess, Backend: conn.backend, Workers: opts.MaxWorkers}
-	err = dec.DownloadAndDecrypt(ctx, joinRemote(conn.vaultPath, trimSlash(remote)), dest, nil)
+	err = dec.DownloadAndDecrypt(ctx, joinRemote(conn.vaultPath, cleanRemote), dest, nil)
 	return dest, err
 }
 
@@ -386,13 +463,17 @@ func (s *State) ThumbURL(ctx context.Context, remote string) (string, error) {
 	if conn.proxy == nil {
 		return "", errors.New("流式服务不可用（代理未启动）")
 	}
+	cleanRemote, err := cleanSubPath(remote)
+	if err != nil || cleanRemote == "" {
+		return "", errors.New("目标路径非法")
+	}
 	// 缓存键与注册键都用完整密文路径（含密库前缀），避免不同密库同名冲突
-	full := joinRemote(conn.vaultPath, trimSlash(remote))
+	full := joinRemote(conn.vaultPath, cleanRemote)
 	payload, err := thumb.Fetch(ctx, conn.sess, conn.backend, full, conn.cache)
 	if err != nil {
 		return "", err
 	}
-	entry, err := conn.proxy.RegisterThumb(full, filepath.Base(remote), payload, "image/jpeg")
+	entry, err := conn.proxy.RegisterThumb(full, filepath.Base(cleanRemote), payload, "image/jpeg")
 	if err != nil {
 		return "", err
 	}
@@ -410,7 +491,11 @@ func (s *State) MediaURL(ctx context.Context, remote, displayName string) (strin
 	if conn.proxy == nil {
 		return "", errors.New("流式服务不可用（代理未启动）")
 	}
-	full := joinRemote(conn.vaultPath, trimSlash(remote))
+	cleanRemote, err := cleanSubPath(remote)
+	if err != nil || cleanRemote == "" {
+		return "", errors.New("目标路径非法")
+	}
+	full := joinRemote(conn.vaultPath, cleanRemote)
 	entry, err := conn.proxy.RegisterStream(ctx, full, displayName)
 	if err != nil {
 		return "", err
@@ -429,7 +514,11 @@ func (s *State) DownloadURL(ctx context.Context, remote, displayName string) (st
 	if conn.proxy == nil {
 		return "", errors.New("流式服务不可用（代理未启动）")
 	}
-	full := joinRemote(conn.vaultPath, trimSlash(remote))
+	cleanRemote, err := cleanSubPath(remote)
+	if err != nil || cleanRemote == "" {
+		return "", errors.New("目标路径非法")
+	}
+	full := joinRemote(conn.vaultPath, cleanRemote)
 	entry, err := conn.proxy.RegisterDownload(ctx, full, displayName)
 	if err != nil {
 		return "", err

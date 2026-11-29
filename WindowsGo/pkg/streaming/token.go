@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -254,6 +255,26 @@ func (r *Registry) RevokePath(path string) {
 		delete(r.byKey, key)
 		if e, ok := r.byToken[tok]; ok {
 			delete(r.byToken, tok)
+			e.dispose()
+		}
+	}
+}
+
+// RevokePrefix 吊销指定路径及其全部子路径（prefix+"/"）上的全部流/缩略图/下载令牌，
+// 用于目录重命名或删除后清除子项的陈旧句柄与派生密钥。
+func (r *Registry) RevokePrefix(prefix string) {
+	norm := strings.Trim(prefix, "/")
+	if norm == "" {
+		return
+	}
+	sub := norm + "/"
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for tok, e := range r.byToken {
+		p := strings.Trim(e.RemotePath, "/")
+		if p == norm || strings.HasPrefix(p, sub) {
+			delete(r.byToken, tok)
+			delete(r.byKey, tokenKey(e.Kind, e.RemotePath))
 			e.dispose()
 		}
 	}

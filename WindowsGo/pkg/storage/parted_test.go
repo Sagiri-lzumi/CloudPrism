@@ -434,3 +434,27 @@ func TestPartedRejectsBadRange(t *testing.T) {
 		t.Errorf("负起点应返回 ErrRange，实得 %v", err)
 	}
 }
+
+// TestPartedListDirHidesResidualParts 回归防线：当同名普通文件与旧 .part-N 残卷共存，
+// 即使目录内不存在其它分卷文件（len(order)==0），ListDir 也必须彻底隐藏 .part-N 残卷。
+func TestPartedListDirHidesResidualParts(t *testing.T) {
+	ctx := context.Background()
+	inner, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.UploadChunked(ctx, writeTempSource(t, []byte("plain")), "doc.cpenc", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.UploadChunked(ctx, writeTempSource(t, []byte("stale-part")), "doc.cpenc.part-1", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	p := NewParted(inner, testPartSize)
+	entries, err := p.ListDir(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name != "doc.cpenc" {
+		t.Fatalf("应仅返回普通对象 doc.cpenc 并隐藏残卷 .part-1，实得 %+v", entries)
+	}
+}

@@ -167,27 +167,34 @@ func (p *Parted) ListDir(ctx context.Context, path string) ([]Entry, error) {
 
 	sizes := make(map[string]int64)
 	order := make([]string, 0, 4)
+	hasPart := false
 	for _, e := range entries {
 		if e.IsDir {
 			continue
 		}
 		base, ok := partLogicalOf(e.Name)
-		if !ok || plain[base] {
+		if !ok {
 			continue
+		}
+		hasPart = true
+		if plain[base] {
+			continue // 已存在同名普通对象：残卷不参与聚合，稍后统一滤除
 		}
 		if _, seen := sizes[base]; !seen {
 			order = append(order, base)
 		}
 		sizes[base] += e.Size
 	}
-	if len(order) == 0 {
+	// 仅当目录里完全没有任何 .part-N 对象时才早退；即使 len(order)==0，只要存在与普通对象
+	// 同名的残留 .part-N，仍须进入过滤循环把残卷隐藏，防止泄漏给用户。
+	if !hasPart {
 		return entries, nil
 	}
 
 	out := make([]Entry, 0, len(entries)-len(order))
 	for _, e := range entries {
-		if base, ok := partLogicalOf(e.Name); ok && !e.IsDir && !plain[base] {
-			continue // 分卷对象不在列表里单独出现
+		if _, ok := partLogicalOf(e.Name); ok && !e.IsDir {
+			continue // 所有分卷对象（含同名普通文件旁的残卷）均不在列表里单独出现
 		}
 		out = append(out, e)
 	}

@@ -3,6 +3,7 @@ package appstate
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,6 +88,12 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 	backend = storage.NewParted(backend, int64(s.chunkBytes()))
 
 	// 真实网络往返都要兜超时：backend 实现接受 ctx，统一截断。
+	vaultPath, err := cleanSubPath(req.VaultPath)
+	if err != nil {
+		return OpenVaultResult{}, fmt.Errorf("密库路径非法: %w", err)
+	}
+	req.VaultPath = vaultPath
+
 	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
 	defer cancel()
 
@@ -150,10 +157,13 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 	return OpenVaultResult{Code: code}, nil
 }
 
-// applyConnection 装载连接上下文：先锁旧连接，再装配队列/代理/缓存/
+// applyConnection 装载连接上下文：在 connOpMu 保护下先锁旧连接，再装配队列/代理/缓存/
 // 同步引擎，最后探测续传记录。返回错误时连接不生效。
 func (s *State) applyConnection(conn *connState) error {
-	s.LockVault() // 切换连接前先彻底清场（幂等：未连接时为空操作）
+	s.connOpMu.Lock()
+	defer s.connOpMu.Unlock()
+
+	s.lockVaultLocked() // 切换连接前先彻底清场（幂等：未连接时为空操作）
 
 	// 传输队列绑定：注入密库元信息盐，上传加密复用命中密钥缓存
 	s.cfg.Queue.Bind(conn.sess, conn.backend, conn.meta.Salt)
@@ -237,6 +247,13 @@ func (s *State) rememberCurrentVault(conn *connState, webdavUser string) {
 // 命名避开 Lock：State 同时持有 mu，业务方法叫 Lock 极易与
 // sync.Mutex 惯用名混淆（误读为单纯取锁）。
 func (s *State) LockVault() {
+	s.connOpMu.Lock()
+	defer s.connOpMu.Unlock()
+	s.lockVaultLocked()
+}
+
+// lockVaultLocked 在持有 connOpMu 的前提下执行完整锁库清场。
+func (s *State) lockVaultLocked() {
 	s.mu.Lock()
 	conn := s.conn
 	s.conn = nil
@@ -251,9 +268,10 @@ func (s *State) LockVault() {
 	s.statsTotal = 0
 	s.statsFiles = 0
 	s.statsFailed = false
+	s.syncSeq++
 	s.syncRun = syncState{} // 同步状态复位
 	if s.syncCancel != nil {
-		s.syncCancel() // 中断在飞同步批次（goroutine 内部检查 ctx）
+		s.syncCancel() // 中断在飞同步批次（goroutine 内部检查 ctx 与 syncSeq）
 		s.syncCancel = nil
 	}
 	s.autoLockMin = 0
@@ -267,15 +285,21 @@ func (s *State) LockVault() {
 		return
 	}
 
-	// 先持久化未完成任务（续传记录），再回收所有未落为续传的暂存上传文件，最后清空队列：
-	// Queue.Clear() 不触发 OnTaskFinished，必须在此主动回收暂存明文防泄漏。
+	// 顺序红线：
+	//  1. 先按明确归属 conn 持久化未完成任务（续传记录）；
+	//  2. 记录全部暂存上传路径后先调 Queue.Clear() 取消/停止在飞 worker（避免边读边删）；
+	//  3. 最后统一回收暂存上传明文文件，防泄漏。
 	s.persistPendingFor(conn)
+	var stagedPaths []string
 	for _, t := range s.cfg.Queue.AllTasks() {
 		if t.Direction == transfer.DirUpload {
-			reapStagedUpload(t.LocalPath)
+			stagedPaths = append(stagedPaths, t.LocalPath)
 		}
 	}
 	s.cfg.Queue.Clear()
+	for _, p := range stagedPaths {
+		reapStagedUpload(p)
+	}
 
 	if conn.proxy != nil {
 		_ = conn.proxy.Close()
@@ -340,6 +364,10 @@ func (s *State) ConnectOtherVault(ctx context.Context, vaultPath, masterPassword
 		}
 		defer release()
 	}
+	vaultPath, verr := cleanSubPath(vaultPath)
+	if verr != nil {
+		return fmt.Errorf("密库路径非法: %w", verr)
+	}
 	conn, err := s.requireConn()
 	if err != nil {
 		return err
@@ -375,12 +403,19 @@ func (s *State) ConnectOtherVault(ctx context.Context, vaultPath, masterPassword
 	return nil
 }
 
-// webdavUserOf 从最近记录取 WebDAV 账号（改连其他密库时保留账号栏位）。
+// webdavUserOf 从最近记录取与当前地址精确匹配的 WebDAV 账号（改连其他密库时保留账号栏位）。
 func (s *State) webdavUserOf(backend storage.Backend) string {
-	if _, _, kind := storage.Describe(backend); kind != "webdav" {
+	_, addr, kind := storage.Describe(backend)
+	if kind != "webdav" {
 		return ""
 	}
 	for _, r := range s.RecentVaults() {
+		if bt, _ := r["backend_type"].(string); bt != "webdav" {
+			continue
+		}
+		if p, _ := r["path"].(string); p != addr {
+			continue
+		}
 		if str, _ := r["webdav_user"].(string); str != "" {
 			return str
 		}
@@ -433,19 +468,24 @@ func (s *State) persistPending() {
 
 // persistPendingFor 把队列未完成任务快照按归属密库落盘（锁库时 conn 已从 s.conn 摘出，
 // 故显式传 conn 以保留 vault_scope 归属并执行 Store.Sync 确保重启不丢）。
+// 当 conn == nil（已锁库或锁态清队列）时直接跳过，严禁覆盖清空其他密库的续传记录。
 func (s *State) persistPendingFor(conn *connState) {
+	if conn == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	scope := vaultScopeKey(conn)
+	if scope == "" {
+		return
+	}
 	// 保留其他密库的续传记录，仅替换当前密库的未完成条目
 	var records []map[string]any
-	if scope != "" {
-		for _, rec := range s.pendingRecords() {
-			rs := strOf(rec["vault_scope"])
-			if rs != "" && rs != scope {
-				records = append(records, rec)
-			}
+	for _, rec := range s.pendingRecords() {
+		rs := strOf(rec["vault_scope"])
+		if rs != "" && rs != scope {
+			records = append(records, rec)
 		}
 	}
 	for _, t := range s.cfg.Queue.UnfinishedTasks() {

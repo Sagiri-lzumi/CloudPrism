@@ -4,14 +4,22 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/paths"
 )
 
 // TestIsStagedUploadPath 钉住「哪些本地路径属于浏览器上传暂存」的判据。
 //
 // 判据错一边都会出事：漏判 → 暂存明文永久留在 data/tmp；误判 → 删掉用户的
-// 真实文件（下载落盘结果 / 本地上传的原件）。两条都要覆盖。
+// 真实文件（包含恰好命名为 cp-upload-* 的用户目录）。两条都要覆盖。
 func TestIsStagedUploadPath(t *testing.T) {
-	tmp := t.TempDir()
+	dataDir := t.TempDir()
+	t.Setenv("CLOUDPRISM_DATA_DIR", dataDir)
+	tmp, ok := paths.TempDir(true)
+	if !ok {
+		t.Fatal("无法创建测试用自管临时目录")
+	}
+	outside := t.TempDir()
 
 	stageRoot := filepath.Join(tmp, StagedUploadDirPrefix+"123456")
 	cases := []struct {
@@ -23,6 +31,7 @@ func TestIsStagedUploadPath(t *testing.T) {
 		{"暂存根下的嵌套文件", filepath.Join(stageRoot, "photos", "2026", "a.jpg"), true},
 		{"即便目录已不存在也认得出（按路径判据）", filepath.Join(stageRoot, "ghost.bin"), true},
 
+		{"外部磁盘同名 cp-upload-* 用户目录绝不能误判", filepath.Join(outside, StagedUploadDirPrefix+"user", "secret.txt"), false},
 		{"普通用户文件", filepath.Join(tmp, "photo.jpg"), false},
 		{"下载落盘目录", filepath.Join(tmp, "downloads", "a.txt"), false},
 		{"前缀相似但不是暂存根", filepath.Join(tmp, "cp-uploadX", "a.txt"), false},
@@ -39,10 +48,11 @@ func TestIsStagedUploadPath(t *testing.T) {
 }
 
 // TestReapStagedUpload 钉住回收行为：删文件 + 逐级回收空目录到暂存根，
-// 但同批还有别的文件在传时不得提前删掉它们的父目录。
+// 但同批还有别的文件在传时不得提前删掉它们的父目录，且外部 cp-upload-* 绝不误删。
 func TestReapStagedUpload(t *testing.T) {
 	t.Run("嵌套目录全量回收", func(t *testing.T) {
-		tmp := t.TempDir()
+		t.Setenv("CLOUDPRISM_DATA_DIR", t.TempDir())
+		tmp, _ := paths.TempDir(true)
 		root := filepath.Join(tmp, StagedUploadDirPrefix+"aaa")
 		target := filepath.Join(root, "photos", "2026", "a.jpg")
 		mustWriteFile(t, target, "x")
@@ -58,7 +68,8 @@ func TestReapStagedUpload(t *testing.T) {
 	})
 
 	t.Run("同批仍有文件时不删父目录", func(t *testing.T) {
-		tmp := t.TempDir()
+		t.Setenv("CLOUDPRISM_DATA_DIR", t.TempDir())
+		tmp, _ := paths.TempDir(true)
 		root := filepath.Join(tmp, StagedUploadDirPrefix+"bbb")
 		done := filepath.Join(root, "photos", "a.jpg")
 		other := filepath.Join(root, "photos", "b.jpg")
@@ -84,15 +95,22 @@ func TestReapStagedUpload(t *testing.T) {
 		}
 	})
 
-	t.Run("非暂存路径一律不动", func(t *testing.T) {
-		tmp := t.TempDir()
-		keep := filepath.Join(tmp, "user", "important.txt")
-		mustWriteFile(t, keep, "keep me")
+	t.Run("非暂存路径与外部同名 cp-upload 目录一律不动", func(t *testing.T) {
+		t.Setenv("CLOUDPRISM_DATA_DIR", t.TempDir())
+		outside := t.TempDir()
+		keep1 := filepath.Join(outside, "user", "important.txt")
+		keep2 := filepath.Join(outside, StagedUploadDirPrefix+"myproject", "important.txt")
+		mustWriteFile(t, keep1, "keep me")
+		mustWriteFile(t, keep2, "keep me too")
 
-		reapStagedUpload(keep)
+		reapStagedUpload(keep1)
+		reapStagedUpload(keep2)
 
-		if _, err := os.Stat(keep); err != nil {
+		if _, err := os.Stat(keep1); err != nil {
 			t.Fatalf("用户文件被误删: %v", err)
+		}
+		if _, err := os.Stat(keep2); err != nil {
+			t.Fatalf("外部 cp-upload-* 用户源文件被误删: %v", err)
 		}
 	})
 }

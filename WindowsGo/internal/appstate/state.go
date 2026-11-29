@@ -82,6 +82,10 @@ type connState struct {
 type State struct {
 	cfg Config
 
+	// connOpMu 串行化 OpenVault / ConnectOtherVault / LockVault 的完整状态切换，
+	// 防止并发连接把队列 Runner 与 s.conn 错配到不同密库并泄漏代理/缓存句柄。
+	connOpMu sync.Mutex
+
 	mu   sync.RWMutex
 	conn *connState // nil = 未连接
 
@@ -105,7 +109,8 @@ type State struct {
 	statsFinished time.Time
 	statsCancel   context.CancelFunc
 
-	// 同步批次状态（sync.go）。
+	// 同步批次状态（sync.go）。syncSeq 用于隔离锁库/切库后旧协程回写。
+	syncSeq    int64
 	syncRun    syncState
 	syncCancel context.CancelFunc // 在飞批次的取消句柄（锁库/重入时触发）
 
@@ -264,7 +269,8 @@ func (s *State) Snapshot() Snapshot {
 	// 正好把用户最想看到的「正在删除」藏起来。
 	done, total := s.cfg.Queue.Aggregate()
 	unfinished := len(s.cfg.Queue.UnfinishedTasks())
-	snap.TransferActive = unfinished > 0 || (total > 0 && done < total)
+	// 活动态仅以未终结任务数为准，避免失败/取消任务残留导致 TransferActive 永久卡死
+	snap.TransferActive = unfinished > 0
 	snap.TransferTasks = unfinished
 	if total > 0 {
 		snap.TransferDone = done

@@ -195,6 +195,11 @@ func (s *State) UploadPaths(ctx context.Context, localPaths []string, remoteDir 
 	if err != nil {
 		return err
 	}
+	cleanRemoteDir, err := cleanSubPath(remoteDir)
+	if err != nil {
+		return fmt.Errorf("上传目标目录非法: %w", err)
+	}
+	remoteDir = cleanRemoteDir
 
 	// maxFiles=0：真正入队不截断（清单预览才需要上限）。
 	files, dirs, _, err := expandLocalPaths(localPaths, 0)
@@ -364,6 +369,11 @@ func (s *State) DownloadFiles(ctx context.Context, entries []FileEntry, localDir
 		walk  func(fe FileEntry, destDir string) error
 	)
 	walk = func(fe FileEntry, destDir string) error {
+		cleanRemote, cerr := cleanSubPath(fe.Remote)
+		if cerr != nil || cleanRemote == "" {
+			return fmt.Errorf("下载目标路径非法: %q", fe.Remote)
+		}
+		fe.Remote = cleanRemote
 		safeName := sanitizeLocalSegment(fe.Display)
 		if fe.IsDir {
 			// 递归展开：目录名解密清洗后作为本地子目录名，先建目录防写盘报父目录不存在

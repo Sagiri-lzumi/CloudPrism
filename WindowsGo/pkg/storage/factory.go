@@ -51,7 +51,7 @@ func Build(p Params) (Backend, error) {
 		d := store.Load()
 		if d == nil || d.AccessToken == "" {
 			return nil, fmt.Errorf(
-				"%w: 尚未完成百度网盘授权，请先在向导中完成授权，或按《Plan/百度网盘开放平台申请指南》申请凭证",
+				"%w: 尚未完成百度网盘授权，请先在「设置 → 百度网盘」查看申请教程并完成授权",
 				ErrBackend,
 			)
 		}

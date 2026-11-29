@@ -169,6 +169,28 @@ func invalidateCaches(conn *connState, remotes ...string) {
 	}
 }
 
+// invalidateCachesPrefix 按目录前缀失效该路径及其全部子项的流令牌、分块缓存与缩略图缓存
+// （用于目录重命名或删除，防止子路径继续命中旧缓存）。
+func invalidateCachesPrefix(conn *connState, prefixes ...string) {
+	if conn == nil {
+		return
+	}
+	for _, p := range prefixes {
+		if p == "" {
+			continue
+		}
+		if conn.proxy != nil {
+			conn.proxy.RevokePrefix(p)
+		}
+		if conn.mediaCache != nil {
+			conn.mediaCache.InvalidatePrefix(p)
+		}
+		if conn.cache != nil {
+			conn.cache.RemovePrefix(p)
+		}
+	}
+}
+
 // PurgeCache 清空本地缓存（缩略图 + 媒体分块）。
 //
 // 已连接时清当前密库作用域；未连接时清理 media/ 下所有「带占用标记的」

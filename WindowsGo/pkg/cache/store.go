@@ -39,6 +39,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -263,8 +264,12 @@ func (s *Store) Root() string { return s.root }
 // ScopeDir 返回本密库的作用域目录。
 func (s *Store) ScopeDir() string { return s.dir }
 
-// ChunkSize 返回生效的分块大小（字节）。
-func (s *Store) ChunkSize() int64 { return s.chunkSize }
+// ChunkSize 返回生效的分块大小（字节，并发安全）。
+func (s *Store) ChunkSize() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.chunkSize
+}
 
 // ---------------------------------------------------------------------------
 // 读路径
@@ -286,6 +291,9 @@ func (s *Store) Fetch(remote string, cipherSize, start, end int64) ([]byte, bool
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.removed {
+		return nil, false // 已被淘汰/失效，禁止继续读盘或占位 busy
+	}
 	e.busy.Add(1)
 	defer e.busy.Add(-1)
 
@@ -687,6 +695,28 @@ func (s *Store) Invalidate(remote string) {
 	defer s.mu.Unlock()
 	if e, ok := s.entries[remote]; ok {
 		s.removeLocked(e) // 内部按 Store.mu → entry.mu 取锁（见 removeLocked）
+	}
+}
+
+// InvalidatePrefix 丢弃指定路径及其全部子路径（prefix+"/"）的分块缓存，
+// 用于目录重命名或递归删除后一次性作废其下所有缓存文件。
+func (s *Store) InvalidatePrefix(prefix string) {
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return
+	}
+	sub := prefix + "/"
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var targets []*entry
+	for rm, e := range s.entries {
+		norm := strings.Trim(rm, "/")
+		if norm == prefix || strings.HasPrefix(norm, sub) {
+			targets = append(targets, e)
+		}
+	}
+	for _, e := range targets {
+		s.removeLocked(e)
 	}
 }
 

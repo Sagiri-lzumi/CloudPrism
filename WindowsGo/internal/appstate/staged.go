@@ -3,7 +3,10 @@ package appstate
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/paths"
 )
 
 // StagedUploadDirPrefix 是浏览器上传暂存目录的名字前缀。
@@ -54,20 +57,44 @@ func reapStagedUpload(local string) {
 	}
 }
 
-// isStagedUploadPath 判断路径是否位于某个 cp-upload-* 暂存目录之下。
+// isStagedUploadPath 严格判断路径是否位于自管 data/tmp 下的 cp-upload-* 暂存目录内。
+// 必须同时满足：位于 paths.TempDir(false) 子树内 + 第一级子目录以 cp-upload- 开头，
+// 绝不误删用户本机磁盘上恰好命名为 cp-upload-* 的真实源文件目录。
 func isStagedUploadPath(local string) bool {
-	dir := filepath.Dir(local)
-	for depth := 0; depth < maxStageDepth; depth++ {
-		if strings.HasPrefix(filepath.Base(dir), StagedUploadDirPrefix) {
-			return true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return false // 已到根，未命中
-		}
-		dir = parent
+	if strings.TrimSpace(local) == "" {
+		return false
 	}
-	return false
+	tmpRoot, _ := paths.TempDir(false)
+	if tmpRoot == "" {
+		return false
+	}
+	absLocal, err := filepath.Abs(filepath.Clean(local))
+	if err != nil {
+		return false
+	}
+	absTmp, err := filepath.Abs(filepath.Clean(tmpRoot))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absTmp, absLocal)
+	if err != nil {
+		return false
+	}
+	// Windows 路径大小写不敏感；Rel 跨盘或回退 ".." 均视为不在暂存根目录内
+	if runtime.GOOS == "windows" {
+		if !strings.HasPrefix(strings.ToLower(absLocal), strings.ToLower(absTmp)+string(filepath.Separator)) {
+			return false
+		}
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	// 首段目录名必须以 cp-upload- 开头，且目标必须是该暂存目录下的文件（至少两段）
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 2 {
+		return false
+	}
+	return strings.HasPrefix(parts[0], StagedUploadDirPrefix)
 }
 
 // CleanStaleTempFiles 启动时清扫 data/tmp/ 下历史崩溃残留的暂存上传目录与

@@ -770,17 +770,17 @@ func (q *Queue) emitAggregate() {
 	}
 }
 
-// computeAggregateLocked 按字节聚合。删除任务 TotalBytes 恒为 0（见 prepare），
-// 对分子分母都不贡献 —— 所以「只有删除任务在跑」时聚合为 (0,0)，此时
-// TransferActive 的判定不能再依赖字节，见 appstate.Snapshot。
+// computeAggregateLocked 按字节聚合未终结与成功任务；失败/取消任务不计入剩余字节，
+// 避免任务失败或取消后 done < total 长期成立导致前端传输态永久卡死。
 func (q *Queue) computeAggregateLocked() (done, total int64) {
 	for _, t := range q.tasks {
 		t.lock()
-		total += t.TotalBytes
 		switch t.State {
 		case StateDone:
+			total += t.TotalBytes
 			done += t.TotalBytes
-		case StateRunning, StateWaiting, StateFailed:
+		case StateRunning, StateWaiting:
+			total += t.TotalBytes
 			done += t.DoneBytes
 		}
 		t.unlock()

@@ -311,6 +311,9 @@ func (s *Server) Revoke(token string) { s.reg.Revoke(token) }
 // 覆盖后必须重新注册，否则预览会解出乱码（详见 Registry.RevokePath）。
 func (s *Server) RevokeRemote(remotePath string) { s.reg.RevokePath(remotePath) }
 
+// RevokePrefix 吊销指定路径及其全部子路径的注册条目（目录重命名/删除后调用）。
+func (s *Server) RevokePrefix(prefix string) { s.reg.RevokePrefix(prefix) }
+
 // RevokeAll 清空全部令牌（锁库/切换后端时调用，派生密钥一并清零）。
 func (s *Server) RevokeAll() { s.reg.RevokeAll() }
 

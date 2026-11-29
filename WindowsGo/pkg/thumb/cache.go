@@ -60,6 +60,7 @@ type Cache struct {
 	mu       sync.Mutex
 	key      []byte // 惰性派生（PBKDF2 较重）
 	mem      map[string][]byte
+	paths    map[string]string       // key -> remotePath（支持目录重命名/删除按前缀失效）
 	order    []string                // LRU 顺序（队尾最新）
 	failed   map[string]negEntry     // 失败负缓存（key=KeyFor(remote)）
 	inflight map[string]*thumbFlight // 并发去重单飞表
@@ -72,6 +73,7 @@ func NewCache(sess *session.Session, dir string) *Cache {
 		sess:     sess,
 		dir:      dir,
 		mem:      make(map[string][]byte, defaultMaxMem),
+		paths:    make(map[string]string, defaultMaxMem),
 		order:    make([]string, 0, defaultMaxMem),
 		failed:   make(map[string]negEntry),
 		inflight: make(map[string]*thumbFlight),
@@ -99,7 +101,7 @@ func (c *Cache) Get(remotePath string) []byte {
 
 	data := c.readDisk(key)
 	if data != nil {
-		c.putMem(key, data)
+		c.putMem(key, remotePath, data)
 	}
 	return data
 }
@@ -107,7 +109,7 @@ func (c *Cache) Get(remotePath string) []byte {
 // Put 写入两级缓存（磁盘为加密形态）；磁盘失败静默。
 func (c *Cache) Put(remotePath string, data []byte) {
 	key := KeyFor(remotePath)
-	c.putMem(key, data)
+	c.putMem(key, remotePath, data)
 	c.writeDisk(key, data)
 }
 
@@ -121,6 +123,7 @@ func (c *Cache) Remove(remotePath string) {
 
 	c.mu.Lock()
 	delete(c.mem, key)
+	delete(c.paths, key)
 	delete(c.failed, key)
 	for i, k := range c.order {
 		if k == key {
@@ -133,10 +136,57 @@ func (c *Cache) Remove(remotePath string) {
 	_ = os.Remove(filepath.Join(c.dir, key+cacheExt))
 }
 
+// RemovePrefix 丢弃指定目录前缀及其子路径的缩略图缓存（内存 + 对应磁盘文件）。
+func (c *Cache) RemovePrefix(prefix string) {
+	normPrefix := trimSlashStr(prefix)
+	if normPrefix == "" {
+		return
+	}
+	sub := normPrefix + "/"
+	c.Remove(prefix)
+
+	var keys []string
+	c.mu.Lock()
+	for k, rp := range c.paths {
+		norm := trimSlashStr(rp)
+		if norm == normPrefix || (len(norm) > len(sub) && norm[:len(sub)] == sub) {
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range keys {
+		delete(c.mem, k)
+		delete(c.paths, k)
+		delete(c.failed, k)
+		for i, okk := range c.order {
+			if okk == k {
+				c.order = append(c.order[:i], c.order[i+1:]...)
+				break
+			}
+		}
+	}
+	dir := c.dir
+	c.mu.Unlock()
+
+	for _, k := range keys {
+		_ = os.Remove(filepath.Join(dir, k+cacheExt))
+	}
+}
+
+func trimSlashStr(s string) string {
+	for len(s) > 0 && s[0] == '/' {
+		s = s[1:]
+	}
+	for len(s) > 0 && s[len(s)-1] == '/' {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
 // Clear 清空内存 LRU、负缓存与磁盘上的全部缩略图缓存文件（设置页「清空缓存」调用）。
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	c.mem = make(map[string][]byte, defaultMaxMem)
+	c.paths = make(map[string]string, defaultMaxMem)
 	c.order = c.order[:0]
 	c.failed = make(map[string]negEntry)
 	dir := c.dir
@@ -156,6 +206,7 @@ func (c *Cache) Close() {
 		c.key = nil
 	}
 	c.mem = make(map[string][]byte)
+	c.paths = make(map[string]string)
 	c.order = nil
 	c.failed = make(map[string]negEntry)
 }
@@ -247,36 +298,42 @@ func (c *Cache) touchLocked(key string) {
 }
 
 // putMem 写入内存 LRU 并裁剪到上限（对照 thumbnail.py:94-98）。
-func (c *Cache) putMem(key string, data []byte) {
+func (c *Cache) putMem(key, remotePath string, data []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.paths == nil {
+		c.paths = make(map[string]string, defaultMaxMem)
+	}
 	if _, exists := c.mem[key]; !exists {
 		c.order = append(c.order, key)
 	} else {
 		c.touchLocked(key)
 	}
 	c.mem[key] = data
+	c.paths[key] = remotePath
 	for len(c.order) > defaultMaxMem {
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		delete(c.mem, oldest)
+		delete(c.paths, oldest)
 	}
 }
 
-// deriveKey 惰性派生 GCM 缓存密钥（对照 thumbnail.py:100-103）。
+// deriveKey 惰性派生 GCM 缓存密钥并返回独立拷贝，防止与并发 Close() 清零 c.key 产生数据竞争。
 func (c *Cache) deriveKey() ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.key != nil {
-		return c.key, nil
+	if c.key == nil {
+		raw, err := c.sess.DeriveKey(cacheSalt)
+		if err != nil {
+			return nil, err
+		}
+		c.key = make([]byte, protocol.KeyLen)
+		copy(c.key, raw[:])
 	}
-	raw, err := c.sess.DeriveKey(cacheSalt)
-	if err != nil {
-		return nil, err
-	}
-	c.key = make([]byte, protocol.KeyLen)
-	copy(c.key, raw[:])
-	return c.key, nil
+	out := make([]byte, len(c.key))
+	copy(out, c.key)
+	return out, nil
 }
 
 // writeDisk 加密落盘；失败静默（内存缓存仍生效）。

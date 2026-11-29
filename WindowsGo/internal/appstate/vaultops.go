@@ -48,6 +48,14 @@ func (s *State) RenameCurrentVault(ctx context.Context, newName string) error {
 // 返回 4 字符分组的展示码（XXXX-XXXX-…）。新码生效即旧码失效。
 // 对照 app.py _on_generate_recovery_code 与 init_wizard 的展示对话框。
 func (s *State) RegenerateRecoveryCode(ctx context.Context, masterPassword string) (string, error) {
+	// 接入统一解锁限流器：防止远端高频触发 20 万轮 PBKDF2 消耗 CPU 或爆破主密码
+	if s.unlockLim != nil {
+		release, lerr := s.unlockLim.acquire(ctx)
+		if lerr != nil {
+			return "", lerr
+		}
+		defer release()
+	}
 	conn, err := s.requireConn()
 	if err != nil {
 		return "", err
@@ -59,6 +67,9 @@ func (s *State) RegenerateRecoveryCode(ctx context.Context, masterPassword strin
 	code, meta, err := mgr.GenerateRecoveryCode(opCtx, masterPassword, conn.vaultPath,
 		func(msg string) { s.emit(EventOpProgress, msg) },
 	)
+	if s.unlockLim != nil {
+		s.unlockLim.record(err, isVaultAuthErr)
+	}
 	if err != nil {
 		return "", err // 主密码不符 → ErrBadPassword，绑定层映射文案
 	}
