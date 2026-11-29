@@ -131,11 +131,14 @@ if ($SkipFrontend) {
 
 # ---------- 3. Go 编译 ----------
 # -H windowsgui：托盘守护进程无控制台窗口（双击不闪黑框）；-s -w 去符号减体积。
+# -trimpath：剥掉源码/依赖模块的**本机构建绝对路径**。不加它时 exe 里会留下
+#   `C:\Users\<名>\...\<repo>\WindowsGo\pkg\...` 这类字符串（每个 .go 文件一条），
+#   对外分发等于公开开发者本机目录结构。这是发布包的硬要求，勿删。
 Step "[2/4] go build"
 $exe = Join-Path $root "build\bin\CloudPrismGo.exe"
 Push-Location $root
 try {
-    go build -ldflags "-s -w -H windowsgui" -o $exe .
+    go build -trimpath -ldflags "-s -w -H windowsgui" -o $exe .
     if ($LASTEXITCODE -ne 0) { Fail "go build 失败（exit $LASTEXITCODE）" }
 } finally { Pop-Location }
 if (-not (Test-Path $exe)) { Fail "未找到构建产物 $exe" }

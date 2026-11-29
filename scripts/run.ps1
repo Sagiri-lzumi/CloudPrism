@@ -101,12 +101,13 @@ if ($needFrontend) {
 
 # --- 3. Compile ---
 # Same flags as the shipped build (-H windowsgui: tray app, no console window;
-# -s -w: strip symbols), so what you run matches what users get.
+# -s -w: strip symbols; -trimpath: drop local build paths so the binary carries
+# no developer-machine directory layout), so what you run matches what users get.
 Step "go build -> build\bin\$exeName"
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 Push-Location $goDir
 try {
-    go build -ldflags "-s -w -H windowsgui" -o $exe .
+    go build -trimpath -ldflags "-s -w -H windowsgui" -o $exe .
     if ($LASTEXITCODE -ne 0) { Fail "go build failed (exit $LASTEXITCODE)" }
 } finally { Pop-Location }
 if (-not (Test-Path $exe)) { Fail "build output not found: $exe" }

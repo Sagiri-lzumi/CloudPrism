@@ -262,7 +262,7 @@ function confirm() {
           id="lp-path"
           v-model="cur"
           clearable
-          placeholder="输入文件夹路径后回车，例如 D:\CloudPrism 或 \\NAS\share"
+          placeholder="输入文件夹路径后回车，例如 D:\Files 或 \\NAS\share"
           @enter="load(cur)"
         />
         <Button

@@ -71,7 +71,7 @@ Push-Location $BACKEND_DIR
 try {
     New-Item -ItemType Directory -Force 'build\bin' | Out-Null
     $env:CGO_ENABLED = '0'
-    go build -o "build\bin\$BACKEND_EXE" .
+    go build -trimpath -o "build\bin\$BACKEND_EXE" .
     if ($LASTEXITCODE -ne 0) { Write-Host "$TAG_DEV backend build failed." -ForegroundColor Red; exit 1 }
 } finally { Pop-Location }
 
