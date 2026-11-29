@@ -96,6 +96,7 @@ func TestUploadPathsDirectReadsWithoutStaging(t *testing.T) {
 		filepath.Join("alpha", "a.txt.cpenc"),
 		filepath.Join("alpha", "deep", "b.txt.cpenc"),
 		filepath.Join("beta", "cover.jpg.cpenc"),
+		filepath.Join("beta", "unused.txt.cpenc"),
 	} {
 		waitForCiphertext(t, filepath.Join(vaultDir, rel), 1, 20*time.Second)
 	}
