@@ -526,15 +526,18 @@ function readBuild() {
             </div>
           </div>
           <div class="set-right">
-            <Button
-              v-if="cachePathSet"
-              icon="cancel"
-              iconOnly
-              title="恢复默认目录"
-              :disabled="cacheDirBusy"
-              @click="resetCacheDir"
-            />
-            <Button icon="folder_add" :disabled="cacheDirBusy" @click="browseCacheDir">浏览…</Button>
+            <template v-if="ui.isLocal">
+              <Button
+                v-if="cachePathSet"
+                icon="cancel"
+                iconOnly
+                title="恢复默认目录"
+                :disabled="cacheDirBusy"
+                @click="resetCacheDir"
+              />
+              <Button icon="folder_add" :disabled="cacheDirBusy" @click="browseCacheDir">浏览…</Button>
+            </template>
+            <span v-else class="hint-row">仅本机可改</span>
           </div>
         </div>
         <div class="set-card">
@@ -548,16 +551,19 @@ function readBuild() {
             </div>
           </div>
           <div class="set-right">
-            <SpinBox
-              :model-value="cacheLimit"
-              :min="64"
-              :max="4096"
-              :step="16"
-              suffix=" MB"
-              :width="96"
-              @change="onCacheLimit"
-            />
-            <Button icon="delete" :disabled="cacheBusy" @click="purgeCache">清空缓存</Button>
+            <template v-if="ui.isLocal">
+              <SpinBox
+                :model-value="cacheLimit"
+                :min="64"
+                :max="4096"
+                :step="16"
+                suffix=" MB"
+                :width="96"
+                @change="onCacheLimit"
+              />
+              <Button icon="delete" :disabled="cacheBusy" @click="purgeCache">清空缓存</Button>
+            </template>
+            <span v-else class="hint-row">{{ cacheLimit }} MB（仅本机可改）</span>
           </div>
         </div>
 
@@ -589,47 +595,49 @@ function readBuild() {
           </div>
         </div>
 
-        <!-- ===================== 文件夹同步 ===================== -->
-        <div class="group-title">文件夹同步</div>
-        <div class="set-card">
-          <span class="set-icon"><Icon name="sync" :size="17" /></span>
-          <div class="set-body">
-            <div class="set-title">本地同步目录</div>
-            <div class="set-content" :title="syncDir">
-              {{ syncDirSet ? syncDir : '未设置：选择后将本目录内容单向同步到密库当前目录' }}
+        <!-- ===================== 文件夹同步（仅宿主机本机可用） ===================== -->
+        <template v-if="ui.isLocal">
+          <div class="group-title">文件夹同步</div>
+          <div class="set-card">
+            <span class="set-icon"><Icon name="sync" :size="17" /></span>
+            <div class="set-body">
+              <div class="set-title">本地同步目录</div>
+              <div class="set-content" :title="syncDir">
+                {{ syncDirSet ? syncDir : '未设置：选择后将本目录内容单向同步到密库当前目录' }}
+              </div>
+            </div>
+            <div class="set-right">
+              <Button
+                v-if="syncDirSet"
+                icon="cancel"
+                iconOnly
+                title="清除同步目录设置"
+                :disabled="syncBusy"
+                @click="clearSyncDir"
+              />
+              <Button icon="folder_add" :disabled="syncBusy" @click="chooseSyncDir">
+                {{ syncDirSet ? '更改…' : '选择目录…' }}
+              </Button>
             </div>
           </div>
-          <div class="set-right">
-            <Button
-              v-if="syncDirSet"
-              icon="cancel"
-              iconOnly
-              title="清除同步目录设置"
-              :disabled="syncBusy"
-              @click="clearSyncDir"
-            />
-            <Button icon="folder_add" :disabled="syncBusy" @click="chooseSyncDir">
-              {{ syncDirSet ? '更改…' : '选择目录…' }}
-            </Button>
+          <div class="set-card">
+            <span class="set-icon"><Icon name="send" :size="17" /></span>
+            <div class="set-body">
+              <div class="set-title">立即同步</div>
+              <div class="set-content">执行一轮本地 → 云端单向增量同步（目录需先在密库页连接后可用）</div>
+            </div>
+            <div class="set-right">
+              <Button
+                icon="sync"
+                :disabled="syncBusy || !syncDirSet || !connected"
+                title="需先连接密库"
+                @click="syncNow"
+              >
+                {{ syncBusy ? '执行中…' : '开始同步' }}
+              </Button>
+            </div>
           </div>
-        </div>
-        <div class="set-card">
-          <span class="set-icon"><Icon name="send" :size="17" /></span>
-          <div class="set-body">
-            <div class="set-title">立即同步</div>
-            <div class="set-content">执行一轮本地 → 云端单向增量同步（目录需先在密库页连接后可用）</div>
-          </div>
-          <div class="set-right">
-            <Button
-              icon="sync"
-              :disabled="syncBusy || !syncDirSet || !connected"
-              title="需先连接密库"
-              @click="syncNow"
-            >
-              {{ syncBusy ? '执行中…' : '开始同步' }}
-            </Button>
-          </div>
-        </div>
+        </template>
 
         <!-- ===================== 安全 ===================== -->
         <div class="group-title">安全</div>
@@ -668,7 +676,7 @@ function readBuild() {
           </div>
           <div class="set-right">
             <Button
-              v-if="bAuth.authorized"
+              v-if="ui.isLocal && bAuth.authorized"
               icon="cancel"
               title="清除本机授权记录"
               :disabled="baiduBusy"
@@ -679,7 +687,7 @@ function readBuild() {
           </div>
         </div>
 
-        <div class="b-form">
+        <div v-if="ui.isLocal" class="b-form">
           <div class="bf-row">
             <label class="bf-label">Appid</label>
             <div class="bf-host">

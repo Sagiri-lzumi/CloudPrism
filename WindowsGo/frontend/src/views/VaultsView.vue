@@ -11,7 +11,7 @@
 <script setup lang="ts">
 import {computed, onMounted, reactive, ref, watch} from 'vue'
 import type {appstate} from '../types/appstate'
-import {ui, openVault, navigate, lockVault, endOp, pickLocalDir} from '../lib/store'
+import {ui, openVault, navigate, lockVault, endOp, pickLocalDir, afterVaultSwitch} from '../lib/store'
 import {Settings, Vault, unwrap} from '../lib/api'
 import {fmtSize, fmtConnectSec} from '../lib/format'
 import {showError, showInfo, showSuccess, showWarning} from '../lib/toast'
@@ -345,9 +345,9 @@ async function onOtherConfirm(payload: string | boolean) {
   if (!pw) return
   try {
     await Vault.ConnectOtherVault(otherConnDlg.path, pw)
-    // 换连成功：与 openVault 相同的浏览态重置（store 无此导出，本地等价处理）
+    // 换连成功：重置浏览路径/面包屑/选中态与目录树，并立即拉取新库根目录
+    afterVaultSwitch()
     showSuccess('已切换到另一密库')
-    navigate('files')
   } catch (e) {
     const err = unwrap(e)
     if (err.code === 'bad-password') {
@@ -527,21 +527,24 @@ async function onOtherConfirm(payload: string | boolean) {
               </div>
             </div>
             <div class="set-right">
-              <Button
-                icon="folder_add"
-                :disabled="syncDirBusy"
-                title="选择要同步到密库的本地目录"
-                @click="chooseSyncDir"
-              >
-                {{ String(ui.settings.syncDir ?? '') ? '更改目录' : '选择目录…' }}
-              </Button>
-              <Button
-                icon="sync"
-                :disabled="syncBusy || !!sync?.running || !String(ui.settings.syncDir ?? '')"
-                @click="startSync"
-              >
-                {{ sync?.running ? '同步中…' : '开始同步' }}
-              </Button>
+              <template v-if="ui.isLocal">
+                <Button
+                  icon="folder_add"
+                  :disabled="syncDirBusy"
+                  title="选择要同步到密库的本地目录"
+                  @click="chooseSyncDir"
+                >
+                  {{ String(ui.settings.syncDir ?? '') ? '更改目录' : '选择目录…' }}
+                </Button>
+                <Button
+                  icon="sync"
+                  :disabled="syncBusy || !!sync?.running || !String(ui.settings.syncDir ?? '')"
+                  @click="startSync"
+                >
+                  {{ sync?.running ? '同步中…' : '开始同步' }}
+                </Button>
+              </template>
+              <span v-else class="set-value">仅本机可操作</span>
             </div>
           </div>
           <template v-if="sync?.running || syncText">

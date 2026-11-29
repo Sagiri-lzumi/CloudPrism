@@ -1,7 +1,7 @@
 // 本文件由 scripts/gen-icons.mjs 自动生成，请勿手工编辑。
 //
 // 图标来源：fluent 176 个 / lucide 60 个；
-// 按源码实际引用裁剪后仅打包 fluent 9 个 / lucide 57 个。
+// 按源码实际引用裁剪后仅打包 fluent 16 个 / lucide 57 个。
 //
 // 重新生成：npm --prefix WindowsGo/frontend run gen:icons
 // 新增图标后若忘记重新生成，运行期会回退成 question 并在 dev 控制台告警。
@@ -10,13 +10,20 @@
 
 import f0 from '../assets/fluent-icons/checkbox.svg?raw'
 import f1 from '../assets/fluent-icons/close.svg?raw'
-import f2 from '../assets/fluent-icons/label.svg?raw'
-import f3 from '../assets/fluent-icons/link.svg?raw'
-import f4 from '../assets/fluent-icons/menu.svg?raw'
-import f5 from '../assets/fluent-icons/question.svg?raw'
-import f6 from '../assets/fluent-icons/scroll.svg?raw'
-import f7 from '../assets/fluent-icons/vpn.svg?raw'
-import f8 from '../assets/fluent-icons/wifi.svg?raw'
+import f2 from '../assets/fluent-icons/full_screen.svg?raw'
+import f3 from '../assets/fluent-icons/label.svg?raw'
+import f4 from '../assets/fluent-icons/left_arrow.svg?raw'
+import f5 from '../assets/fluent-icons/link.svg?raw'
+import f6 from '../assets/fluent-icons/menu.svg?raw'
+import f7 from '../assets/fluent-icons/minimize.svg?raw'
+import f8 from '../assets/fluent-icons/question.svg?raw'
+import f9 from '../assets/fluent-icons/right_arrow.svg?raw'
+import f10 from '../assets/fluent-icons/rotate.svg?raw'
+import f11 from '../assets/fluent-icons/scroll.svg?raw'
+import f12 from '../assets/fluent-icons/vpn.svg?raw'
+import f13 from '../assets/fluent-icons/wifi.svg?raw'
+import f14 from '../assets/fluent-icons/zoom_in.svg?raw'
+import f15 from '../assets/fluent-icons/zoom_out.svg?raw'
 
 import l0 from '../assets/lucide/add.svg?raw'
 import l1 from '../assets/lucide/cancel.svg?raw'
@@ -143,13 +150,20 @@ export const STROKE_NAMES: ReadonlySet<string> = Object.freeze(
 export const ICONS: Readonly<Record<string, string>> = Object.freeze({
   "checkbox": f0,
   "close": f1,
-  "label": f2,
-  "link": f3,
-  "menu": f4,
-  "question": f5,
-  "scroll": f6,
-  "vpn": f7,
-  "wifi": f8,
+  "full_screen": f2,
+  "label": f3,
+  "left_arrow": f4,
+  "link": f5,
+  "menu": f6,
+  "minimize": f7,
+  "question": f8,
+  "right_arrow": f9,
+  "rotate": f10,
+  "scroll": f11,
+  "vpn": f12,
+  "wifi": f13,
+  "zoom_in": f14,
+  "zoom_out": f15,
   "add": l0,
   "cancel": l1,
   "care_down_solid": l2,

@@ -222,13 +222,14 @@ const barItems = computed<CtxItem[]>(() => {
     ]
   }
   if (barMenu.value === 'more') {
-    return [
-      {id: 'refresh', label: '刷新', icon: 'update'},
-      {divider: true},
-      {id: 'export', label: `导出 (${multiSel.value.length})`, icon: 'share', disabled: !multiSel.value.length},
-      {divider: true},
-      {id: 'clearMulti', label: '取消选择', icon: 'cancel', disabled: !multiSel.value.length},
-    ]
+    const items: CtxItem[] = [{id: 'refresh', label: '刷新', icon: 'update'}]
+    if (ui.isLocal) {
+      items.push({divider: true})
+      items.push({id: 'export', label: `导出 (${multiSel.value.length})`, icon: 'share', disabled: !multiSel.value.length})
+    }
+    items.push({divider: true})
+    items.push({id: 'clearMulti', label: '取消选择', icon: 'cancel', disabled: !multiSel.value.length})
+    return items
   }
   return []
 })
@@ -282,6 +283,7 @@ interface CtxItem {
   icon?: string
   divider?: boolean
   danger?: boolean
+  disabled?: boolean
 }
 
 const ctxOpen = ref(false)
@@ -301,15 +303,16 @@ const ctxMulti = computed(
 function buildCtxItems(): CtxItem[] {
   const e = ctxEntry.value
   if (ctxMulti.value && e) {
-    // 多选批量菜单：精简版（动词领先 + 数量括号）
+    // 多选批量菜单：精简版（动词领先 + 数量括号）；远端模式隐藏仅限宿主机的导出项
     const n = ui.multi.length
-    return [
-      {id: 'download', label: `下载 (${n})`, icon: 'download'},
-      {id: 'export', label: `导出 (${n})`, icon: 'share'},
+    const items: CtxItem[] = [{id: 'download', label: `下载 (${n})`, icon: 'download'}]
+    if (ui.isLocal) items.push({id: 'export', label: `导出 (${n})`, icon: 'share'})
+    items.push(
       {divider: true},
       {id: 'delete', label: `删除 (${n})`, icon: 'delete', danger: true},
       {id: 'clearMulti', label: '取消选择', icon: 'cancel'},
-    ]
+    )
+    return items
   }
   if (!e)
     return [
@@ -333,17 +336,20 @@ function buildCtxItems(): CtxItem[] {
       {id: 'rename', label: '重命名', icon: 'edit'},
       {id: 'delete', label: '删除', icon: 'delete', danger: true},
     ]
-  return [
+  const fileItems: CtxItem[] = [
     {id: 'preview', label: '打开预览', icon: 'photo'},
     {id: 'download', label: '下载', icon: 'download'},
-    {id: 'export', label: '导出', icon: 'share'},
+  ]
+  if (ui.isLocal) fileItems.push({id: 'export', label: '导出', icon: 'share'})
+  fileItems.push(
     {divider: true},
     {id: 'copyName', label: '复制名称', icon: 'copy'},
     {id: 'copyPath', label: '复制路径', icon: 'copy'},
     {divider: true},
     {id: 'rename', label: '重命名', icon: 'edit'},
     {id: 'delete', label: '删除', icon: 'delete', danger: true},
-  ]
+  )
+  return fileItems
 }
 
 // 响应式取用单一事实源；任何入口改动 ctxEntry 都会经此重算菜单内容
@@ -563,7 +569,7 @@ function confirmDlg(payload: string | boolean) {
           <!-- 选中态：动作随选择出现（单选与多选共用同一处，不再让单选只能右键） -->
           <template v-else>
             <Button icon="download" :disabled="!connected" @click="downloadSel">下载</Button>
-            <Button icon="share" :disabled="!connected" @click="exportSel">导出</Button>
+            <Button v-if="ui.isLocal" icon="share" :disabled="!connected" @click="exportSel">导出</Button>
             <Button icon="delete" danger @click="openMsg('delete')">删除</Button>
           </template>
 

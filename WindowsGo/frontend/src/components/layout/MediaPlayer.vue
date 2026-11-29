@@ -1,21 +1,19 @@
 <!--
   MediaPlayer.vue —— 令牌化解密流的自绘播放器（预览面板内嵌）。
-  对应 Python PlayerWidget：不做落盘，明文仅在 WebView 与 Go 代理内存中
-  流动。能力：播放/暂停、进度拖动（change 才 seek）、当前/总时长、音量与静音。
-
-  本轮 v8 调整：
-  · 进入预览**不自动播放**（v7 行为：watch url 即 el.play() 自动起播），挂载后只
-    预载 metadata，等用户点中央大钮/底条小钮才 start。
-  · **记忆续播**：上次播放位置按 props.remote（密文路径）作 key 写入
-    localStorage（cp.video.resume.{remote}）。再次进入同一文件时 seek 到
-    该位置，但**不恢复播放**（仍需用户点播放）。播到末尾自动清除记忆。
-  · 错误兜底仅展示原因，**不再提供「导出到本地」按钮**（用户认为该功能
-    冗余；文件页/批量下载等已完整覆盖解密导出场景）。
+  明文仅在浏览器与 Go 代理内存中流动，绝不落盘。
+  能力：播放/暂停、缓冲进度条、进度拖动、全屏、倍速（0.5x~2x）、键盘快捷键
+  （Space/左右/上下/F/M/[/]）、记忆续播、外挂同目录加密字幕（.srt/.vtt）。
 -->
 <script setup lang="ts">
-import {computed, nextTick, onBeforeUnmount, ref, watch} from 'vue'
+import {computed, nextTick, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import {fmtDur} from '../../lib/format'
 import Icon from '../fluent/Icon.vue'
+
+export interface SubtitleSource {
+  label: string
+  url: string
+  isSrt: boolean
+}
 
 const props = defineProps<{
   /** 代理播放 URL（Preview.MediaURL 签发） */
@@ -24,12 +22,16 @@ const props = defineProps<{
   display: string
   /** 远端路径（密文相对路径），记忆续播 localStorage key；空则不落盘 */
   remote?: string
+  /** 同目录匹配到的加密外挂字幕（.vtt / .srt），可为空 */
+  subtitle?: SubtitleSource | null
 }>()
 
+const container = ref<HTMLElement | null>(null)
 const v = ref<HTMLVideoElement | null>(null)
-// 续播 seek 监听器的摘除钩子：切源/卸载时必须能撤销未触发的监听，
-// 防止旧闭包持有已废弃的 video 元素
+// 续播 seek 监听器的摘除钩子：切源/卸载时撤销未触发监听，防旧闭包持有废弃元素
 let seekCleanup: (() => void) | null = null
+// 记录当前媒体元素真实对应的 remote：切源时必须把旧播放进度写回旧 remote，避免串写到新文件
+let activeRemote = ''
 
 const playing = ref(false)
 const muted = ref(false)
@@ -37,11 +39,115 @@ const ready = ref(false)
 const failed = ref(false)
 const duration = ref(0)
 const current = ref(0)
+const bufferedEnd = ref(0)
 const dragPos = ref<number | null>(null)
 const volume = ref(1)
+const isFullscreen = ref(false)
 
-// 中央大播放钮仅「鼠标在媒体区活动时」短暂显示，静止/移出即淡出，
-// 避免未播放时一直悬浮遮挡首帧画面（v8 起不自动播放，首帧停留最常见）
+/* ----------------------------------------------------- 倍速播放 */
+
+const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
+const RATE_KEY = 'cp.video.rate'
+const playbackRate = ref<number>(loadSavedRate())
+const rateMenuOpen = ref(false)
+
+function loadSavedRate(): number {
+  try {
+    const raw = Number(localStorage.getItem(RATE_KEY))
+    if (RATES.includes(raw as (typeof RATES)[number])) return raw
+  } catch {
+    /* ignore */
+  }
+  return 1
+}
+
+function setRate(r: number) {
+  playbackRate.value = r
+  rateMenuOpen.value = false
+  if (v.value) v.value.playbackRate = r
+  try {
+    localStorage.setItem(RATE_KEY, String(r))
+  } catch {
+    /* ignore */
+  }
+  showHud(`倍速 ${r}x`)
+}
+
+function stepRate(dir: 1 | -1) {
+  const idx = RATES.indexOf(playbackRate.value as (typeof RATES)[number])
+  const nextIdx = Math.min(RATES.length - 1, Math.max(0, (idx >= 0 ? idx : 2) + dir))
+  setRate(RATES[nextIdx])
+}
+
+/* ----------------------------------------------------- 瞬时 HUD 提示 */
+
+const hudText = ref('')
+let hudTimer: ReturnType<typeof setTimeout> | null = null
+
+function showHud(text: string) {
+  hudText.value = text
+  if (hudTimer) clearTimeout(hudTimer)
+  hudTimer = setTimeout(() => {
+    hudText.value = ''
+    hudTimer = null
+  }, 1100)
+}
+
+/* ----------------------------------------------------- 外挂加密字幕 */
+
+const subBlobUrl = ref('')
+const subEnabled = ref(true)
+let subGen = 0
+
+/** 把常见 SRT 字幕转为浏览器原生可渲染的 WebVTT 格式。 */
+function srtToVtt(srt: string): string {
+  const clean = srt.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+  // 将 "00:01:02,345 --> 00:01:05,678" 的逗号毫秒转换为点号
+  const body = clean.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')
+  return 'WEBVTT\n\n' + body
+}
+
+function applyTrackMode() {
+  const el = v.value
+  if (!el || !el.textTracks) return
+  for (let i = 0; i < el.textTracks.length; i++) {
+    el.textTracks[i].mode = subEnabled.value ? 'showing' : 'hidden'
+  }
+}
+
+function toggleSubtitle() {
+  subEnabled.value = !subEnabled.value
+  applyTrackMode()
+  showHud(subEnabled.value ? '字幕：开启' : '字幕：关闭')
+}
+
+watch(
+  () => props.subtitle,
+  async (sub) => {
+    const gen = ++subGen
+    if (subBlobUrl.value) {
+      URL.revokeObjectURL(subBlobUrl.value)
+      subBlobUrl.value = ''
+    }
+    if (!sub?.url) return
+    try {
+      const resp = await fetch(sub.url)
+      if (!resp.ok || gen !== subGen) return
+      const raw = await resp.text()
+      if (gen !== subGen) return
+      const vtt = sub.isSrt ? srtToVtt(raw) : raw.replace(/^\uFEFF/, '')
+      subBlobUrl.value = URL.createObjectURL(new Blob([vtt], {type: 'text/vtt;charset=utf-8'}))
+      await nextTick()
+      applyTrackMode()
+    } catch {
+      /* 外挂字幕读取失败静默降级，不干扰视频播放 */
+    }
+  },
+  {immediate: true},
+)
+
+/* ----------------------------------------------------- 中央播放钮显隐 */
+
 const showCtrl = ref(false)
 const CTRL_HIDE_MS = 2500
 let ctrlTimer: ReturnType<typeof setTimeout> | null = null
@@ -56,13 +162,13 @@ function pokeCtrl() {
 
 function onMediaLeave() {
   showCtrl.value = false
+  rateMenuOpen.value = false
   if (ctrlTimer) {
     clearTimeout(ctrlTimer)
     ctrlTimer = null
   }
 }
 
-// 播放中不显示中央钮；播放状态翻转时立即隐藏并清计时
 watch(playing, (p) => {
   if (p) {
     showCtrl.value = false
@@ -73,15 +179,11 @@ watch(playing, (p) => {
     startPosLoop()
   } else {
     stopPosLoop()
-    // 暂停时 timeupdate 不一定再触发，手动对齐一次最终位置
     const el = v.value
     if (el && dragPos.value == null) current.value = el.currentTime
   }
 })
 
-// 播放中的进度刷新：timeupdate 只有约 4Hz（250ms 一跳），进度条肉眼可见
-// 卡顿；播放期间改用 rAF 逐帧读 currentTime（与渲染帧对齐，开销可忽略）。
-// timeupdate 保留：暂停/末尾清记忆等路径仍走它（见 onTimeUpdate）。
 let rafId = 0
 function tickPos() {
   rafId = 0
@@ -100,19 +202,37 @@ function stopPosLoop() {
 }
 
 const shownPos = computed(() => dragPos.value ?? current.value)
-const currentRemote = computed(() => props.remote ?? '')
+const playedPct = computed(() => (duration.value > 0 ? Math.min(100, (shownPos.value / duration.value) * 100) : 0))
+const bufferedPct = computed(() => (duration.value > 0 ? Math.min(100, (bufferedEnd.value / duration.value) * 100) : 0))
+
+function updateBuffered() {
+  const el = v.value
+  if (!el || !el.buffered || el.buffered.length === 0) {
+    bufferedEnd.value = 0
+    return
+  }
+  const now = el.currentTime
+  let end = 0
+  for (let i = 0; i < el.buffered.length; i++) {
+    const s = el.buffered.start(i)
+    const e = el.buffered.end(i)
+    if (now >= s - 1 && now <= e + 1) {
+      end = Math.max(end, e)
+    } else if (e > end && i === el.buffered.length - 1 && end === 0) {
+      end = e
+    }
+  }
+  bufferedEnd.value = end
+}
 
 /* ----------------------------------------------- 记忆续播（localStorage） */
 
 const RESUME_PREFIX = 'cp.video.resume.'
 /** 仅播放到 ≥2s 才落盘（避免初始化阶段覆盖） */
 const RESUME_MIN = 2
-/** 进度写盘节流 5s（timeupdate 频繁，只节流落盘，不影响 UI 进度） */
+/** 进度写盘节流 5s */
 const RESUME_FLUSH_MS = 5000
 
-/** 续播记忆：位置 + 时长。时长一并存是因为进度条的 max 由 duration 决定，
- *  只存位置的话元数据就绪前滑块仍会被 max=0 钳到最左（「先左后跳」没根治）。
- *  存储格式 "sec|dur"；旧格式纯数字按 dur=0 兼容解析。 */
 interface ResumePoint {
   sec: number
   dur: number
@@ -134,7 +254,11 @@ function loadResume(remote: string): ResumePoint | null {
 }
 
 function saveResume(remote: string, sec: number, dur: number) {
-  if (!remote) return
+  // 严格校验就绪态与数值有效性：未就绪、解码失败、小于阈值或接近结尾时绝不写入，
+  // 防止快切/未加载完成把原有续播进度覆盖成 "0|NaN"。
+  if (!remote || !ready.value || failed.value) return
+  if (!Number.isFinite(sec) || !Number.isFinite(dur) || dur <= 0) return
+  if (sec < RESUME_MIN || sec >= dur - 1) return
   try {
     localStorage.setItem(RESUME_PREFIX + remote, sec + '|' + dur)
   } catch {
@@ -152,29 +276,26 @@ function clearResume(remote: string) {
 }
 
 let resumeTimer: ReturnType<typeof setTimeout> | null = null
-function flushResume() {
+function flushResume(targetRemote: string = activeRemote) {
   if (resumeTimer) {
     clearTimeout(resumeTimer)
     resumeTimer = null
   }
   const el = v.value
-  const remote = currentRemote.value
-  if (!el || !remote) return
-  saveResume(remote, el.currentTime, el.duration)
+  if (!el || !targetRemote) return
+  saveResume(targetRemote, el.currentTime, el.duration)
 }
 function scheduleSave() {
   if (resumeTimer) return
   resumeTimer = setTimeout(() => {
     resumeTimer = null
     const el = v.value
-    const remote = currentRemote.value
-    if (!el || !remote) return
-    // 暂停态/失败态不写记忆（用户可能不再继续看）
-    if (playing.value) saveResume(remote, el.currentTime, el.duration)
+    if (!el || !activeRemote) return
+    if (playing.value) saveResume(activeRemote, el.currentTime, el.duration)
   }, RESUME_FLUSH_MS)
 }
 
-/* -------------------------------------------------- 控件 */
+/* -------------------------------------------------- 控件与全屏 */
 
 function togglePlay() {
   const el = v.value
@@ -187,17 +308,36 @@ function seekCommit() {
   if (dragPos.value == null || !v.value) return
   const t = dragPos.value
   v.value.currentTime = t
-  // 立即把显示进度对齐到目标位：否则 dragPos 清空后 shownPos 回落到
-  // current（seek 前的旧值），要等下一个 timeupdate 才追上来 —— 肉眼可见
-  // 「到目标 → 弹回 → 再跳过去」
   current.value = t
   dragPos.value = null
+  flushResume()
+}
+
+function seekBy(delta: number) {
+  const el = v.value
+  if (!el || !ready.value || !Number.isFinite(el.duration) || el.duration <= 0) return
+  const target = Math.min(el.duration, Math.max(0, el.currentTime + delta))
+  el.currentTime = target
+  current.value = target
+  showHud(delta > 0 ? `快进 ${delta} 秒` : `快退 ${Math.abs(delta)} 秒`)
 }
 
 function toggleMute() {
   if (!v.value) return
   muted.value = !muted.value
   v.value.muted = muted.value
+  showHud(muted.value ? '已静音' : `音量 ${Math.round(volume.value * 100)}%`)
+}
+
+function adjustVolume(delta: number) {
+  const el = v.value
+  if (!el) return
+  const next = Math.min(1, Math.max(0, Math.round((volume.value + delta) * 20) / 20))
+  volume.value = next
+  el.volume = next
+  muted.value = next === 0
+  el.muted = muted.value
+  showHud(muted.value ? '已静音' : `音量 ${Math.round(next * 100)}%`)
 }
 
 function onVol(e: Event) {
@@ -209,10 +349,87 @@ function onVol(e: Event) {
   el.muted = muted.value
 }
 
-// 续播 seek 门闩：el.load() 后、续播 seek 完成前，浏览器会以 currentTime=0
-// 触发 timeupdate —— 不设门闩的话 onTimeUpdate 会把已初始化为记忆位置的
-// current 改回 0，进度条「先回最左、seek 完再跳到中间」
+async function toggleFullscreen() {
+  const host = container.value
+  const el = v.value as (HTMLVideoElement & {webkitEnterFullscreen?: () => void}) | null
+  if (!host) return
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen()
+    } else if (host.requestFullscreen) {
+      await host.requestFullscreen()
+    } else if (el?.webkitEnterFullscreen) {
+      el.webkitEnterFullscreen()
+    }
+  } catch {
+    /* 浏览器策略拒绝全屏时静默 */
+  }
+}
+
+function onFullscreenChange() {
+  isFullscreen.value = document.fullscreenElement === container.value
+}
+
+// 键盘快捷键：仅在无输入框聚焦且无弹窗遮挡时响应
+function onKeyDown(e: KeyboardEvent) {
+  if (failed.value || !v.value) return
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  const tag = (e.target as HTMLElement | null)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+  if ((e.target as HTMLElement | null)?.isContentEditable) return
+  if (document.querySelector('.cp-modal-backdrop, .cp-lb')) return
+
+  switch (e.code) {
+    case 'Space':
+      e.preventDefault()
+      togglePlay()
+      break
+    case 'ArrowLeft':
+      e.preventDefault()
+      seekBy(-5)
+      break
+    case 'ArrowRight':
+      e.preventDefault()
+      seekBy(5)
+      break
+    case 'ArrowUp':
+      e.preventDefault()
+      adjustVolume(0.1)
+      break
+    case 'ArrowDown':
+      e.preventDefault()
+      adjustVolume(-0.1)
+      break
+    case 'KeyF':
+      e.preventDefault()
+      void toggleFullscreen()
+      break
+    case 'KeyM':
+      e.preventDefault()
+      toggleMute()
+      break
+    case 'BracketLeft':
+      e.preventDefault()
+      stepRate(-1)
+      break
+    case 'BracketRight':
+      e.preventDefault()
+      stepRate(1)
+      break
+  }
+}
+
+// 续播 seek 门闩：防止 el.load() 初始 currentTime=0 覆盖已恢复的记忆进度
 let resumeSeekPending = false
+
+function onMetaReady(e: Event) {
+  const el = e.target as HTMLVideoElement
+  if (Number.isFinite(el.duration) && el.duration > 0) duration.value = el.duration
+  el.playbackRate = playbackRate.value
+  ready.value = true
+  updateBuffered()
+  applyTrackMode()
+}
 
 function onTimeUpdate() {
   if (dragPos.value != null) return
@@ -220,80 +437,70 @@ function onTimeUpdate() {
   const el = v.value
   if (!el) return
   current.value = el.currentTime
+  updateBuffered()
   // 接近末尾（剩 1s 内）→ 清除记忆，下次进入从 0 开始
-  if (el.duration > 0 && el.currentTime >= el.duration - 1 && currentRemote.value) {
-    clearResume(currentRemote.value)
+  if (el.duration > 0 && el.currentTime >= el.duration - 1 && activeRemote) {
+    clearResume(activeRemote)
     return
   }
   scheduleSave()
 }
 
 function onPause() {
-  // 必须复位 playing：底条图标、中央大钮显隐、scheduleSave 都以它为准。
-  // （此前只 flushResume，暂停后 playing 恒为 true —— 图标停在「暂停」态、
-  // 中央大钮 v-if="showCtrl && !playing" 永不出现。）
   playing.value = false
-  // 暂停立即落盘（用户主动停的，记忆有意义）
   flushResume()
 }
 
 function onEnded() {
-  // ended 也会触发 pause（spec 行为），此处复位只是幂等兜底
   playing.value = false
-  // 播放结束清记忆（避免下次从末尾进入）
-  const remote = currentRemote.value
-  if (remote) clearResume(remote)
+  if (activeRemote) clearResume(activeRemote)
 }
 
 function onError() {
   failed.value = true
-  resumeSeekPending = false // 解码失败时续播 seek 永不到达，门闩必须解除
+  resumeSeekPending = false
 }
 
-/* ----------------------------------------------- 切源：预载 + 记忆续播 seek（不自动播） */
+/* ----------------------------------------------- 切源：预载 + 记忆续播 seek */
 
 watch(
   () => props.url,
   async (url) => {
-    // 切源前 flush 旧源记忆、撤销旧源未触发的续播监听
-    flushResume()
+    // 切源前先用旧 activeRemote 保存旧源记忆，再切换到新 remote
+    flushResume(activeRemote)
+    activeRemote = props.remote ?? ''
     seekCleanup?.()
     seekCleanup = null
-    // load()/换 src 只发 emptied 不发 pause（spec），playing 必须手动复位，
-    // 否则「播放中切到下一个视频」后底条仍显示暂停态、中央大钮被 !playing 挡住
     playing.value = false
     failed.value = false
     ready.value = false
     duration.value = 0
+    bufferedEnd.value = 0
     dragPos.value = null
+    rateMenuOpen.value = false
     if (!url) {
       current.value = 0
       return
     }
-    const last = loadResume(currentRemote.value)
-    // 有续播记忆时进度条立即落在记忆位置（位置与**时长**都从记忆恢复，
-    // 滑块的 max 立刻正确），而不是先从 0 显示、等元数据就绪 seek 完再跳
+    const last = loadResume(activeRemote)
     current.value = last?.sec ?? 0
     if (last?.dur) duration.value = last.dur
     await nextTick()
     const el = v.value
     if (!el) return
     el.load()
-    // 有记忆则 seek 到该位置；不自动 play（保持手动）。
-    // 用一次性 loadedmetadata 事件而不是轮询：事件就是「元数据就绪」的
-    // 精确信号；此前的 setTimeout 自递归在元数据永不到达（解码失败）时
-    // 会在组件卸载后无限空转，且多源连切时多个轮询并存竞争 currentTime。
+    el.playbackRate = playbackRate.value
     if (last != null) {
       resumeSeekPending = true
       const doSeek = () => {
         if (el.duration > 0) {
           el.currentTime = Math.min(last.sec, Math.max(0, el.duration - 0.5))
-          current.value = el.currentTime // 与真实落点对齐（钳制后可能与记忆不同）
+          current.value = el.currentTime
         }
         resumeSeekPending = false
       }
       if (el.readyState >= 1 && el.duration > 0) {
-        doSeek() // 缓存命中时元数据可能已就绪
+        doSeek()
       } else {
         el.addEventListener('loadedmetadata', doSeek, {once: true})
         seekCleanup = () => el.removeEventListener('loadedmetadata', doSeek)
@@ -303,52 +510,87 @@ watch(
   {immediate: true},
 )
 
+onMounted(() => {
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  window.addEventListener('keydown', onKeyDown)
+})
+
 onBeforeUnmount(() => {
-  flushResume()
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  window.removeEventListener('keydown', onKeyDown)
+  flushResume(activeRemote)
   seekCleanup?.()
   seekCleanup = null
   stopPosLoop()
-  v.value?.pause()
+  // 卸载时显式清空 src 并触发 load()，立即释放底层 HTTP 流连接
+  const el = v.value
+  if (el) {
+    el.pause()
+    el.removeAttribute('src')
+    el.load()
+  }
+  if (subBlobUrl.value) {
+    URL.revokeObjectURL(subBlobUrl.value)
+    subBlobUrl.value = ''
+  }
   if (ctrlTimer) {
     clearTimeout(ctrlTimer)
     ctrlTimer = null
+  }
+  if (hudTimer) {
+    clearTimeout(hudTimer)
+    hudTimer = null
   }
 })
 </script>
 
 <template>
-  <div class="cp-media" :class="{failed}" @pointermove="pokeCtrl" @pointerleave="onMediaLeave">
-    <!-- .stage 是「画面区」：它只包住 video 与覆盖其上的中央钮，
-         不含底部控制条。中央钮绝对定位在它里面 ⇒ 天然落在画面正中，
-         不需要知道控制条多高。（此前直接挂在 .cp-media 上，用
-         `top: calc(50% - 34px)` 手动减去半条控制条来"补偿"，可又同时
-         带着 translate(-50%,-50%) —— 后者已做了一次居中，于是补偿量被
-         重复扣了一次，圆钮实测比画面中心高 14px、比整个媒体框中心高
-         34px。补一个定位父级即可根治，别再引入与条高耦合的魔法数。） -->
+  <div
+    ref="container"
+    class="cp-media"
+    :class="{failed, fs: isFullscreen}"
+    @pointermove="pokeCtrl"
+    @pointerleave="onMediaLeave"
+  >
     <div class="stage">
       <video
         ref="v"
         class="surface"
         :src="url"
         preload="metadata"
-        @loadedmetadata="(e: Event) => {duration = (e.target as HTMLVideoElement).duration; ready = true}"
-        @durationchange="(e: Event) => {duration = (e.target as HTMLVideoElement).duration; ready = true}"
+        playsinline
+        @loadedmetadata="onMetaReady"
+        @durationchange="onMetaReady"
+        @progress="updateBuffered"
         @timeupdate="onTimeUpdate"
         @play="playing = true"
         @pause="onPause"
         @ended="onEnded"
         @error="onError"
         @click="togglePlay"
-      ></video>
+        @dblclick="toggleFullscreen"
+      >
+        <track
+          v-if="subBlobUrl"
+          kind="subtitles"
+          :label="subtitle?.label || '字幕'"
+          :src="subBlobUrl"
+          default
+        />
+      </video>
 
-      <!-- 中央播放钮（暂停且鼠标活动时悬浮；静止 2.5s/移出/播放即淡出，
-           保证首帧画面不被遮挡，点击视频画面本身亦可起播） -->
+      <!-- 快捷键 / 倍速瞬时 HUD 胶囊 -->
+      <Transition name="fade">
+        <span v-if="hudText" class="hud">{{ hudText }}</span>
+      </Transition>
+
+      <!-- 中央播放钮 -->
       <Transition name="fade">
         <button
           v-if="showCtrl && !playing && !failed"
           type="button"
           class="big-play"
-          :title="ready ? '播放' : '加载中…'"
+          :title="ready ? '播放 (Space)' : '加载中…'"
           :disabled="!ready"
           @click="togglePlay"
         >
@@ -357,35 +599,82 @@ onBeforeUnmount(() => {
       </Transition>
     </div>
 
-    <!-- 解码失败：仅展示原因，不再提供导出入口 -->
+    <!-- 解码失败 -->
     <div v-if="failed" class="err" role="alert">
       <p class="err-msg">无法解码此媒体（或后端流式响应异常）。</p>
-      <p class="err-sub">请用系统播放器打开该格式，或检查后端连接。</p>
+      <p class="err-sub">请下载后使用本地播放器打开，或检查网络连接。</p>
     </div>
 
     <!-- 底条控制 -->
     <div v-if="!failed" class="bar">
-      <button type="button" class="ctl" title="播放/暂停" @click="togglePlay">
+      <button type="button" class="ctl" title="播放/暂停 (Space)" @click="togglePlay">
         <Icon :name="playing ? 'pause' : 'play'" :size="16" />
       </button>
       <span class="time">{{ fmtDur(shownPos) }}</span>
-      <input
-        class="seek"
-        type="range"
-        min="0"
-        :max="duration || 0"
-        step="0.5"
-        :value="shownPos"
-        title="播放进度"
-        :disabled="!ready || !duration"
-        @input="dragPos = Number(($event.target as HTMLInputElement).value)"
-        @change="seekCommit"
-      />
+
+      <!-- 带缓冲与已播双层轨道的进度条 -->
+      <div class="seek-box">
+        <div class="seek-track" aria-hidden="true">
+          <span class="seek-buf" :style="{width: bufferedPct + '%'}" />
+          <span class="seek-fill" :style="{width: playedPct + '%'}" />
+        </div>
+        <input
+          class="seek"
+          type="range"
+          min="0"
+          :max="duration || 0"
+          step="0.5"
+          :value="shownPos"
+          title="播放进度（←/→ 快退/快进 5 秒）"
+          :disabled="!ready || !duration"
+          @input="dragPos = Number(($event.target as HTMLInputElement).value)"
+          @change="seekCommit"
+        />
+      </div>
+
       <span class="time dim">{{ fmtDur(duration) }}</span>
+
+      <!-- 外挂字幕开关（仅同目录检测到 .srt/.vtt 时显示） -->
+      <button
+        v-if="subBlobUrl"
+        type="button"
+        class="ctl txt-ctl"
+        :class="{on: subEnabled}"
+        :title="`字幕：${subtitle?.label || ''}（点击开关）`"
+        @click="toggleSubtitle"
+      >
+        字幕
+      </button>
+
+      <!-- 倍速选择 -->
+      <div class="rate-wrap">
+        <button
+          type="button"
+          class="ctl txt-ctl"
+          :class="{on: playbackRate !== 1}"
+          title="播放倍速（[ / ] 切换）"
+          @click.stop="rateMenuOpen = !rateMenuOpen"
+        >
+          {{ playbackRate }}x
+        </button>
+        <div v-if="rateMenuOpen" class="rate-pop" @click.stop>
+          <button
+            v-for="r in RATES"
+            :key="r"
+            type="button"
+            class="rate-opt"
+            :class="{on: playbackRate === r}"
+            @click="setRate(r)"
+          >
+            {{ r }}x
+          </button>
+        </div>
+      </div>
+
       <button
         type="button"
         class="ctl"
-        :title="muted ? '取消静音' : '静音'"
+        :title="muted ? '取消静音 (M)' : '静音 (M)'"
         @click="toggleMute"
       >
         <Icon :name="muted || volume === 0 ? 'mute' : 'volume'" :size="16" />
@@ -397,9 +686,17 @@ onBeforeUnmount(() => {
         max="1"
         step="0.05"
         :value="volume"
-        title="音量"
+        title="音量（↑/↓ 调节）"
         @input="onVol"
       />
+      <button
+        type="button"
+        class="ctl"
+        :title="isFullscreen ? '退出全屏 (F)' : '全屏播放 (F)'"
+        @click="toggleFullscreen"
+      >
+        <Icon :name="isFullscreen ? 'minimize' : 'full_screen'" :size="15" />
+      </button>
     </div>
   </div>
 </template>
@@ -413,8 +710,6 @@ onBeforeUnmount(() => {
   background: #000;
 }
 
-/* 画面区：video + 覆盖其上的中央钮。flex:1 吃掉控制条之外的高度，
-   position:relative 让中央钮以它为定位基准（居中即画面正中）。 */
 .stage {
   position: relative;
   display: flex;
@@ -429,9 +724,20 @@ onBeforeUnmount(() => {
   outline: none;
 }
 
-/* 中央播放钮：半透明黑圆钮悬浮在画面上方（媒体控件底，不随主题变化）。
-   定位基准是 .stage（画面区），故 top/left 各 50% + translate(-50%,-50%)
-   即精确居中——不要再加减任何与控制条高度相关的像素。 */
+.hud {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  font-size: 0.857rem;
+  font-weight: 600;
+  color: #fff;
+  background: var(--scrim-media);
+  border-radius: var(--radius-round);
+  pointer-events: none;
+}
+
 .big-play {
   position: absolute;
   top: 50%;
@@ -457,29 +763,22 @@ onBeforeUnmount(() => {
   animation: cpspin 1.2s linear infinite;
 }
 
-/* 中央钮淡入淡出：.fade-* 基元已在 styles/base.css 全局定义，此处不再重复 */
-
 @keyframes cpspin {
   to {
     transform: rotate(360deg);
   }
 }
 
-/* v1.01 真玻璃压在「会动的视频」上 —— 全应用唯一一个 backdrop-filter 跟着
-   逐帧内容跑的面（单实例，代价可控）。刻意用恒定深色玻璃而非 --glass-view：
-   视频明暗不定，light 档白玻璃 / dark 档深玻璃会随主题翻转控件极性；
-   媒体控件按业界惯例（QuickTime/YouTube）恒为深底白字 —— 与 .big-play 的
-   --scrim-media 恒黑罩同一口径（见 theme.css 的注释）。
-   .bar 内的文字/hover/轨道随之改恒定白系（token 纪律豁免同 .big-play）。 */
 .bar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 40px;
+  height: 42px;
   padding: 0 12px;
   background: var(--scrim-media);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  border-top: 1px solid rgba(255, 255, 255, .12);
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
   user-select: none;
 }
 
@@ -488,47 +787,140 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 28px;
+  min-width: 28px;
   height: 28px;
-  color: rgba(255, 255, 255, .92);
+  padding: 0 4px;
+  color: rgba(255, 255, 255, 0.92);
   background: transparent;
   border: none;
   border-radius: var(--radius-ctrl);
+  cursor: pointer;
 }
 
 .ctl:hover {
-  background: rgba(255, 255, 255, .16);
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.txt-ctl {
+  font-size: 0.786rem;
+  font-weight: 600;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.txt-ctl.on {
+  color: var(--accent);
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.rate-wrap {
+  position: relative;
+  flex: none;
+}
+
+.rate-pop {
+  position: absolute;
+  right: 0;
+  bottom: 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  min-width: 64px;
+  background: rgba(20, 20, 24, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius-ctrl);
+  z-index: var(--z-raise);
+}
+
+.rate-opt {
+  padding: 4px 8px;
+  font-size: 0.786rem;
+  color: rgba(255, 255, 255, 0.88);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-ctrl);
+  cursor: pointer;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.rate-opt:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.rate-opt.on {
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .time {
   flex: none;
-  min-width: 44px;
+  min-width: 42px;
   font-size: 0.786rem;
-  color: rgba(255, 255, 255, .85);
+  color: rgba(255, 255, 255, 0.85);
   font-variant-numeric: tabular-nums;
 }
 
 .time.dim {
-  color: rgba(255, 255, 255, .55);
+  color: rgba(255, 255, 255, 0.55);
 }
 
-.seek,
-.vol {
-  --track: color-mix(in srgb, #fff 30%, transparent);
-  appearance: none;
+/* 进度条外框：底层显示总轨、缓冲段与已播段，顶层透明 range 负责拖动 */
+.seek-box {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 18px;
+  display: flex;
+  align-items: center;
+}
+
+.seek-track {
+  position: absolute;
+  left: 0;
+  right: 0;
   height: 4px;
   border-radius: var(--radius-round);
-  background: var(--track);
-  outline: none;
+  background: rgba(255, 255, 255, 0.24);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.seek-buf {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: rgba(255, 255, 255, 0.45);
+}
+
+.seek-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--accent);
 }
 
 .seek {
-  flex: 1;
-  min-width: 0;
+  position: relative;
+  width: 100%;
+  appearance: none;
+  height: 18px;
+  background: transparent;
+  outline: none;
+  margin: 0;
+  cursor: pointer;
 }
 
 .vol {
-  width: 72px;
+  appearance: none;
+  width: 68px;
+  height: 4px;
+  border-radius: var(--radius-round);
+  background: rgba(255, 255, 255, 0.3);
+  outline: none;
 }
 
 .seek::-webkit-slider-thumb,
@@ -539,8 +931,7 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--accent);
   border: none;
-  /* 深色玻璃条上的滑块描圈：恒白（同 .big-play 的豁免口径，不随主题） */
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, .85);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85);
 }
 
 .seek:disabled {
@@ -562,8 +953,6 @@ onBeforeUnmount(() => {
 
 .err-msg {
   margin: 0;
-  /* 媒体区恒黑底（不随明暗主题）：从语义色派生亮变体，
-     保证两主题下黑底上均可读，且源头仍走 token */
   color: color-mix(in srgb, var(--err) 70%, #fff);
   font-weight: 600;
 }
@@ -576,5 +965,16 @@ onBeforeUnmount(() => {
 
 .cp-media:not(.failed) .err {
   display: none;
+}
+
+@media (max-width: 640px) {
+  .vol {
+    display: none;
+  }
+
+  .bar {
+    gap: 5px;
+    padding: 0 8px;
+  }
 }
 </style>

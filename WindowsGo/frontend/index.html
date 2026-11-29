@@ -2,12 +2,18 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8"/>
-    <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+    <meta content="width=device-width, initial-scale=1.0, viewport-fit=cover" name="viewport"/>
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"/>
     <meta http-equiv="Pragma" content="no-cache"/>
     <meta http-equiv="Expires" content="0"/>
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f3f3"/>
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1a1a1e"/>
+    <meta name="apple-mobile-web-app-capable" content="yes"/>
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
     <title>CloudPrism</title>
     <link rel="icon" type="image/png" href="/brand.png"/>
+    <link rel="apple-touch-icon" href="/brand.png"/>
+    <link rel="manifest" href="/manifest.json"/>
     <script>
         // 首屏主题：HTML 解析完成前应用缓存主题，避免浅色闪白/深色闪黑。
         // 取值口径与 frontend/src/lib/theme.ts 镜像（KEY: cp-theme，
@@ -50,6 +56,11 @@
     <style>
         #boot-loading{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#f3f3f3;color:#616161;font-family:"Segoe UI","Microsoft YaHei",sans-serif;z-index:50}
         html[data-theme="dark"] #boot-loading{background:#1a1a1e;color:#a1a1ab}
+        /* 跟随系统深色模式时同样直接进入暗色启动屏，防止首次加载白屏闪瞎 */
+        @media (prefers-color-scheme: dark){
+            html[data-theme="auto"] #boot-loading,html:not([data-theme]) #boot-loading{background:#1a1a1e;color:#a1a1ab}
+            html[data-theme="auto"] .boot-bar,html:not([data-theme]) .boot-bar{background:rgba(255,255,255,.10)}
+        }
         /* 启动画面：应用图标 + 品牌色呼吸光晕（加载的「活着」感），
            下方一条滑动进度槽取代朴素的旋转圈 */
         .boot-logo{width:56px;height:56px;border-radius:14px;animation:bpulse 1.6s ease-in-out infinite;box-shadow:0 4px 18px rgba(0,103,184,.35)}

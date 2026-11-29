@@ -111,6 +111,8 @@ interface Ui {
 
   // —— 访问来源（true = 本机 127.0.0.1；false = WireGuard/局域网远端设备）——
   isLocal: boolean
+  /** 目录树刷新代际：新建/重命名/删除目录或切换密库时递增，触发 DirTree 自动同步 */
+  treeVersion: number
 }
 
 export const ui = reactive<Ui>({
@@ -132,7 +134,18 @@ export const ui = reactive<Ui>({
   crumbs: [],
   settings: {},
   isLocal: true,
+  treeVersion: 0,
 })
+
+/** 自然排序器：使 ep2 排在 ep10 之前，文件夹始终置顶。 */
+const naturalCollator = new Intl.Collator('zh-CN', {numeric: true, sensitivity: 'base'})
+
+function sortEntriesNatural(list: appstate.FileEntry[]): appstate.FileEntry[] {
+  return [...list].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+    return naturalCollator.compare(a.display, b.display)
+  })
+}
 
 /* ---------------------------------------------------------------- 事件流 */
 
@@ -500,7 +513,8 @@ export async function listDir(
     ui.multi = []
   }
   try {
-    const entries = await Files.List(remote, !!opts.silent)
+    const raw = await Files.List(remote, !!opts.silent)
+    const entries = sortEntriesNatural(raw ?? [])
     if (seq !== ui.seq) return null // 期间已切换目录
     if (opts.silent) {
       // 仅在条目集合变化时写回，保留当前 sel 避免闪烁
@@ -568,6 +582,14 @@ function resetBrowse() {
   ui.multi = []
   ui.crumbs = []
   ui.seq++
+  ui.treeVersion++
+}
+
+/** 切换到另一个已连接密库后重置浏览态并立即拉取新库根目录（VaultsView 切库复用）。 */
+export function afterVaultSwitch() {
+  resetBrowse()
+  ui.page = 'files'
+  void listDir('')
 }
 
 /** 单选（普通单击 / 右键目标）：sel 与 multi 同步为该项，长度=1 即非批量态。 */
@@ -997,6 +1019,7 @@ export async function newFolder(display: string, parentRemote: string = ui.remot
   if (!display) return
   try {
     await Files.NewFolder(parentRemote, display)
+    ui.treeVersion++
     showSuccess(`已创建文件夹「${display}」`)
     // 若建在当前浏览目录则刷新视图；建在其它目录时仅提示
     if (parentRemote === ui.remote) void reloadDir()
@@ -1011,6 +1034,7 @@ export async function renameSel(newDisplay: string) {
   if (!e || !newDisplay || newDisplay === e.display) return
   try {
     await Files.Rename(e.remote, newDisplay)
+    if (e.isDir) ui.treeVersion++
     void reloadDir()
   } catch (err) {
     showError('重命名失败：' + unwrap(err).message)
@@ -1033,6 +1057,7 @@ export async function deleteSel() {
   if (!list.length) return
   try {
     const {enqueued} = await Files.Delete(list.map((e) => e.remote))
+    if (list.some((e) => e.isDir)) ui.treeVersion++
     // 只摘远端路径命中的那些，不整表清空（后台刷新可能已经换了目录）
     const gone = new Set(list.map((e) => e.remote))
     if (ui.entries) ui.entries = ui.entries.filter((e) => !gone.has(e.remote))

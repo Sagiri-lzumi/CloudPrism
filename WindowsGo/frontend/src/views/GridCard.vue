@@ -74,14 +74,39 @@ const loading = ref(false)
 // 一张图"的跳变；淡入让网格的加载过程看起来是渐次填满的。
 const imgLoaded = ref(false)
 
+const cardEl = ref<HTMLElement | null>(null)
 let disposed = false
+let mediaTriggered = false
+let observer: IntersectionObserver | null = null
 /** 抽帧任务句柄：卸载时 cancel，避免排队中的任务白跑一趟 */
 let coverTask: CoverHandle | null = null
 
-onMounted(() => {
-  if (up.value) return
+function triggerMediaLoad() {
+  if (disposed || mediaTriggered || up.value) return
+  mediaTriggered = true
   if (isImg.value) void loadThumb()
   else if (isVideo.value) void loadCover()
+}
+
+onMounted(() => {
+  if (up.value || (!isImg.value && !isVideo.value)) return
+  // 使用 IntersectionObserver 按视口懒加载（提前 240px 预载）：大目录下避免一次
+  // 涌入上百个缩略图/视频封面请求打满带宽或令牌上限。
+  if (typeof IntersectionObserver !== 'undefined' && cardEl.value) {
+    observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          observer?.disconnect()
+          observer = null
+          triggerMediaLoad()
+        }
+      },
+      {rootMargin: '240px 0px'},
+    )
+    observer.observe(cardEl.value)
+  } else {
+    triggerMediaLoad()
+  }
 })
 
 async function loadThumb() {
@@ -130,6 +155,8 @@ function onThumbErr() {
 
 onBeforeUnmount(() => {
   disposed = true
+  observer?.disconnect()
+  observer = null
   coverTask?.cancel()
   coverTask = null
   if (thumb.value) void revoke(thumb.value).catch(() => {})
@@ -185,6 +212,7 @@ const metaLabel = computed(() => (props.entry.isDir ? '文件夹' : fmtSize(prop
        是「空白区菜单」，条目动作菜单等于失效（实测：右键卡片与右键列表行都只弹
        「新建文件夹/上传文件…/上传文件夹…/刷新」）。⋯ 按钮的 @click.stop 同理。 -->
   <figure
+    ref="cardEl"
     class="gc"
     :class="{sel: isSel(entry), up: !!up}"
     @click="onSelect"

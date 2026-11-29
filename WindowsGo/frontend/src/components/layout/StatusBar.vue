@@ -7,17 +7,20 @@
 <script setup lang="ts">
 import {computed} from 'vue'
 import {ui, navigate} from '../../lib/store'
+import {fmtSize} from '../../lib/format'
 import Icon from '../fluent/Icon.vue'
 
 const snap = computed(() => ui.snap)
 
-// 统计阶段（statsDone=false 且总数>0 才显示：后端重启后自动跑一轮）
-// 快照无「已核对数」字段（statsDone 为完成标记 bool），故只展示总数
+// 空间统计摘要：statsTotal 语义为字节数、statsFiles 为文件数（修正此前把字节当项数的错配）
 const statsLabel = computed(() => {
   const s = snap.value
-  if (!s?.connected || s.statsDone || s.statsTotal <= 0) return ''
-  const err = s.statsFailed ? '（部分失败）' : ''
-  return `完整性核对中（共 ${s.statsTotal} 项）${err}`
+  if (!s?.connected) return ''
+  if (s.statsFailed) return '空间统计部分失败'
+  if (s.statsDone && s.statsFiles > 0) {
+    return `${s.statsFiles} 个文件 · ${fmtSize(s.statsTotal)}`
+  }
+  return ''
 })
 
 const connected = computed(() => !!snap.value?.connected)
@@ -32,6 +35,11 @@ const connecting = computed(() => ui.opBusy && !connected.value)
       <span v-if="connecting" class="state-text">{{ ui.opText || '正在连接…' }}</span>
       <span v-else-if="connected" class="state-text">已连接</span>
       <span v-else class="state-text">未连接</span>
+    </span>
+
+    <span v-if="!ui.isLocal" class="aux remote-tag" title="当前通过远端网络（WireGuard/局域网）访问">
+      <Icon name="globe" :size="12" />
+      远程访问
     </span>
 
     <span class="spacer" />

@@ -1,0 +1,23 @@
+{
+  "name": "CloudPrism",
+  "short_name": "CloudPrism",
+  "description": "零知识端到端加密云存储浏览器与私人媒体播放端",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1a1a1e",
+  "theme_color": "#0067b8",
+  "icons": [
+    {
+      "src": "/brand.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/brand.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

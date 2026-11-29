@@ -14,11 +14,11 @@ import {computed, onBeforeUnmount, ref, watch} from 'vue'
 import {ui, mediaUrl, revoke, downloadSel, exportSel, selectEntry} from '../lib/store'
 import {fmtSize} from '../lib/format'
 import {kindOf, KIND_ICON} from '../lib/media'
-import {DocTooLargeError, fetchWholeViaRanges} from '../lib/docBlob'
 import Icon from '../components/fluent/Icon.vue'
 import Button from '../components/fluent/Button.vue'
 import ProgressBar from '../components/fluent/ProgressBar.vue'
-import MediaPlayer from '../components/layout/MediaPlayer.vue'
+import MediaPlayer, {type SubtitleSource} from '../components/layout/MediaPlayer.vue'
+import ImageLightbox from '../components/ImageLightbox.vue'
 import {ApiCode, unwrap} from '../lib/api'
 
 const sel = computed(() => ui.sel)
@@ -27,19 +27,31 @@ const sel = computed(() => ui.sel)
 const isDir = computed(() => !!sel.value?.isDir)
 const kind = computed(() => (sel.value && !isDir.value ? kindOf(sel.value.display) : 'other'))
 
+/** 当前目录下所有图片条目，供全屏看图 Lightbox 左右切换。 */
+const imageEntries = computed(() =>
+  (ui.entries ?? []).filter((e) => !e.isDir && kindOf(e.display) === 'image'),
+)
+const curImageIndex = computed(() => {
+  const cur = sel.value
+  if (!cur || kind.value !== 'image') return -1
+  return imageEntries.value.findIndex((e) => e.remote === cur.remote)
+})
+const lightboxOpen = ref(false)
+
+function stepImage(delta: -1 | 1) {
+  const idx = curImageIndex.value
+  const list = imageEntries.value
+  if (idx < 0 || !list.length) return
+  const next = list[idx + delta]
+  if (next) selectEntry(next)
+}
+
 /* ------------------------------------------------ 代理 URL 生命周期 */
 
-/** 当前签发的预览 URL（图片/文本/媒体共用；签发即记账，更换时吊销） */
+/** 当前签发的预览 URL（图片/文本/PDF/媒体共用；签发即记账，更换时吊销） */
 const url = ref('')
-
-/* PDF 的本地 objectURL（拼好的整份 Blob）与失败文案。
-   声明位置**必须**在下面 watch 之前：watch 带 immediate，首次选中就在 setup 期间
-   同步跑一轮，而那一轮开头要清空/吊销这两个值 —— 若把它们挪进下方「PDF」小节声明，
-   首次选中必然撞上 const 的 TDZ 抛 ReferenceError，表现为「面板一挂就白屏」。
-   （同类坑：`<script setup>` 里所有被 immediate watch 摸到的状态都得先声明。）
-   细节与根因见 lib/docBlob.ts 文件头。 */
-const pdfUrl = ref('')
-const pdfErr = ref('')
+/** 同目录自动匹配到的外挂字幕源（视频专属；更换时吊销其 /s/ 令牌） */
+const subtitle = ref<SubtitleSource | null>(null)
 /** 文本预览内容与状态 */
 const text = ref('')
 const textErr = ref('')
@@ -50,27 +62,44 @@ const loadErr = ref('')
 // 代际：快速切换条目时旧 URL 请求/吊销不串台
 let urlGen = 0
 let curUrl = ''
+let curSubUrl = ''
 
-/* `immediate: true` 是必需的，不是可选优化。检查器在 FilesView 里是
-   `v-if="showInspector"` 条件渲染，而 showInspector = 偏好开启 && 有选中条目 ——
-   即「首次选中」时本组件才刚挂载，此时 sel 早已有值。若沿用默认（非 immediate），
-   watch 只监听后续变化，首次选中被永久吞掉：url 恒为空，正文落进末尾兜底分支，
-   显示成「此类型不支持内嵌预览」。实测首点无 /api/preview/mediaurl 请求、
-   换选第二张才出图，即为此症。（此前检查器常驻右栏，不存在挂载即选中，故未暴露。） */
+/** 在当前目录中寻找与视频同名的外挂加密字幕（.vtt 优先于 .srt，兼容 .zh/.chs 语言后缀）。 */
+function findCompanionSubtitle(videoDisplay: string) {
+  const dot = videoDisplay.lastIndexOf('.')
+  if (dot <= 0) return null
+  const stem = videoDisplay.slice(0, dot).toLowerCase()
+  const list = ui.entries ?? []
+  const candidates = list.filter((x) => {
+    if (x.isDir) return false
+    const low = x.display.toLowerCase()
+    if (!low.endsWith('.vtt') && !low.endsWith('.srt')) return false
+    const subStem = low.slice(0, low.lastIndexOf('.'))
+    return subStem === stem || subStem.startsWith(stem + '.')
+  })
+  if (!candidates.length) return null
+  candidates.sort((a, b) => {
+    const aVtt = a.display.toLowerCase().endsWith('.vtt') ? 0 : 1
+    const bVtt = b.display.toLowerCase().endsWith('.vtt') ? 0 : 1
+    return aVtt - bVtt
+  })
+  return candidates[0]
+}
+
 watch(sel, async (e) => {
   const gen = ++urlGen
   url.value = ''
   text.value = ''
   textErr.value = ''
   loadErr.value = ''
+  subtitle.value = null
+  if (kind.value !== 'image') lightboxOpen.value = false
   loading.value = true
-  // 回收上一枚令牌（幂等：吊销不存在的令牌无害）
+  // 回收上一枚媒体令牌与字幕令牌
   if (curUrl) void revoke(curUrl).catch(() => {})
   curUrl = ''
-  // 整份 PDF 的 blob URL 与令牌 URL 是两笔账，更换条目时一并回收（否则内存只增不减）
-  if (pdfUrl.value) URL.revokeObjectURL(pdfUrl.value)
-  pdfUrl.value = ''
-  pdfErr.value = ''
+  if (curSubUrl) void revoke(curSubUrl).catch(() => {})
+  curSubUrl = ''
   // 非预览类文件（如压缩包/exe 等）不需要签发流式代理令牌，避免白拉远端文件头
   if (!e || isDir.value || kind.value === 'other') {
     loading.value = false
@@ -79,23 +108,42 @@ watch(sel, async (e) => {
   try {
     const u = await mediaUrl(e)
     if (gen !== urlGen) {
-      // 期间又切换了条目：立刻归还刚签发的令牌，避免泄漏
       void revoke(u).catch(() => {})
       return
     }
     url.value = u
     curUrl = u
     if (kind.value === 'text') void loadText(u, gen)
-    else if (kind.value === 'pdf') void loadPdf(u, gen)
+    else if (kind.value === 'video') void loadCompanionSub(e.display, gen)
     loading.value = false
   } catch (err) {
     const apiErr = unwrap(err)
     if (gen !== urlGen) return
     loading.value = false
-    // 锁定类错误不打断浏览（store 已 toast；此处静默）
     loadErr.value = apiErr.code === ApiCode.Locked ? '' : apiErr.message
   }
 }, {immediate: true})
+
+/** 异步为视频签发同目录外挂加密字幕的 /s/ 令牌（失败静默降级）。 */
+async function loadCompanionSub(videoDisplay: string, gen: number) {
+  const subEntry = findCompanionSubtitle(videoDisplay)
+  if (!subEntry) return
+  try {
+    const su = await mediaUrl(subEntry)
+    if (gen !== urlGen) {
+      void revoke(su).catch(() => {})
+      return
+    }
+    curSubUrl = su
+    subtitle.value = {
+      label: subEntry.display,
+      url: su,
+      isSrt: subEntry.display.toLowerCase().endsWith('.srt'),
+    }
+  } catch {
+    /* 字幕加载失败不打断视频播放 */
+  }
+}
 
 /** 文本预览拉取上限：2MiB 够预览任何常规文本；PDF 有 PDF_INLINE_MAX，
  *  文本此前没有 —— resp.text() 会把 500MB 日志整个拉进内存。 */
@@ -159,38 +207,12 @@ function onImgErr() {
 
 /* ------------------------------------------------------------------ PDF */
 
-/** 内嵌 PDF 的体积上限：整份进内存（Blob）换阅读器必然可读，超限只给下载。
-    128MiB 是「这个大小的 PDF 浏览器自己也未必扛得住」的保守线，不是传输上限。 */
-const PDF_INLINE_MAX = 128 * 1024 * 1024
-
 /**
- * 取全 PDF 再喂给 iframe。
- * 为什么不能直接把令牌 URL 给 iframe：见 lib/docBlob.ts 的文件头（阅读器不续请，
- * >2MiB 的 PDF 只会拿到被截断的首段）。失败只影响内嵌，下载路径照旧可用。
- */
-async function loadPdf(u: string, gen: number) {
-  try {
-    const got = await fetchWholeViaRanges(u, PDF_INLINE_MAX)
-    if (gen !== urlGen) return
-    pdfUrl.value = URL.createObjectURL(got.blob)
-    // 整份已在本地：令牌没必要继续占着注册表名额
-    void revoke(u).catch(() => {})
-  } catch (err) {
-    if (gen !== urlGen) return
-    pdfErr.value =
-      err instanceof DocTooLargeError
-        ? `此 PDF 约 ${fmtSize(err.total)}，超过内嵌预览上限，请下载后查看`
-        : 'PDF 载入失败（网络或解码错误）'
-  }
-}
-
-/**
- * PDF「新窗口打开」：给的是已取全的 blob URL。
- * 不能在卸载后仍然有效（blob URL 随本组件吊销），但主路径是面板内嵌阅读器，
- * 这里只是阅读器被浏览器策略禁用时的兜底。
+ * PDF「新窗口打开」：后端 /s/ 对无 Range 请求直接流式返回 200 OK 全量，
+ * 浏览器内置阅读器可直接流式打开，无需再通过 docBlob 在前端拼整份 Blob。
  */
 function openPdfTab() {
-  if (pdfUrl.value) window.open(pdfUrl.value, '_blank', 'noopener')
+  if (url.value) window.open(url.value, '_blank', 'noopener')
 }
 
 // 超大文本只保留首尾各若干行，避免长文档拖垮渲染
@@ -207,9 +229,8 @@ onBeforeUnmount(() => {
   urlGen++ // 阻止在途请求回写
   if (curUrl) void revoke(curUrl).catch(() => {})
   curUrl = ''
-  // blob URL 的生命周期挂在本组件上；不显式吊销就会留到整页卸载
-  if (pdfUrl.value) URL.revokeObjectURL(pdfUrl.value)
-  pdfUrl.value = ''
+  if (curSubUrl) void revoke(curSubUrl).catch(() => {})
+  curSubUrl = ''
 })
 
 /* ------------------------------------------------------- 展示派生 */
@@ -218,12 +239,12 @@ onBeforeUnmount(() => {
 const title = computed(() => sel.value?.display ?? '')
 const metaKind = computed(() => (isDir.value ? '目录' : {video: '视频', audio: '音频', image: '图片', text: '文本', pdf: 'PDF', other: '文件'}[kind.value]))
 const meta = computed(() => {
-  // 不靠非空断言：当前靠模板分支惰性求值兜底，但任何在分支外引用 meta
-  // 的改动都会运行时炸 —— 空值守卫只花一行
   const e = sel.value
   if (!e) return ''
   const size = isDir.value ? '' : fmtSize(e.size)
-  return [metaKind.value, size, e.remote].filter(Boolean).join(' · ')
+  // 文件名加密开启时，e.remote 是密文路径，不应直接裸露在信息栏里
+  const pathPart = ui.snap?.filenameEnc ? '' : e.remote
+  return [metaKind.value, size, pathPart].filter(Boolean).join(' · ')
 })
 
 // 图片可预览类别专用图标（信息页大头像）
@@ -267,8 +288,17 @@ const leadText = computed(() => {
         <span class="head-icon"><Icon :name="bigIcon" :size="20" /></span>
         <div class="head-text">
           <h2 class="name" :title="title">{{ title }}</h2>
-          <p class="meta" :title="sel.remote">{{ meta }}</p>
+          <p class="meta" :title="meta">{{ meta }}</p>
         </div>
+        <button
+          v-if="url && kind === 'image'"
+          type="button"
+          class="head-act"
+          title="全屏看图（缩放 / 左右切换）"
+          @click="lightboxOpen = true"
+        >
+          <Icon name="full_screen" :size="16" />
+        </button>
       </header>
 
       <!-- 正文分流 -->
@@ -278,26 +308,31 @@ const leadText = computed(() => {
           <div class="ring"><ProgressBar indeterminate /></div>
         </div>
 
-        <!-- 签发/解码失败：显式报错 + 下载兜底。
-             此前该行带 `kind !== 'image'` 守卫、且排在图片分支之后，导致图片
-             签发失败时错误被吞掉，还会一路落进末尾兜底分支被说成「此类型不
-             支持内嵌预览」—— 把故障描述成「本就不支持」，是最难排查的假象。 -->
+        <!-- 签发/解码失败：显式报错 + 下载兜底 -->
         <div v-else-if="loadErr" class="center err-line">
           <p>{{ loadErr }}</p>
           <Button icon="download" @click="downloadSel">下载</Button>
         </div>
 
-        <!-- 视频 / 音频：令牌流内嵌播放器（remote 用于记忆续播 key） -->
+        <!-- 视频 / 音频：令牌流内嵌播放器（remote 用于记忆续播，subtitle 为自动匹配的加密字幕） -->
         <MediaPlayer
           v-else-if="url && (kind === 'video' || kind === 'audio')"
           :url="url"
           :display="sel.display"
           :remote="sel.remote"
+          :subtitle="subtitle"
         />
 
-        <!-- 图片：代理 URL 直显（解码失败由 onImgErr 置 loadErr，走上面的错误分支） -->
-        <div v-else-if="url && kind === 'image'" class="center">
-          <img class="img" :src="url" alt="" @error="onImgErr" />
+        <!-- 图片：代理 URL 直显；单击/双击可进入全屏 Lightbox 缩放与同目录切换 -->
+        <div v-else-if="url && kind === 'image'" class="center img-stage">
+          <img
+            class="img clickable"
+            :src="url"
+            alt=""
+            title="点击全屏看图"
+            @click="lightboxOpen = true"
+            @error="onImgErr"
+          />
         </div>
 
         <!-- 文本：fetch 后纯文本渲染 -->
@@ -309,37 +344,12 @@ const leadText = computed(() => {
           <div v-else-if="!url && !loading" class="center"><p>无法读取文本</p></div>
         </div>
 
-        <!-- PDF：交给浏览器内置阅读器（缩放/翻页/搜索/打印都不必自己实现），
-             但**不能**把 /s/ 的令牌 URL 直接给它。Chromium 的 PDFium 阅读器只发
-             一次请求、且不带 Range；而 /s/ 对无 Range 请求也回 206 + 首段
-             （pkg/streaming 的 MaxResponseBytes = 2MiB），阅读器拿到截断的 206 后
-             **不会**补 Range 请求 ⇒ >2MiB 的 PDF 只读得到前 2MiB，且不报任何错。
-             实测：3.4MiB 的 PDF 走直连只有 1 个 /s/ 请求、共 2MiB、再无续请。
-             故先按 Range 分片把整份拼成 Blob（lib/docBlob.ts），再把 blob: URL 交给
-             iframe —— 对阅读器而言 blob 是一个完整、可随机访问的源，行为与整份 200
-             响应一致（已用静态 200 服务器对照验证过接管行为）。
-             不设 sandbox：PDF 阅读器在 Chromium 里是个扩展文档，加 sandbox
-             会把它整个挡掉、退化成空白页。 -->
-        <div v-else-if="kind === 'pdf' && !pdfUrl && !pdfErr" class="center">
-          <div class="ring"><ProgressBar indeterminate /></div>
-          <p class="sub2">正在取回整份 PDF…</p>
-        </div>
-
-        <div v-else-if="pdfUrl && kind === 'pdf'" class="pdf-wrap">
-          <iframe class="pdf" :src="pdfUrl" :title="`PDF 预览：${sel.display}`" />
+        <!-- PDF：后端 /s/ 无 Range 直接流式返回 200 OK 全量，同源 iframe 直接渲染 -->
+        <div v-else-if="url && kind === 'pdf'" class="pdf-wrap">
+          <iframe class="pdf" :src="url" :title="`PDF 预览：${sel.display}`" />
           <div class="pdf-foot">
             <Button icon="view" @click="openPdfTab">新窗口打开</Button>
             <Button icon="download" @click="downloadSel">下载</Button>
-          </div>
-        </div>
-
-        <!-- PDF 取全失败/超限：与上面 loadErr 同理，必须给出原因而不是落进
-             「此类型不支持内嵌预览」的兜底分支 —— 后者会把故障说成设计取舍。 -->
-        <div v-else-if="pdfErr" class="center err-line">
-          <p>{{ pdfErr }}</p>
-          <div class="actions">
-            <Button icon="download" @click="downloadSel">下载</Button>
-            <Button icon="share" @click="exportSel">解密导出</Button>
           </div>
         </div>
 
@@ -348,14 +358,29 @@ const leadText = computed(() => {
           <Icon :name="bigIcon" :size="56" class="dim" />
           <p class="lead2">{{ leadText }}</p>
           <p class="sub2" v-if="!isDir">
-            可直接下载，或解密导出后用本地应用打开。
+            {{ ui.isLocal ? '可直接下载，或解密导出后用本地应用打开。' : '可直接下载到当前设备查看。' }}
           </p>
           <div class="actions">
             <Button icon="download" @click="downloadSel">下载</Button>
-            <Button icon="share" @click="exportSel">解密导出</Button>
+            <Button v-if="ui.isLocal" icon="share" @click="exportSel">解密导出</Button>
           </div>
         </div>
       </div>
+
+      <!-- 全屏看图 Lightbox -->
+      <ImageLightbox
+        :open="lightboxOpen && !!url && kind === 'image'"
+        :url="url"
+        :display="title"
+        :index="curImageIndex"
+        :total="imageEntries.length"
+        :has-prev="curImageIndex > 0"
+        :has-next="curImageIndex >= 0 && curImageIndex < imageEntries.length - 1"
+        @close="lightboxOpen = false"
+        @prev="stepImage(-1)"
+        @next="stepImage(1)"
+        @download="downloadSel"
+      />
     </template>
   </aside>
 </template>
@@ -403,7 +428,27 @@ const leadText = computed(() => {
 }
 
 .head-text {
+  flex: 1;
   min-width: 0;
+}
+
+.head-act {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  color: var(--text2);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-ctrl);
+  cursor: pointer;
+}
+
+.head-act:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--accent);
 }
 
 .name {
@@ -455,6 +500,10 @@ const leadText = computed(() => {
   max-height: 100%;
   object-fit: contain;
   user-select: none;
+}
+
+.img.clickable {
+  cursor: zoom-in;
 }
 
 .dim {

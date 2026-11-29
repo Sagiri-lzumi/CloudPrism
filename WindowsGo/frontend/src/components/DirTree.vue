@@ -5,11 +5,14 @@
   渲染：把树拍平为 visible 列表（仅展开的节点子孙），用 depth 缩进。
 -->
 <script setup lang="ts">
-import {computed, ref} from 'vue'
+import {computed, ref, watch} from 'vue'
+import type {appstate} from '../types/appstate'
 import {ui, listDir} from '../lib/store'
 import {Files, unwrap} from '../lib/api'
 import {showError} from '../lib/toast'
 import Icon from '../components/fluent/Icon.vue'
+
+const naturalCollator = new Intl.Collator('zh-CN', {numeric: true, sensitivity: 'base'})
 
 interface TreeNode {
   remote: string
@@ -29,6 +32,20 @@ const root = ref<TreeNode>({
 
 const current = computed(() => ui.remote)
 
+/** 把列目录结果里的子文件夹转为树节点（自然排序）。 */
+function entriesToDirNodes(entries: appstate.FileEntry[]): TreeNode[] {
+  return (entries ?? [])
+    .filter((e) => e.isDir)
+    .sort((a, b) => naturalCollator.compare(a.display, b.display))
+    .map((e) => ({
+      remote: e.remote,
+      label: e.display,
+      children: null,
+      expanded: false,
+      loading: false,
+    }))
+}
+
 /** 拍平树为可见列表（仅展开节点的子孙），记录 depth 供缩进 */
 const visible = computed(() => {
   const out: Array<{node: TreeNode; depth: number}> = []
@@ -42,21 +59,13 @@ const visible = computed(() => {
   return out
 })
 
-async function loadChildren(node: TreeNode) {
-  if (node.children !== null) return
+async function loadChildren(node: TreeNode, force = false) {
+  if (!force && node.children !== null) return
+  if (node.loading) return
   node.loading = true
   try {
     const entries = await Files.List(node.remote)
-    const dirs = (entries ?? [])
-      .filter((e) => e.isDir)
-      .sort((a, b) => a.display.localeCompare(b.display, 'zh-CN'))
-    node.children = dirs.map((e) => ({
-      remote: e.remote,
-      label: e.display,
-      children: null,
-      expanded: false,
-      loading: false,
-    }))
+    node.children = entriesToDirNodes(entries ?? [])
   } catch (e) {
     showError('加载目录失败：' + unwrap(e).message)
     node.children = []
@@ -64,6 +73,50 @@ async function loadChildren(node: TreeNode) {
     node.loading = false
   }
 }
+
+/** 根据已展开路径同步刷新根节点（避免目录增删/改名/切库后树永久停留在旧缓存）。 */
+function resetTreeAndReload() {
+  root.value.children = null
+  root.value.expanded = true
+  if (!ui.snap?.connected) return
+  // 若文件页已经把根目录列表加载好了，直接复用，避免挂载时重复发一次 Files.List('')
+  if (ui.remote === '' && ui.entries !== null) {
+    root.value.children = entriesToDirNodes(ui.entries)
+    return
+  }
+  void loadChildren(root.value, true)
+}
+
+// 监听目录结构变更代际与密库切换：树节点自动刷新，不再陈旧冻结
+watch(
+  () => [
+    ui.treeVersion,
+    ui.snap?.backendId ?? '',
+    ui.snap?.vaultPath ?? '',
+    ui.snap?.vaultName ?? '',
+    !!ui.snap?.connected,
+  ],
+  () => {
+    resetTreeAndReload()
+  },
+)
+
+// 文件页加载完根目录时同步回填目录树（既省一次请求，又让新建/删除后立刻反映）
+watch(
+  () => [ui.remote, ui.entries] as const,
+  ([remote, entries]) => {
+    if (remote === '' && entries !== null) {
+      // 保留已展开子树的展开状态（按 remote 复用既有子节点引用）
+      const prevMap = new Map((root.value.children ?? []).map((c) => [c.remote, c]))
+      const next = entriesToDirNodes(entries).map((n) => {
+        const old = prevMap.get(n.remote)
+        return old ? {...old, label: n.label} : n
+      })
+      root.value.children = next
+    }
+  },
+  {immediate: true},
+)
 
 async function toggle(node: TreeNode) {
   node.expanded = !node.expanded
@@ -109,8 +162,10 @@ function findPath(node: TreeNode, target: string, acc: Array<{label: string; rem
   return false
 }
 
-// 根节点首次加载
-void loadChildren(root.value)
+// 根节点首次加载：若根目录尚未被文件页填充且不在加载中，再主动拉一次（避免重复请求）
+if (root.value.children === null && ui.snap?.connected && !(ui.remote === '' && ui.loading)) {
+  void loadChildren(root.value)
+}
 </script>
 
 <template>

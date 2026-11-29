@@ -38,13 +38,18 @@ const MODE_DESC: Record<Mode, string> = {
 const BACKEND_META: {kind: BackendKind; icon: string; title: string; desc: string}[] = [
   {kind: 'local', icon: 'folder_add', title: '本地文件夹', desc: '密库存放在本机目录，不依赖网络'},
   {kind: 'webdav', icon: 'globe', title: 'WebDAV', desc: '连接支持 WebDAV 的服务器或云盘'},
-  {kind: 'baidu', icon: 'cloud', title: '百度网盘', desc: '需开放平台应用凭证并完成授权（同 Python 版）'},
+  {kind: 'baidu', icon: 'cloud', title: '百度网盘', desc: '需开放平台应用凭证并完成授权'},
 ]
+
+// 远端浏览器访问时不能浏览/新建宿主机任意本地目录，隐藏本地文件夹向导项
+const visibleBackends = computed(() =>
+  ui.isLocal ? BACKEND_META : BACKEND_META.filter((b) => b.kind !== 'local'),
+)
 
 const step = ref(0) // 0 模式 / 1 后端类型 / 2 配置 / 3 凭据
 const form = reactive({
   mode: 'connect' as Mode,
-  kind: 'local' as BackendKind,
+  kind: (ui.isLocal ? 'local' : 'webdav') as BackendKind,
 
   // local / webdav 参数
   localDir: '',
@@ -92,7 +97,7 @@ watch(
       if (first && !(form.kind === 'baidu' && !form.baidu.authorized)) {
         // 默认沿用最近一次后端类型（连接场景概率最高）
         const k = first.backend_type
-        if (k === 'local' || k === 'webdav' || k === 'baidu') {
+        if ((k === 'local' && ui.isLocal) || k === 'webdav' || k === 'baidu') {
           form.kind = k
           if (k === 'local') form.localDir = first.path
           else if (k === 'webdav') {
@@ -190,7 +195,8 @@ const canNext = computed(() => {
   if (step.value === 2) {
     if (form.kind === 'local') return form.localDir.trim() !== ''
     if (form.kind === 'webdav') {
-      return /^https?:\/\/.+/i.test(form.url.trim()) && form.user.trim() !== ''
+      // 允许匿名 WebDAV（用户名为空时后端跳过 BasicAuth）
+      return /^https?:\/\/.+/i.test(form.url.trim())
     }
     // baidu：必须已完成授权（access_token 已加密落盘）
     return form.baidu.authorized
@@ -199,11 +205,12 @@ const canNext = computed(() => {
   if (form.mode === 'connect') {
     return form.useRecovery ? form.recovery.trim() !== '' : form.master !== ''
   }
-  // 新建：两次主密码一致且非空；密码 ≥ 6 位（与 Python 向导同口径）
+  // 新建：两次主密码一致且 ≥ 6 位；密库名长度与后端 protocol.VaultNameMaxLen=32（按字符数）对齐
+  const nameLen = Array.from(form.vaultName.trim()).length
   return (
     form.master.length >= 6 &&
     form.master === form.master2 &&
-    (form.vaultName.trim().length === 0 || form.vaultName.trim().length <= 40)
+    nameLen <= 32
   )
 })
 
@@ -361,7 +368,7 @@ watch(step, async () => {
       <!-- 步 1：后端类型 -->
       <div v-else-if="step === 1" class="radio-col">
         <button
-          v-for="b in BACKEND_META"
+          v-for="b in visibleBackends"
           :key="b.kind"
           type="button"
           class="radio-card"
@@ -429,9 +436,9 @@ watch(step, async () => {
             <span>已授权（AppKey：{{ form.baidu.appKey || '未知' }}），凭证已加密保存</span>
             <Button iconOnly icon="cancel" title="清除本机授权" @click="clearBaiduAuth" />
           </div>
-          <template v-else>
+          <template v-else-if="ui.isLocal">
             <div class="fld">
-              <label>开放平台凭证（申请见《Plan/百度网盘开放平台申请指南》）</label>
+              <label>开放平台凭证（申请步骤见随包文档 assets/baidu_guide.md）</label>
               <div class="cred-grid">
                 <LineEdit v-model="baiduForm.appID" placeholder="Appid（可选）" />
                 <LineEdit v-model="baiduForm.appKey" placeholder="AppKey（必填）" />
@@ -460,6 +467,9 @@ watch(step, async () => {
               </div>
             </div>
           </template>
+          <p v-else class="wiz-hint">
+            百度网盘 OAuth 凭证涉及宿主机加密存储，请先在本机（127.0.0.1）完成一次授权后再从远端连接。
+          </p>
         </template>
       </div>
 
@@ -526,14 +536,14 @@ watch(step, async () => {
             />
           </div>
         </template>
+      </div>
 
-        <!-- 执行期状态（✓ 前缀 = 成功/提示，其余按错误红字） -->
-        <div v-if="status" class="status-line" :class="{err: !status.startsWith('✓')}">
-          {{ status }}
-        </div>
-        <div v-if="busy" class="busy-row">
-          <div class="busy-track"><ProgressBar indeterminate /></div>
-        </div>
+      <!-- 公共状态与进度条：放到步容器之外，确保第 2 步百度授权与第 3 步连接/建库都能正常展示提示 -->
+      <div v-if="status" class="status-line" :class="{err: !status.startsWith('✓')}">
+        {{ status }}
+      </div>
+      <div v-if="busy" class="busy-row">
+        <div class="busy-track"><ProgressBar indeterminate /></div>
       </div>
     </div>
 
@@ -775,6 +785,7 @@ watch(step, async () => {
 }
 
 .status-line {
+  margin-top: 12px;
   padding: 8px 10px;
   font-size: 0.786rem;
   line-height: 1.4;
