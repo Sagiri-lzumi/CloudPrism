@@ -53,11 +53,12 @@ const (
 
 	// 监听 / 访问
 	//
-	// KeyLanEnabled 控制 Web 服务是否绑 0.0.0.0（允许局域网访问）。
-	// "0"（默认）= 只绑 127.0.0.1，行为与历史版本完全一致；"1" = 局域网档，
-	// 此时非回环来源的请求必须携带访问令牌（令牌本身不进本存储，见
-	// paths.LanTokenFile）。
+	// KeyLanEnabled 控制旧版全局局域网档（0.0.0.0）兼容开关。
 	KeyLanEnabled = "listen/lan"
+
+	// KeyNetRules 逐网卡访问与独立端口绑定规则（JSON 数组，元素为 {iface, enabled, port}）。
+	// 本机回环 127.0.0.1 始终可用且不在规则表内；其余网卡默认禁止（白名单制）。
+	KeyNetRules = "network/nic_rules"
 
 	// 最近连接的密库记录（仅连接参数，任何密码均不落盘）
 	KeyRecentVaults = "vaults/recent"

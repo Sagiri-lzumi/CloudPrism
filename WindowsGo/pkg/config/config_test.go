@@ -20,7 +20,7 @@ func writeCfg(t *testing.T, body string) string {
 // TestLoadMissingFileUsesDefaults 文件不存在是正常情况：全默认且无告警。
 func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	cfg, problems := Load(filepath.Join(t.TempDir(), "nope.json"))
-	if cfg != Default() {
+	if !reflect.DeepEqual(cfg, Default()) {
 		t.Errorf("缺文件应得默认配置，实得 %+v", cfg)
 	}
 	if len(problems) != 0 {
@@ -31,17 +31,24 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 // TestLoadEmptyPathUsesDefaults 空路径即无配置。
 func TestLoadEmptyPathUsesDefaults(t *testing.T) {
 	cfg, problems := Load("   ")
-	if cfg != Default() || len(problems) != 0 {
+	if !reflect.DeepEqual(cfg, Default()) || len(problems) != 0 {
 		t.Errorf("空路径应得默认配置且无告警，实得 %+v %v", cfg, problems)
 	}
 }
 
 // TestLoadOverrides 正常覆盖各项。
 func TestLoadOverrides(t *testing.T) {
-	p := writeCfg(t, `{"port": 8080, "port_range": 3}`)
+	p := writeCfg(t, `{"port": 8080, "port_range": 3, "open_browser": false, "allowed_hosts": ["pan.example.com"], "trust_proxy_headers": true, "require_auth_for_proxy": true}`)
 	cfg, problems := Load(p)
-	want := Config{Port: 8080, PortRange: 3}
-	if cfg != want {
+	want := Config{
+		Port:                8080,
+		PortRange:           3,
+		OpenBrowser:         false,
+		AllowedHosts:        []string{"pan.example.com"},
+		TrustProxyHeaders:   true,
+		RequireAuthForProxy: true,
+	}
+	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("实得 %+v，期望 %+v", cfg, want)
 	}
 	if len(problems) != 0 {
@@ -109,7 +116,7 @@ func TestLoadIgnoresRemovedHostKey(t *testing.T) {
 // TestLoadMalformedFallsBack 坏 JSON 回退默认值且报告原因（绝不阻塞启动）。
 func TestLoadMalformedFallsBack(t *testing.T) {
 	cfg, problems := Load(writeCfg(t, `{"port": `))
-	if cfg != Default() {
+	if !reflect.DeepEqual(cfg, Default()) {
 		t.Errorf("坏 JSON 应回退默认配置，实得 %+v", cfg)
 	}
 	if len(problems) == 0 {
@@ -132,7 +139,7 @@ func TestLoadInvalidValuesFallBack(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			cfg, problems := Load(writeCfg(t, c.body))
-			if cfg != Default() {
+			if !reflect.DeepEqual(cfg, Default()) {
 				t.Errorf("非法值应回退默认，实得 %+v", cfg)
 			}
 			if len(problems) == 0 {

@@ -28,6 +28,7 @@ export const ApiCode = {
   NotVaultFile: 'not-vault-file',
   Backend: 'backend',
   Timeout: 'timeout',
+  Unauthorized: 'unauthorized',
   Internal: 'internal',
 } as const
 
@@ -73,11 +74,18 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!resp.ok) {
+    if (resp.status === 401 && typeof window !== 'undefined') {
+      // 通知全局 store 立刻停止 SSE/轮询并回到登录页，防反复重连触发限流
+      window.dispatchEvent(new CustomEvent('cp:unauthorized'))
+    }
     let err: unknown
     try {
       err = await resp.json()
     } catch {
-      err = {code: ApiCode.Internal, message: `HTTP ${resp.status}`}
+      err = {
+        code: resp.status === 401 ? ApiCode.Unauthorized : ApiCode.Internal,
+        message: `HTTP ${resp.status}`,
+      }
     }
     throw unwrap(err)
   }
@@ -239,16 +247,23 @@ export const Transfer = {
   // 主动点按钮选文件/文件夹请走下面的 UploadPaths。
   Upload: async (items: UploadItem[], remoteDir: string): Promise<void> => {
     const fd = new FormData()
-    for (const it of items) fd.append('files', it.file, it.file.name)
-    fd.append('paths', JSON.stringify(items.map((it) => it.rel)))
+    // 元数据字段排在 files 之前，便于服务端 MultipartReader 纯流式边读边落盘
     fd.append('remoteDir', remoteDir)
+    fd.append('paths', JSON.stringify(items.map((it) => it.rel)))
+    for (const it of items) fd.append('files', it.file, it.file.name)
     const resp = await fetch('/api/transfer/upload', {method: 'POST', body: fd})
     if (!resp.ok) {
+      if (resp.status === 401 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cp:unauthorized'))
+      }
       let err: unknown
       try {
         err = await resp.json()
       } catch {
-        err = {code: ApiCode.Internal, message: `HTTP ${resp.status}`}
+        err = {
+          code: resp.status === 401 ? ApiCode.Unauthorized : ApiCode.Internal,
+          message: `HTTP ${resp.status}`,
+        }
       }
       throw unwrap(err)
     }
@@ -306,11 +321,64 @@ export const Lan = {
   RotateToken: () => call<{token: string}>('/lan/rotatetoken'),
 }
 
+/** 单张网卡的规则配置（镜像 bind.NicRule）。 */
+export interface NicRule {
+  iface: string
+  enabled: boolean
+  port: number // 0 = 跟随主端口；1..65535 = 该网卡独立绑定端口（如 80）
+}
+
+/** 单张网卡实时监听状态（镜像 web.NicState）。 */
+export interface NicState {
+  iface: string
+  kind: 'vpn' | 'lan' | 'virtual'
+  online: boolean
+  ips: string[]
+  enabled: boolean
+  port: number
+  activePort: number
+  listening: boolean
+  error: string
+  urls: string[]
+  baseUrls: string[]
+}
+
+/** 「网络管理」单列页实时快照（镜像 web.NetworkSnapshot）。 */
+export interface NetworkSnapshot {
+  localUrl: string
+  localPort: number
+  token: string
+  activeCount: number
+  legacyLan: boolean
+  allowedHosts: string[]
+  isLocal: boolean
+  interfaces: NicState[]
+}
+
+/** Network 域：动态多网卡/多端口访问管理（热重载，无需重启）。 */
+export const Network = {
+  Status: () => call<NetworkSnapshot>('/net/status'),
+  Refresh: () => call<NetworkSnapshot>('/net/refresh'),
+  Apply: (rules: NicRule[]) => call<NetworkSnapshot>('/net/apply', {rules}),
+  RemoveRule: (iface: string) => call<NetworkSnapshot>('/net/removerule', {iface}),
+  RotateToken: () => call<{token: string}>('/net/rotatetoken'),
+}
+
+/** 会话来源信息：判断当前浏览器处于本机回环还是远端（WireGuard / 局域网）。 */
+export interface SessionInfo {
+  isLocal: boolean
+  hasRemote: boolean
+}
+
 /** App 域：全局操作。 */
 export const App = {
   Quit: () => call<void>('/app/quit'),
   Ping: (token: string) => call<string>('/app/ping', {token}),
   Version: () => call<string>('/app/version'),
+  Session: () => call<SessionInfo>('/app/session'),
+  Logout: async () => {
+    await fetch('/auth/logout', {method: 'POST'})
+  },
 }
 
 export type {appstate}

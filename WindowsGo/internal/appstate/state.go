@@ -113,6 +113,9 @@ type State struct {
 	autoLockMin  int
 	lastActive   time.Time
 	autoLockStop chan struct{}
+
+	// 解锁防爆破限流器（authlimit.go）：控制并发 PBKDF2 槽位与连续输错退避。
+	unlockLim *unlockLimiter
 }
 
 // New 构造应用状态。装配方保证 cfg.Store / cfg.Queue 非 nil。
@@ -122,6 +125,7 @@ func New(cfg Config) *State {
 		emitFn:     cfg.Emit,
 		baiduCred:  cfg.BaiduCred,
 		lastActive: time.Now(),
+		unlockLim:  newUnlockLimiter(),
 	}
 	// 装配队列终态回调（任务完成/失败 → 续传记录与横幅计数同步）
 	s.bindTaskCallbacks()

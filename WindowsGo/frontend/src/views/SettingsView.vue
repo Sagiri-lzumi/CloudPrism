@@ -14,10 +14,10 @@
 -->
 <script setup lang="ts">
 import {computed, onMounted, reactive, ref} from 'vue'
-import {ui} from '../lib/store'
-import {applyFontSize, pickLocalDir} from '../lib/store'
-import {App, Lan, Settings, Vault, unwrap} from '../lib/api'
-import type {CacheInfo, LanStatus} from '../lib/api'
+import {applyFontSize, navigate, pickLocalDir, ui} from '../lib/store'
+import {copyTextCompat} from '../lib/clipboard'
+import {App, Settings, Vault, unwrap} from '../lib/api'
+import type {CacheInfo} from '../lib/api'
 import {MODE_LABELS, applyThemeIndex} from '../lib/theme'
 import {showError, showInfo, showSuccess, showWarning} from '../lib/toast'
 import Button from '../components/fluent/Button.vue'
@@ -26,7 +26,6 @@ import ComboBoxCard from '../components/fluent/ComboBoxCard.vue'
 import Icon from '../components/fluent/Icon.vue'
 import LineEdit from '../components/fluent/LineEdit.vue'
 import SpinBox from '../components/fluent/SpinBox.vue'
-import SwitchCard from '../components/fluent/SwitchCard.vue'
 import PageHeader from '../components/layout/PageHeader.vue'
 
 /* -------------------------------------------------------- 选项常量 */
@@ -332,7 +331,6 @@ async function refreshBaidu() {
 onMounted(() => {
   void refreshBaidu()
   void refreshCacheInfo()
-  void refreshLan()
   void App.Version().then((v) => (version.value = v)).catch(() => {})
   readBuild()
 })
@@ -369,7 +367,7 @@ async function finishBaidu() {
     await Vault.BaiduSaveAuth(bf.appID.trim(), bf.appKey.trim(), bf.secret.trim(), bf.signKey.trim(), code)
     await refreshBaidu()
     bf.code = ''
-    bNote.value = '✓ 授权成功：凭证已加密保存在本机（%APPDATA%\\CloudPrism\\baidu.json）'
+    bNote.value = '✓ 授权成功：凭证已加密保存在程序目录旁 data\\baidu.json'
   } catch (e) {
     bNote.value = '授权失败：' + unwrap(e).message
   } finally {
@@ -394,13 +392,13 @@ async function clearBaidu() {
   }
 }
 
-/** 复制文本到剪贴板（失败时提示手动选中，不静默吞掉）。 */
+/** 复制文本到剪贴板（兼容 HTTP 非安全上下文，失败时提示手动选中）。 */
 function copyText(text: string, okMsg: string) {
   if (!text) return
-  void navigator.clipboard.writeText(text).then(
-    () => showInfo(okMsg),
-    () => showWarning('复制失败，请手动选中文本'),
-  )
+  void copyTextCompat(text).then((ok) => {
+    if (ok) showInfo(okMsg)
+    else showWarning('复制失败，请手动选中文本')
+  })
 }
 
 function copyBaiduUrl() {
@@ -445,95 +443,9 @@ const GUIDE_LINES: GuideLine[] = [
     text: '5. 把四项凭证填入上方表单，点「打开授权页」用百度账号授权；将页面展示的 code 粘贴到「授权码」后点「完成授权」。',
   },
   {
-    text: '6. 凭证仅加密保存在本机 %APPDATA%\\CloudPrism\\baidu.json，不会上传；access_token 约 30 天过期，届时重新授权即可。',
+    text: '6. 凭证仅加密保存在程序目录旁 data\\baidu.json，不会上传；access_token 约 30 天过期，届时重新授权即可。',
   },
 ]
-
-/* -------------------------------------------------------- 局域网访问档 */
-
-// 局域网访问状态（镜像 bind.Lan.Status）。
-//
-// 关键：enabled 是「设置里已保存的意愿」，active 是「当前进程真的在对局域网
-// 监听」。切换开关不热重载监听（绑定的地址在 Listen 时确定），因此两者可能
-// 不一致 —— 卡片必须把两者都显示出来并明确提示「需重启」，否则就成了
-// 「看似可配但不会生效」的展示缺口。
-const lan = reactive<LanStatus>({
-  enabled: false,
-  active: false,
-  port: 0,
-  token: '',
-  localUrl: '',
-  addrs: [],
-})
-const lanBusy = ref(false)
-const lanShowToken = ref(false) // 令牌默认打码（截图/投屏时不至于直接泄露）
-
-async function refreshLan() {
-  try {
-    Object.assign(lan, await Lan.Status())
-  } catch {
-    // 状态拉取失败时保留上一次的值：设置页不应因为后端未连接而整页报错
-  }
-}
-
-/** 开关内容文案：把「已保存」与「当前生效」的差异说清楚。 */
-const lanSwitchHint = computed(() => {
-  if (!lan.enabled) {
-    return '关闭时只监听本机（127.0.0.1），其他设备无法访问；开启后需重启程序才会真正对外监听'
-  }
-  if (lan.active) {
-    return `已开启并生效：正在监听 ${lan.port} 端口，同一网络下的设备可用下方链接访问`
-  }
-  return '已保存为「开启」，但当前进程仍在仅本机监听：重启程序后生效'
-})
-
-/** 需要在卡片上单独提示「重启才生效」的条件（避免隐藏的无效开关）。 */
-const lanNeedRestart = computed(() => lan.enabled !== lan.active)
-const lanRestartHint = computed(() =>
-  lan.enabled
-    ? '开关已改为「开启」，当前进程仍在监听本机。请从托盘菜单退出后重新打开本程序。'
-    : '开关已改为「关闭」，当前进程仍在监听局域网。请从托盘菜单退出后重新打开本程序。',
-)
-
-/** 令牌展示：默认打码，保留首尾各 4 位便于用户比对。 */
-const lanTokenText = computed(() => {
-  const t = lan.token
-  if (!t) return '—'
-  if (lanShowToken.value || t.length <= 8) return t
-  return `${t.slice(0, 4)}${'•'.repeat(t.length - 8)}${t.slice(-4)}`
-})
-
-async function onLanToggle(on: boolean) {
-  if (lanBusy.value) return
-  lanBusy.value = true
-  const prev = lan.enabled
-  lan.enabled = on // 乐观更新，失败回滚
-  try {
-    await Lan.SetEnabled(on)
-    // 不热重载监听：如实告知生效时机，而不是让用户以为已经生效
-    showInfo(on ? '已开启局域网访问：重启程序后生效' : '已关闭局域网访问：重启程序后恢复仅本机访问')
-  } catch (e) {
-    lan.enabled = prev
-    showError('保存失败：' + unwrap(e).message)
-  } finally {
-    lanBusy.value = false
-    void refreshLan()
-  }
-}
-
-async function rotateLanToken() {
-  if (lanBusy.value) return
-  lanBusy.value = true
-  try {
-    await Lan.RotateToken()
-    await refreshLan()
-    showWarning('已重新生成访问令牌：之前分享的链接全部失效，需用新链接重新进入')
-  } catch (e) {
-    showError('重新生成失败：' + unwrap(e).message)
-  } finally {
-    lanBusy.value = false
-  }
-}
 
 /* ------------------------------------------------------------ 关于 */
 
@@ -731,67 +643,19 @@ function readBuild() {
         />
         <div class="hint-row">连接详情与恢复码管理位于「密库」页（连接密库后可见）。</div>
 
-        <!-- ===================== 局域网访问 ===================== -->
-        <div class="group-title">局域网访问</div>
-        <SwitchCard
-          icon="wifi"
-          title="允许其他设备访问"
-          :content="lanSwitchHint"
-          :checked="lan.enabled"
-          :disabled="lanBusy"
-          @change="onLanToggle"
-        />
-        <div v-if="lanNeedRestart" class="set-card">
-          <span class="set-icon"><Icon name="update" :size="17" /></span>
+        <!-- ===================== 网络与访问 ===================== -->
+        <div class="group-title">网络与远程访问</div>
+        <div class="set-card">
+          <span class="set-icon"><Icon name="globe" :size="17" /></span>
           <div class="set-body">
-            <div class="set-title">需重启程序才会生效</div>
-            <div class="set-content">{{ lanRestartHint }}</div>
-          </div>
-        </div>
-        <template v-if="lan.active">
-          <div v-for="a in lan.addrs" :key="a.ip" class="lan-row">
-            <span class="lan-iface" :title="a.iface">{{ a.iface }}</span>
-            <span class="url-text" dir="ltr">{{ a.url }}</span>
-            <span v-if="a.virtual" class="lan-tag">虚拟网卡</span>
-            <Button icon="copy" :disabled="lanBusy" @click="copyText(a.url, '分享链接已复制')">
-              复制
-            </Button>
-          </div>
-          <div v-if="!lan.addrs.length" class="hint-row">
-            未检测到局域网 IPv4 地址：请确认本机已连接 Wi-Fi 或网线后重启程序。
-          </div>
-          <div v-if="lan.addrs.some((a) => a.virtual)" class="hint-row">
-            标「虚拟网卡」的地址（VMware / 代理隧道等）其他设备通常连不上，
-            请优先使用不带该标记的地址；若手机与电脑连的是同一个 Wi-Fi，选「WLAN」或「以太网」那条。
-          </div>
-          <div class="set-card">
-            <span class="set-icon"><Icon name="lock" :size="17" /></span>
-            <div class="set-body">
-              <div class="set-title">访问令牌</div>
-              <div class="set-content">
-                远端设备凭它证明自己已被授权；重新生成可立即踢掉所有已授权设备
-              </div>
-            </div>
-            <div class="set-right">
-              <span class="lan-token" dir="ltr">{{ lanTokenText }}</span>
-              <Button
-                :icon="lanShowToken ? 'hide' : 'eye'"
-                iconOnly
-                :title="lanShowToken ? '隐藏令牌' : '显示令牌'"
-                :disabled="lanBusy"
-                @click="lanShowToken = !lanShowToken"
-              />
-              <Button icon="update" :disabled="lanBusy" @click="rotateLanToken">重新生成</Button>
+            <div class="set-title">网卡访问权限与独立端口管理</div>
+            <div class="set-content">
+              已独立为侧栏「网络」管理页：可逐网卡开启/禁止访问、为 WireGuard 等网卡绑定 80 或自定义端口并动态热刷新
             </div>
           </div>
-        </template>
-        <div v-else class="hint-row">
-          当前未对外监听：开启并重启程序后，这里会显示带令牌的分享链接与访问令牌。
-        </div>
-        <div class="hint-row">
-          首次开启时 Windows 会弹出防火墙授权框，需选择「允许」，否则其他设备连不上；
-          局域网走明文 HTTP，令牌与文件名在同一网段内可被嗅探，请勿在公共 Wi-Fi 下开启。
-          密库内容始终是端到端加密的，令牌只保护界面访问。
+          <div class="set-right">
+            <Button icon="globe" @click="navigate('network')">前往网络管理</Button>
+          </div>
         </div>
 
         <!-- ===================== 百度网盘 ===================== -->

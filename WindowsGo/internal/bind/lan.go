@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,15 @@ import (
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/secret"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/settings"
 )
+
+// NicRule 描述单张网卡的访问开关与独立监听端口。
+// Enabled=true 时该网卡 IP 按 Port（0 表示跟随主回环端口）对外监听；
+// Enabled=false 时不监听且访问闸门拒绝该网卡，实现「放行 WireGuard、屏蔽 192 WiFi」等精细管控。
+type NicRule struct {
+	Iface   string `json:"iface"`
+	Enabled bool   `json:"enabled"`
+	Port    int    `json:"port"`
+}
 
 // Lan 是局域网访问档的绑定域：开关、访问令牌、可分享地址。
 //
@@ -75,6 +85,56 @@ func (l *Lan) Rotate() (string, error) {
 		return "", wrapSync(fmt.Errorf("保存访问令牌失败: %w", err))
 	}
 	return tok, nil
+}
+
+// Rules 读取已保存的逐网卡监听规则（缺失或损坏返回空切片，按网卡名去重）。
+func (l *Lan) Rules() []NicRule {
+	raw := strings.TrimSpace(l.st.Store().Get(settings.KeyNetRules, ""))
+	if raw == "" {
+		return nil
+	}
+	var list []NicRule
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil
+	}
+	return sanitizeNicRules(list)
+}
+
+// SaveRules 校验并持久化逐网卡监听规则。端口须为 0（跟随主端口）或 1..65535。
+func (l *Lan) SaveRules(rules []NicRule) error {
+	for _, r := range rules {
+		if r.Port < 0 || r.Port > 65535 {
+			return Wrap(fmt.Errorf("网卡 %s 的端口 %d 超出 1-65535 范围", r.Iface, r.Port))
+		}
+	}
+	clean := sanitizeNicRules(rules)
+	buf, err := json.Marshal(clean)
+	if err != nil {
+		return Wrap(err)
+	}
+	store := l.st.Store()
+	store.Set(settings.KeyNetRules, string(buf))
+	return wrapSync(store.Sync())
+}
+
+// sanitizeNicRules 清洗空网卡名与重复项（后写覆盖先写），保留配置顺序。
+func sanitizeNicRules(in []NicRule) []NicRule {
+	out := make([]NicRule, 0, len(in))
+	idx := map[string]int{}
+	for _, r := range in {
+		name := strings.TrimSpace(r.Iface)
+		if name == "" {
+			continue
+		}
+		r.Iface = name
+		if pos, ok := idx[name]; ok {
+			out[pos] = r
+			continue
+		}
+		idx[name] = len(out)
+		out = append(out, r)
+	}
+	return out
 }
 
 // LanAddr 是一个可用于局域网访问的地址及其来源网卡。

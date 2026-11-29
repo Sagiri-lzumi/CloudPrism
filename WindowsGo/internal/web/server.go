@@ -73,10 +73,19 @@ type Server struct {
 	ln   net.Listener
 	srv  *http.Server
 
-	// lanActive 表示当前进程是否真的对局域网监听（绑的不是回环地址）。
-	// 与设置里的 listen/lan 分开上报：切换开关需要重启，两者可能不一致，
-	// UI 必须能同时显示「已保存」与「当前生效」。
+	// lanActive 表示当前进程是否真的对局域网监听（旧版 0.0.0.0 兼容模式）。
 	lanActive bool
+
+	// netMgr 管理逐网卡/逐端口动态热重载监听（与主 127.0.0.1 监听器并行）。
+	netMgr *netManager
+
+	// versionFn 注入运行时版本诊断串（main.go 接入 app.Version）。
+	versionFn func() string
+
+	// proxy 配置快照（供 ConfigureProxy 与网络状态页展示）。
+	allowedHosts      []string
+	trustProxyHeaders bool
+	proxyAuthEnabled  bool
 }
 
 // frame 是每帧载荷：全局快照 + 传输任务明细（任务进度 10Hz 刷新）。
@@ -144,15 +153,51 @@ func (s *Server) Listen(host string, port int, token string) (string, error) {
 	// Host/Origin 白名单需要实际端口（端口顺延后可能与配置不同）与是否
 	// 局域网档，故在监听成功后构造。
 	s.guard = newGuard(token, s.Port(), s.lanActive, s.log)
+	if len(s.allowedHosts) > 0 || s.trustProxyHeaders || s.proxyAuthEnabled {
+		s.guard.configureProxy(s.allowedHosts, s.trustProxyHeaders, s.proxyAuthEnabled)
+	}
 	if devOrigin := strings.TrimSpace(os.Getenv("CP_DEV_ORIGIN")); devOrigin != "" {
 		s.guard.allowDevOrigin(devOrigin)
 		s.log.Warn("开发模式放行额外前端源", "origin", devOrigin)
 	}
 	s.srv = &http.Server{Handler: s.guard.wrap(mux), ReadHeaderTimeout: 10 * time.Second}
+	s.netMgr = newNetManager(s, s.lan, s.log)
 	s.log.Info("Web 服务启动", "addr", s.addr, "lan", s.lanActive)
 	// 监听成功后启动 10Hz 状态帧合帧循环（Serve 阻塞前就绪，首帧即可达 SSE）。
 	s.startFrameLoop()
 	return s.addr, nil
+}
+
+// SetVersionFn 注入版本号诊断函数（供 /api/app/version 输出真实 Go/前端构建指纹）。
+func (s *Server) SetVersionFn(fn func() string) {
+	s.versionFn = fn
+}
+
+// ConfigureProxy 注入来自 config.json 的穿透白名单域名与反向代理安全策略。
+// 可在 Listen 之前或之后调用。
+func (s *Server) ConfigureProxy(allowedHosts []string, trustProxy, requireAuthForProxy bool) {
+	s.allowedHosts = append([]string(nil), allowedHosts...)
+	s.trustProxyHeaders = trustProxy
+	s.proxyAuthEnabled = requireAuthForProxy
+	if s.guard != nil {
+		s.guard.configureProxy(s.allowedHosts, trustProxy, requireAuthForProxy)
+	}
+}
+
+// StartNetworkManager 启动动态多网卡/多端口热重载监听与 5 秒网卡变化监测循环。
+// 须在 Listen 成功后调用；不会影响主 127.0.0.1 监听器。
+func (s *Server) StartNetworkManager() {
+	if s.netMgr != nil {
+		s.netMgr.Start()
+	}
+}
+
+// NetworkActiveCount 返回当前活跃的动态网卡远端监听数。
+func (s *Server) NetworkActiveCount() int {
+	if s.netMgr == nil {
+		return 0
+	}
+	return s.netMgr.ActiveCount()
 }
 
 // Port 返回实际监听端口；未监听时返回 0。
@@ -180,9 +225,12 @@ func (s *Server) Serve() error {
 // Addr 返回实际监听地址。
 func (s *Server) Addr() string { return s.addr }
 
-// Shutdown 停止 server（先停帧循环并踢断 SSE 长连，再停 HTTP）。
+// Shutdown 停止 server（先停帧循环、动态网卡监听并踢断 SSE 长连，再停 HTTP）。
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopFrameLoop()
+	if s.netMgr != nil {
+		s.netMgr.Stop()
+	}
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 	return s.srv.Shutdown(ctx)
 }
@@ -256,6 +304,16 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/app/version", s.wrapErr(func(r *http.Request) (any, error) {
 		return s.version(), nil
 	}))
+	// 会话来源查询：告知前端当前访问是本机回环还是远端设备（如 WireGuard 手机），
+	// 前端据此自动切换上传方式（本机直读 vs 浏览器选文件）与隐藏宿主机专用操作。
+	mux.HandleFunc("/api/app/session", s.wrapErr(func(r *http.Request) (any, error) {
+		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+		hasRemote := s.lanActive || s.NetworkActiveCount() > 0 || s.proxyAuthEnabled
+		return map[string]any{
+			"isLocal":   isLocal,
+			"hasRemote": hasRemote,
+		}, nil
+	}))
 	mux.HandleFunc("/api/app/quit", s.wrapErr(func(r *http.Request) (any, error) {
 		// 延迟 200ms 让本响应先刷新，再通知 main 收尾退出。
 		go func() {
@@ -272,7 +330,19 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/vault/state", s.wrapErr(func(r *http.Request) (any, error) { return s.vault.State(), nil }))
 	mux.HandleFunc("/api/vault/open", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req appstate.OpenRequest
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		// 远端访问细粒度防护：禁止在宿主机任意路径新建本地密库或探测未登记目录，
+		// 但允许凭主密码解锁已登记在 RecentVaults 中的既有本地密库（方便外出自动锁库后自解）。
+		if s.guard != nil && !s.guard.isTrustedLoopback(r) && strings.EqualFold(strings.TrimSpace(req.Kind), "local") {
+			if req.Create {
+				return nil, errors.New("出于安全限制，仅允许在本机新建本地文件夹密库")
+			}
+			if !s.isRegisteredLocalVault(req.LocalDir, req.VaultPath) {
+				return nil, errors.New("出于安全限制，远端仅允许解锁本机已登记过的本地密库")
+			}
+		}
 		return s.vault.Open(req)
 	}))
 	mux.HandleFunc("/api/vault/lock", s.wrapErr(func(r *http.Request) (any, error) {
@@ -464,7 +534,63 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		return nil, s.lan.SetEnabled(*req.On)
 	}))
 	mux.HandleFunc("/api/lan/rotatetoken", s.wrapErr(func(r *http.Request) (any, error) {
-		tok, err := s.lan.Rotate()
+		tok, err := s.rotateAccessToken()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"token": tok}, nil
+	}))
+
+	// Network 域（单列「网络管理」：逐网卡开关 + 独立端口绑定 + 动态热重载）
+	mux.HandleFunc("/api/net/status", s.wrapErr(func(r *http.Request) (any, error) {
+		if s.netMgr == nil {
+			return NetworkSnapshot{}, nil
+		}
+		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+		return s.netMgr.Snapshot(isLocal, s.allowedHosts), nil
+	}))
+	mux.HandleFunc("/api/net/refresh", s.wrapErr(func(r *http.Request) (any, error) {
+		if s.netMgr == nil {
+			return NetworkSnapshot{}, nil
+		}
+		s.netMgr.Reconcile()
+		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+		return s.netMgr.Snapshot(isLocal, s.allowedHosts), nil
+	}))
+	mux.HandleFunc("/api/net/apply", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
+		var req struct {
+			Rules []bind.NicRule `json:"rules"`
+		}
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		if s.netMgr == nil {
+			return nil, errors.New("网络管理器未初始化")
+		}
+		if err := s.netMgr.ApplyRules(req.Rules); err != nil {
+			return nil, err
+		}
+		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+		return s.netMgr.Snapshot(isLocal, s.allowedHosts), nil
+	}))
+	mux.HandleFunc("/api/net/removerule", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
+		var req struct {
+			Iface string `json:"iface"`
+		}
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		if s.netMgr == nil {
+			return nil, errors.New("网络管理器未初始化")
+		}
+		if err := s.netMgr.RemoveRule(req.Iface); err != nil {
+			return nil, err
+		}
+		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+		return s.netMgr.Snapshot(isLocal, s.allowedHosts), nil
+	}))
+	mux.HandleFunc("/api/net/rotatetoken", s.wrapErr(func(r *http.Request) (any, error) {
+		tok, err := s.rotateAccessToken()
 		if err != nil {
 			return nil, err
 		}
@@ -559,9 +685,58 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	}))
 }
 
-// version 返回运行时版本信息（Web 模式简化：前端指纹由 main.go 注入日志）。
+// version 返回运行时版本信息（由 main.go 注入 app.Version；测试缺省返回 web-mode）。
 func (s *Server) version() string {
+	if s.versionFn != nil {
+		return s.versionFn()
+	}
 	return "web-mode"
+}
+
+// rotateAccessToken 重置访问令牌并即时刷新运行期访问闸门（仅在存在远端访问能力时写入，
+// 纯本机模式下维持空令牌 fail-closed 不变），使旧设备立刻失效。
+func (s *Server) rotateAccessToken() (string, error) {
+	tok, err := s.lan.Rotate()
+	if err != nil {
+		return "", err
+	}
+	if s.guard != nil && (s.lanActive || s.NetworkActiveCount() > 0 || s.proxyAuthEnabled) {
+		s.guard.setToken(tok)
+	}
+	return tok, nil
+}
+
+// isRegisteredLocalVault 判断 (localDir, vaultPath) 是否匹配本机已登记的最近本地密库。
+func (s *Server) isRegisteredLocalVault(localDir, vaultPath string) bool {
+	wantDir := strings.ToLower(filepath.Clean(strings.TrimSpace(localDir)))
+	wantVP := strings.Trim(strings.TrimSpace(vaultPath), "/\\")
+	if wantDir == "" || wantDir == "." {
+		return false
+	}
+	for _, rec := range s.vault.RecentVaults() {
+		kind, _ := rec["backend_type"].(string)
+		if !strings.EqualFold(kind, "local") {
+			continue
+		}
+		p, _ := rec["path"].(string)
+		vp, _ := rec["vault_path"].(string)
+		if strings.ToLower(filepath.Clean(strings.TrimSpace(p))) == wantDir &&
+			strings.Trim(strings.TrimSpace(vp), "/\\") == wantVP {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeJSON 严格解析 API JSON 请求体（空体容忍；畸形 JSON 直接返回 400）。
+func decodeJSON(body []byte, dst any) error {
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("请求体 JSON 格式错误: %w", err)
+	}
+	return nil
 }
 
 /* ----------------------------------------------------------- SSE 事件 */
@@ -762,39 +937,30 @@ func (s *Server) wrapJSON(h func(*http.Request, []byte) (any, error)) http.Handl
 // 暂存文件的回收**不在这里做**：任务入队是异步的，本函数返回时任务尚未读取
 // 本地文件。回收由任务终态回调 appstate.reapStagedUpload 负责；只有入队失败
 // 的分支才由本函数兜底清理。
+// handleUpload 处理浏览器 multipart 上传：直接通过 MultipartReader 流式写入
+// data/tmp/ 暂存目录（绝不经 ParseMultipartForm 溢出系统 %TEMP%，且内存 O(1)），
+// 兼容任意字段顺序（先落临时名再按 paths 原子归位到嵌套目录），再经 UploadPaths 入队。
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	// 32MB 内存在内存，更大自动溢出到系统临时目录。
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	if r.Method != http.MethodPost {
+		apiMethodOK(w, r)
+		return
+	}
+	mr, err := r.MultipartReader()
+	if err != nil {
 		s.writeJSON(w, nil, fmt.Errorf("解析上传表单失败: %w", err))
 		return
 	}
-	remoteDir := r.FormValue("remoteDir")
-	fileHeaders := r.MultipartForm.File["files"]
-	if len(fileHeaders) == 0 {
-		s.writeJSON(w, nil, fmt.Errorf("未选择文件"))
+
+	tmpBase, ok := paths.TempDir(true)
+	if !ok {
+		s.writeJSON(w, nil, fmt.Errorf("无法创建自管临时目录 %s（拒绝回退系统临时目录）", tmpBase))
 		return
 	}
-
-	// 相对路径清单（与 files 同序）。解析失败直接拒绝，避免静默丢目录结构。
-	var rels []string
-	if raw := r.FormValue("paths"); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &rels); err != nil {
-			s.writeJSON(w, nil, fmt.Errorf("解析上传路径清单失败: %w", err))
-			return
-		}
-	}
-
-	tmpBase, _ := paths.TempDir(true)
-	if tmpBase == "" {
-		tmpBase = os.TempDir()
-	}
-	// 每个文件一个独立子目录，避免同名文件互相覆盖。
 	stageDir, err := os.MkdirTemp(tmpBase, appstate.StagedUploadDirPrefix)
 	if err != nil {
 		s.writeJSON(w, nil, fmt.Errorf("创建暂存目录失败: %w", err))
 		return
 	}
-	// 入队成功前由本函数兜底清理；成功后回收权移交任务终态回调。
 	enqueued := false
 	defer func() {
 		if !enqueued {
@@ -802,59 +968,110 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	localPaths := make([]string, 0, len(fileHeaders))
-	for i, fh := range fileHeaders {
-		// 原始上报路径（可能不存在：客户端没带 paths 字段）。先取出来再判，
-		// 否则报错分支里写 rels[i] 会在 i 越界时 panic —— 那是不可信输入。
+	type rawStaged struct {
+		tmpPath  string
+		filename string
+	}
+	var (
+		remoteDir string
+		rawPaths  string
+		staged    []rawStaged
+	)
+
+	for {
+		part, perr := mr.NextPart()
+		if errors.Is(perr, io.EOF) {
+			break
+		}
+		if perr != nil {
+			s.writeJSON(w, nil, fmt.Errorf("读取上传流失败: %w", perr))
+			return
+		}
+		field := part.FormName()
+		switch field {
+		case "remoteDir":
+			b, rerr := io.ReadAll(io.LimitReader(part, 64<<10))
+			_ = part.Close()
+			if rerr != nil {
+				s.writeJSON(w, nil, fmt.Errorf("读取目标目录失败: %w", rerr))
+				return
+			}
+			remoteDir = string(b)
+		case "paths":
+			b, rerr := io.ReadAll(io.LimitReader(part, 16<<20))
+			_ = part.Close()
+			if rerr != nil {
+				s.writeJSON(w, nil, fmt.Errorf("读取路径清单失败: %w", rerr))
+				return
+			}
+			rawPaths = string(b)
+		case "files":
+			tmpFile := filepath.Join(stageDir, fmt.Sprintf(".cp-raw-%d", len(staged)))
+			dst, cerr := os.Create(tmpFile)
+			if cerr != nil {
+				_ = part.Close()
+				s.writeJSON(w, nil, fmt.Errorf("创建暂存文件失败: %w", cerr))
+				return
+			}
+			_, cpErr := io.Copy(dst, part)
+			_ = part.Close()
+			closeErr := dst.Close()
+			if cpErr != nil {
+				s.writeJSON(w, nil, fmt.Errorf("写入暂存文件失败: %w", cpErr))
+				return
+			}
+			if closeErr != nil {
+				s.writeJSON(w, nil, fmt.Errorf("关闭暂存文件失败: %w", closeErr))
+				return
+			}
+			staged = append(staged, rawStaged{tmpPath: tmpFile, filename: part.FileName()})
+		default:
+			_, _ = io.Copy(io.Discard, part)
+			_ = part.Close()
+		}
+	}
+
+	if len(staged) == 0 {
+		s.writeJSON(w, nil, fmt.Errorf("未选择文件"))
+		return
+	}
+
+	var rels []string
+	if rawPaths != "" {
+		if err := json.Unmarshal([]byte(rawPaths), &rels); err != nil {
+			s.writeJSON(w, nil, fmt.Errorf("解析上传路径清单失败: %w", err))
+			return
+		}
+	}
+
+	// 将流式落盘的临时文件按清洗后的相对路径同卷 O(1) 归位，完整保留文件夹嵌套结构。
+	for i, st := range staged {
 		rawRel := ""
 		if i < len(rels) {
 			rawRel = rels[i]
 		}
-		rel, err := resolveStageRel(rels, i, fh.Filename)
-		if err != nil {
-			s.writeJSON(w, nil, fmt.Errorf("上传路径非法 %q: %w", rawRel, err))
+		rel, rerr := resolveStageRel(rels, i, st.filename)
+		if rerr != nil {
+			s.writeJSON(w, nil, fmt.Errorf("上传路径非法 %q: %w", rawRel, rerr))
 			return
 		}
-
 		dstPath := filepath.Join(stageDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 			s.writeJSON(w, nil, fmt.Errorf("创建暂存子目录失败: %w", err))
 			return
 		}
-
-		src, err := fh.Open()
-		if err != nil {
-			s.writeJSON(w, nil, fmt.Errorf("打开上传文件失败: %w", err))
+		if err := os.Rename(st.tmpPath, dstPath); err != nil {
+			s.writeJSON(w, nil, fmt.Errorf("归位暂存文件失败: %w", err))
 			return
 		}
-		dst, err := os.Create(dstPath)
-		if err != nil {
-			src.Close()
-			s.writeJSON(w, nil, fmt.Errorf("创建暂存文件失败: %w", err))
-			return
-		}
-		_, cpErr := io.Copy(dst, src)
-		src.Close()
-		if cpErr != nil {
-			dst.Close()
-			s.writeJSON(w, nil, fmt.Errorf("写入暂存文件失败: %w", cpErr))
-			return
-		}
-		if err := dst.Close(); err != nil {
-			s.writeJSON(w, nil, fmt.Errorf("关闭暂存文件失败: %w", err))
-			return
-		}
-		localPaths = append(localPaths, dstPath)
 	}
 
-	// 交整棵暂存根目录：UploadPaths 会 walk 出每个文件的真实相对路径，
-	// 逐段加密后按层 Mkdir 到远端，目录结构因此完整保留。
 	if err := s.st.UploadPaths(r.Context(), []string{stageDir}, remoteDir); err != nil {
 		s.writeJSON(w, nil, bind.Wrap(err))
 		return
 	}
 	enqueued = true
-	s.writeJSON(w, map[string]any{"enqueued": len(localPaths)}, nil)
+	s.writeJSON(w, map[string]any{"enqueued": len(staged)}, nil)
 }
 
 // resolveStageRel 得出第 i 个上传文件的暂存相对路径。
@@ -934,21 +1151,21 @@ func sanitizeUploadRel(raw string) (string, error) {
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, v any, err error) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
 		wrapped := bind.Wrap(err)
 		apiErr, ok := wrapped.(*bind.ApiError)
 		if !ok {
 			apiErr = &bind.ApiError{Code: "internal", Message: wrapped.Error()}
 		}
-		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(apiErr)
+		_ = json.NewEncoder(w).Encode(apiErr)
 		return
 	}
 	if v == nil {
-		w.Write([]byte(`{"ok":true}`))
+		_, _ = w.Write([]byte(`{"ok":true}`))
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(v)
 }

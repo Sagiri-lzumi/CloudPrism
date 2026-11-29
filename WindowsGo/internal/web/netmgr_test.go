@@ -1,0 +1,269 @@
+package web
+
+import (
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/appstate"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/bind"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/secret"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/settings"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/transfer"
+)
+
+// fakeListener 内存占位监听器：无需真实 TCP 套接字，可在受限沙箱内完整验证动态增删逻辑。
+type fakeListener struct {
+	addr   string
+	mu     sync.Mutex
+	closed bool
+	done   chan struct{}
+}
+
+func newFakeListener(addr string) *fakeListener {
+	return &fakeListener{addr: addr, done: make(chan struct{})}
+}
+
+func (f *fakeListener) Accept() (net.Conn, error) {
+	<-f.done
+	return nil, net.ErrClosed
+}
+
+func (f *fakeListener) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.closed {
+		f.closed = true
+		close(f.done)
+	}
+	return nil
+}
+
+func (f *fakeListener) Addr() net.Addr { return fakeAddr(f.addr) }
+
+type fakeAddr string
+
+func (a fakeAddr) Network() string { return "tcp" }
+func (a fakeAddr) String() string  { return string(a) }
+
+func newTestNetEnv(t *testing.T) (*Server, *bind.Lan, *netManager, map[string]*fakeListener) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := appstate.New(appstate.Config{
+		Store: store,
+		Queue: transfer.New(),
+		Log:   logger,
+	})
+	tokFile := secret.NewFile(filepath.Join(dir, "lan_token"), nil)
+	lan := bind.NewLan(st, tokFile)
+	srv := &Server{
+		log:   logger,
+		st:    st,
+		lan:   lan,
+		addr:  "127.0.0.1:7840",
+		guard: newGuard("", 7840, false, logger),
+	}
+	opened := map[string]*fakeListener{}
+	var mu sync.Mutex
+	nm := newNetManager(srv, lan, logger)
+	nm.listenFn = func(_, addr string) (net.Listener, error) {
+		fl := newFakeListener(addr)
+		mu.Lock()
+		opened[addr] = fl
+		mu.Unlock()
+		return fl, nil
+	}
+	srv.netMgr = nm
+	return srv, lan, nm, opened
+}
+
+// TestNetManagerWireGuardPort80AndBlockWifi 验证：
+//  1. 仅放行 WireGuard 网卡并绑 80 端口，Wi-Fi 192.168.1.10 不监听且被 guard 403 拒绝；
+//  2. WireGuard 访问支持无端口 Host 头（"10.10.0.2"）且分享链接省略 ":80"；
+//  3. 本机 127.0.0.1:7840 始终可用；
+//  4. 动态热改端口（80 → 8080）与网卡 IP 变化时自动关闭旧监听、拉起新监听。
+func TestNetManagerWireGuardPort80AndBlockWifi(t *testing.T) {
+	srv, lan, nm, opened := newTestNetEnv(t)
+	defer nm.Stop()
+
+	ifaces := []sysIface{
+		{name: "WireGuard", kind: "vpn", ips: []string{"10.10.0.2"}},
+		{name: "WLAN", kind: "lan", ips: []string{"192.168.1.10"}},
+	}
+	nm.ifaceScan = func() []sysIface { return ifaces }
+
+	if err := nm.ApplyRules([]bind.NicRule{
+		{Iface: "WireGuard", Enabled: true, Port: 80},
+		{Iface: "WLAN", Enabled: false, Port: 7840},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if nm.ActiveCount() != 1 {
+		t.Fatalf("应仅监听 1 个地址（WireGuard:80），实得 %d", nm.ActiveCount())
+	}
+	if opened["10.10.0.2:80"] == nil {
+		t.Fatal("未监听 10.10.0.2:80")
+	}
+	if opened["192.168.1.10:7840"] != nil {
+		t.Fatal("禁用的 WLAN 192.168.1.10 不应开启监听")
+	}
+
+	tok, err := lan.Token()
+	if err != nil || tok == "" {
+		t.Fatalf("应已自动生成访问令牌: %v", err)
+	}
+
+	// 验证快照：80 端口省略 :80，WLAN 标记未监听
+	snap := nm.Snapshot(true, nil)
+	if len(snap.Interfaces) != 2 {
+		t.Fatalf("期望 2 张网卡，实得 %d", len(snap.Interfaces))
+	}
+	wg := snap.Interfaces[0]
+	if wg.Iface != "WireGuard" || !wg.Listening || wg.ActivePort != 80 {
+		t.Fatalf("WireGuard 状态异常: %+v", wg)
+	}
+	if len(wg.BaseURLs) != 1 || wg.BaseURLs[0] != "http://10.10.0.2" {
+		t.Fatalf("80 端口基础链接应省略 :80，实得 %v", wg.BaseURLs)
+	}
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := srv.guard.wrap(okHandler)
+
+	// WireGuard 设备直接访问 http://10.10.0.2（裸 Host，无 :80）+ 令牌 → 放行
+	reqWG := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqWG.Host = "10.10.0.2"
+	reqWG.RemoteAddr = "10.10.0.99:54321"
+	reqWG.Header.Set("Authorization", "Bearer "+tok)
+	recWG := httptest.NewRecorder()
+	h.ServeHTTP(recWG, reqWG)
+	if recWG.Code != http.StatusOK {
+		t.Fatalf("WireGuard 80 端口合法令牌应放行，实得 %d", recWG.Code)
+	}
+
+	// Wi-Fi 192.168.1.10 即使伪造请求到同一 handler 也被 Host 白名单 403 拒绝
+	reqWifi := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqWifi.Host = "192.168.1.10:7840"
+	reqWifi.RemoteAddr = "192.168.1.55:54321"
+	reqWifi.Header.Set("Authorization", "Bearer "+tok)
+	recWifi := httptest.NewRecorder()
+	h.ServeHTTP(recWifi, reqWifi)
+	if recWifi.Code != http.StatusForbidden {
+		t.Fatalf("禁用的 WLAN Host 应 403，实得 %d", recWifi.Code)
+	}
+
+	// 本机 127.0.0.1:7840 无令牌始终放行
+	reqLocal := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqLocal.Host = "127.0.0.1:7840"
+	reqLocal.RemoteAddr = "127.0.0.1:50000"
+	recLocal := httptest.NewRecorder()
+	h.ServeHTTP(recLocal, reqLocal)
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("本机 127.0.0.1 应始终放行，实得 %d", recLocal.Code)
+	}
+
+	// 热更新端口：80 → 8080，旧 :80 必须立即关闭、新 :8080 拉起
+	if err := nm.ApplyRules([]bind.NicRule{
+		{Iface: "WireGuard", Enabled: true, Port: 8080},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !opened["10.10.0.2:80"].closed {
+		t.Fatal("改端口后旧 10.10.0.2:80 监听器应关闭")
+	}
+	if opened["10.10.0.2:8080"] == nil || opened["10.10.0.2:8080"].closed {
+		t.Fatal("新 10.10.0.2:8080 监听器未启动")
+	}
+
+	// 动态刷新：模拟 WireGuard IP 变更为 10.10.0.9
+	ifaces[0].ips = []string{"10.10.0.9"}
+	nm.Reconcile()
+	if !opened["10.10.0.2:8080"].closed {
+		t.Fatal("网卡 IP 变更后旧 10.10.0.2:8080 应自动关闭")
+	}
+	if opened["10.10.0.9:8080"] == nil {
+		t.Fatal("网卡 IP 变更后新 10.10.0.9:8080 应自动拉起")
+	}
+
+	// 重置令牌后旧令牌立即失效、新令牌立即生效
+	newTok, err := srv.rotateAccessToken()
+	if err != nil || newTok == tok {
+		t.Fatalf("令牌重置失败: %v", err)
+	}
+	reqOld := httptest.NewRequest(http.MethodPost, "/api/vault/state", nil)
+	reqOld.Host = "10.10.0.9:8080"
+	reqOld.RemoteAddr = "10.10.0.99:54321"
+	reqOld.Header.Set("Authorization", "Bearer "+tok)
+	recOld := httptest.NewRecorder()
+	h.ServeHTTP(recOld, reqOld)
+	if recOld.Code != http.StatusUnauthorized {
+		t.Fatalf("旧令牌重置后应 401，实得 %d", recOld.Code)
+	}
+	if !strings.HasPrefix(recOld.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("POST /api/* 未授权应返回 JSON，实得 %q", recOld.Header().Get("Content-Type"))
+	}
+}
+
+// TestGuardProxyAuthAndOpenRedirect 验证反代强制鉴权、登录登出与 stripToken 防开放重定向。
+func TestGuardProxyAuthAndOpenRedirect(t *testing.T) {
+	g := newGuard("secret-tok", 7840, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	g.configureProxy([]string{"pan.example.com"}, true, true)
+	h := g.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 即使 RemoteAddr 是 127.0.0.1，只要命中代理头/穿透域名就绝不能绕过鉴权
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Host = "pan.example.com"
+	req.RemoteAddr = "127.0.0.1:45678"
+	req.Header.Set("X-Forwarded-For", "203.0.113.8")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("代理模式下回环转发未带令牌应 401，实得 %d", rec.Code)
+	}
+
+	// POST /auth/login 走 HTTPS 代理头应种下 Secure Cookie
+	form := url.Values{"token": {"secret-tok"}}.Encode()
+	loginReq := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(form))
+	loginReq.Host = "pan.example.com"
+	loginReq.RemoteAddr = "127.0.0.1:45678"
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.Header.Set("X-Forwarded-For", "203.0.113.8")
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /auth/login 应 303 跳转，实得 %d", loginRec.Code)
+	}
+	var authCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == tokenCookieName {
+			authCookie = c
+		}
+	}
+	if authCookie == nil || !authCookie.Secure || !authCookie.HttpOnly {
+		t.Fatalf("HTTPS 代理登录后应种下 HttpOnly+Secure Cookie，实得 %+v", authCookie)
+	}
+
+	// stripToken 必须拒绝 "//evil.com" 协议相对开放重定向
+	u, _ := url.Parse("//evil.com/?token=secret-tok")
+	if loc := stripToken(u); loc != "/" {
+		t.Fatalf("stripToken 未拦住开放重定向: %q", loc)
+	}
+}

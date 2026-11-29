@@ -40,26 +40,38 @@ type Config struct {
 	// PortRange 顺延端口个数（含起始端口），即尝试
 	// Port .. Port+PortRange-1。
 	PortRange int
+	// OpenBrowser 启动后是否自动打开默认浏览器（默认 true；后台挂机可配 false）。
+	OpenBrowser bool
+	// AllowedHosts 额外放行的 Host 白名单（不含端口或含端口，如自定义域名/MagicDNS）。
+	AllowedHosts []string
+	// TrustProxyHeaders 是否信任反向代理头（X-Forwarded-For / CF-Connecting-IP / X-Forwarded-Proto），
+	// 默认 false，仅在明确经过受信任本机反代时启用。
+	TrustProxyHeaders bool
+	// RequireAuthForProxy 经过代理头或命中 AllowedHosts 的请求即使来自回环地址，
+	// 也强制要求令牌鉴权并按远端执行 localOnlyPaths 拦截（默认 false）。
+	RequireAuthForProxy bool
 }
-
-// 注意：配置刻意**不含监听地址**。监听地址与「远端是否鉴权」是同一条安全
-// 决策的两面，必须由 listen/lan 开关统一裁决（见 main.go）；若配置能单方面
-// 指定 host，就会出现「绑了 0.0.0.0 但令牌闸门未启用」的自相矛盾状态。
-// 历史上 config.json 曾有 host 字段，但从未真正生效（只会产生一条 WARN），
-// 已按「死配置面即删」的原则移除；文件里残留的 host 键会被静默忽略。
 
 // Default 返回全默认配置。
 func Default() Config {
-	return Config{Port: DefaultPort, PortRange: DefaultPortRange}
+	return Config{
+		Port:        DefaultPort,
+		PortRange:   DefaultPortRange,
+		OpenBrowser: true,
+	}
 }
 
 // fileShape 是 config.json 的线上结构。
 //
-// 用指针接收可选字段，以区分「没写这一项」与「显式写了 0」：
-// 前者沿用默认值，后者（0 端口）视为非法同样回退默认，并记入 Problems。
+// 用指针接收可选字段，以区分「没写这一项」与「显式写了 0/false」：
+// 前者沿用默认值，后者按配置生效或校验回退并记入 Problems。
 type fileShape struct {
-	Port      *int `json:"port"`
-	PortRange *int `json:"port_range"`
+	Port                *int     `json:"port"`
+	PortRange           *int     `json:"port_range"`
+	OpenBrowser         *bool    `json:"open_browser"`
+	AllowedHosts        []string `json:"allowed_hosts"`
+	TrustProxyHeaders   *bool    `json:"trust_proxy_headers"`
+	RequireAuthForProxy *bool    `json:"require_auth_for_proxy"`
 }
 
 // Load 从 path 载入配置。
@@ -121,6 +133,27 @@ func Load(path string) (Config, []string) {
 		}
 		cfg.PortRange = room
 		problems = append(problems, "port + port_range 越界，已将 port_range 收窄为 "+strconv.Itoa(room))
+	}
+
+	if shape.OpenBrowser != nil {
+		cfg.OpenBrowser = *shape.OpenBrowser
+	}
+	if len(shape.AllowedHosts) > 0 {
+		seen := map[string]bool{}
+		for _, raw := range shape.AllowedHosts {
+			h := strings.ToLower(strings.TrimSpace(raw))
+			if h == "" || seen[h] {
+				continue
+			}
+			seen[h] = true
+			cfg.AllowedHosts = append(cfg.AllowedHosts, h)
+		}
+	}
+	if shape.TrustProxyHeaders != nil {
+		cfg.TrustProxyHeaders = *shape.TrustProxyHeaders
+	}
+	if shape.RequireAuthForProxy != nil {
+		cfg.RequireAuthForProxy = *shape.RequireAuthForProxy
 	}
 
 	return cfg, problems

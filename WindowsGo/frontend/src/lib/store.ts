@@ -25,11 +25,12 @@ import {
 } from './api'
 import * as evt from './events'
 import {applyThemeIndex} from './theme'
+import {copyTextCompat} from './clipboard'
 import {showError, showInfo, showSuccess, showWarning} from './toast'
 import {collectDropped, collectFromFileList, MAX_ITEMS, type UploadItem} from './upload'
 import {clearCoverCache} from './videoCover'
 
-export type PageId = 'files' | 'transfers' | 'vaults' | 'settings'
+export type PageId = 'files' | 'transfers' | 'vaults' | 'network' | 'settings'
 
 /** 文件浏览模式：list = 目录树（懒加载层级），grid = 当前目录缩略图网格。 */
 export type ViewMode = 'list' | 'grid'
@@ -107,6 +108,9 @@ interface Ui {
 
   // —— 设置缓存（启动 Get 一次，设置页读写同一份）——
   settings: Record<string, unknown>
+
+  // —— 访问来源（true = 本机 127.0.0.1；false = WireGuard/局域网远端设备）——
+  isLocal: boolean
 }
 
 export const ui = reactive<Ui>({
@@ -127,6 +131,7 @@ export const ui = reactive<Ui>({
   multi: [],
   crumbs: [],
   settings: {},
+  isLocal: true,
 })
 
 /* ---------------------------------------------------------------- 事件流 */
@@ -402,14 +407,24 @@ export function start() {
     }
   })
   eventSource.addEventListener(evt.EvtLocked, () => onLocked())
+  window.addEventListener('cp:unauthorized', onUnauthorized)
   if (!pollTimer) pollTimer = setInterval(pollTick, POLL_MS)
   void boot()
+}
+
+let reloadingForAuth = false
+function onUnauthorized() {
+  if (reloadingForAuth) return
+  reloadingForAuth = true
+  stop()
+  window.location.reload()
 }
 
 /** 注销事件（应用退出前；幂等）。 */
 export function stop() {
   if (!started) return
   started = false
+  window.removeEventListener('cp:unauthorized', onUnauthorized)
   eventSource?.close()
   eventSource = null
   if (pollTimer) {
@@ -418,8 +433,25 @@ export function stop() {
   }
 }
 
-/** 启动引导：同步一次快照 + 应用设置（主题/字号，供设置页下拉回显）。 */
+/** 远端退出登录（清除 HttpOnly Cookie 并刷新回到令牌输入页）。 */
+export async function logoutRemote() {
+  try {
+    await App.Logout()
+  } catch {
+    /* 忽略网络错误，直接刷新 */
+  }
+  stop()
+  window.location.reload()
+}
+
+/** 启动引导：探测本机/远端身份 + 同步快照 + 应用设置。 */
 async function boot() {
+  try {
+    const sess = await App.Session()
+    ui.isLocal = sess.isLocal !== false
+  } catch {
+    /* 旧后端缺此端点时保持默认本机态 */
+  }
   try {
     ui.snap = await Vault.State()
     // 连接态恢复浏览态（重启后仍连接时首屏直接文件页）
@@ -800,14 +832,45 @@ function closeUploadPlan() {
   uploadPlan.plan = null
 }
 
+/** 远端浏览器原生文件/目录选择器：在手机/WireGuard 远端访问时自动接管上传按钮，
+ *  绕开仅限本机的 /api/fs/* 与 /api/transfer/uploadpaths，走 /api/transfer/upload。 */
+function pickBrowserInput(directory: boolean): Promise<FileList | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.multiple = true
+    if (directory) {
+      input.setAttribute('webkitdirectory', '')
+      input.setAttribute('directory', '')
+    }
+    input.style.display = 'none'
+    document.body.appendChild(input)
+    let done = false
+    const settle = (files: FileList | null) => {
+      if (done) return
+      done = true
+      input.remove()
+      resolve(files)
+    }
+    input.addEventListener('change', () => settle(input.files))
+    input.addEventListener('cancel', () => settle(null))
+    input.click()
+  })
+}
+
 /**
  * 「上传文件」按钮的统一入口（文件页菜单、Ctrl+U、传输页空态快捷入口共用）。
  *
- * 与拖放的分工：**按钮一律直读本机路径**，拖放一律走浏览器通路。用户
- * 2026-09-27 明确要求如此 —— 按钮是他主动发起的、可以走更省事的路子；
- * 拖放受限于浏览器只给 File 对象，只能经一遍浏览器缓存。
+ * 本机访问走「直读本机路径」（零浏览器暂存）；远端访问（WireGuard / 局域网）
+ * 自动切为浏览器原生 `<input type="file" multiple>` 上传，手机与电脑均可直接点按钮。
  */
 export async function pickUploadFiles(remoteDir: string = ui.remote): Promise<void> {
+  if (!ui.isLocal) {
+    const files = await pickBrowserInput(false)
+    if (!files?.length) return
+    await uploadFromFileList(files, remoteDir)
+    return
+  }
   const paths = await pickLocalFiles({
     title: '选择要上传的文件（可多选，可跨文件夹累计）',
     start: lastUploadDir(),
@@ -817,8 +880,14 @@ export async function pickUploadFiles(remoteDir: string = ui.remote): Promise<vo
   await requestUploadByPaths(paths, remoteDir)
 }
 
-/** 「上传文件夹」按钮的统一入口：选一个本机目录，后端递归展开后直读上传。 */
+/** 「上传文件夹」按钮的统一入口：本机走直读递归，远端走浏览器 webkitdirectory 上传。 */
 export async function pickUploadFolder(remoteDir: string = ui.remote): Promise<void> {
+  if (!ui.isLocal) {
+    const files = await pickBrowserInput(true)
+    if (!files?.length) return
+    await uploadFromFileList(files, remoteDir)
+    return
+  }
   const dir = await pickLocalDir({title: '选择要导入的文件夹', start: lastUploadDir()})
   if (!dir) return
   rememberUploadDir(dir)
@@ -1157,12 +1226,11 @@ export async function copyEntryName(e: appstate.FileEntry) {
 
 /** 复制条目明文展示路径到剪贴板（右键高级项；由面包屑明文链拼接）。 */
 export async function copyEntryPath(e: appstate.FileEntry) {
-  try {
-    const dirs = ui.crumbs.map((c) => c.label)
-    const plain = [...dirs, e.display].join('/')
-    await navigator.clipboard.writeText(plain)
+  const dirs = ui.crumbs.map((c) => c.label)
+  const plain = [...dirs, e.display].join('/')
+  if (await copyTextCompat(plain)) {
     showInfo('已复制路径')
-  } catch {
+  } else {
     showError('复制失败')
   }
 }

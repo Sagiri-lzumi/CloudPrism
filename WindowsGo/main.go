@@ -94,25 +94,19 @@ func main() {
 		fatal("CloudPrism 启动失败", "内嵌前端 dist 失败: "+err.Error())
 	}
 
-	// Web server：API + SSE + 静态前端 + 代理流。Emit 收集器在 web.New 内注入。
+	// Web server：API + SSE + 静态前端 + 代理流 + 动态多网卡管理。
 	srv := web.New(app.log, app.st, app.holder, app.vault, app.files,
 		app.transfer, app.settings, app.preview, app.localfs, app.lan, dist)
+	srv.SetVersionFn(app.Version)
+	srv.ConfigureProxy(launchCfg.AllowedHosts, launchCfg.TrustProxyHeaders, launchCfg.RequireAuthForProxy)
 
-	// 单实例检查已在 main 开头完成（命名互斥体锁数据目录），此处不再按
-	// 端口扫描：端口只是数据目录的代理指标，配置改了端口就失效。走到这里
-	// 说明本进程已持有数据目录锁，是按定义的主实例。
-
-	// 监听地址与访问令牌由「局域网访问档」设置决定：
-	//   档位关闭（默认）→ 只绑 127.0.0.1，无令牌，行为与历史版本完全一致；
-	//   档位开启       → 绑 0.0.0.0 并启用访问令牌闸门（回环来源仍免令牌）。
-	// 令牌取不到时**回退为仅本机监听**（fail-closed）：宁可局域网访问不了，
-	// 也不能把没有鉴权的界面暴露出去。
-	//
-	// 「哪些接口可达」与「远端是否要鉴权」是同一条安全决策的两面，由
-	// listen/lan 这一个开关统一裁决 —— config.json 因此刻意不含监听地址
-	//（见 pkg/config 的说明），配置文件无法单方面把监听放大到全网卡。
+	// 主监听策略：
+	//   - 若用户已配置逐网卡规则（网络管理单列页）或未开启旧版全局局域网档：
+	//     主监听器恒绑 127.0.0.1（保证本机永不被锁在门外），其余允许访问的网卡
+	//     （如 WireGuard 绑 80 端口）由 netManager 独立绑定并动态热刷新；
+	//   - 若历史升级用户曾开启旧版 listen/lan 且尚未配置逐网卡规则：兼容旧版 0.0.0.0。
 	host, token := config.DefaultHost, ""
-	if app.lan.Enabled() {
+	if len(app.lan.Rules()) == 0 && app.lan.Enabled() {
 		tok, err := app.lan.Token()
 		if err != nil {
 			app.log.Error("已开启局域网访问，但访问令牌不可用，本次回退为仅本机监听", "err", err)
@@ -132,19 +126,21 @@ func main() {
 	if err != nil {
 		fatal("CloudPrism Web 服务启动失败", err.Error())
 	}
+	// 启动动态多网卡/多端口管理（按已保存规则拉起如 WireGuard:80 等监听器，并每 5 秒热对账）
+	srv.StartNetworkManager()
+
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
 	app.log.Info("CloudPrism Web 就绪", "url", url, "lan", srv.LanActive(),
-		"frontend", frontendFingerprint())
+		"netBindings", srv.NetworkActiveCount(), "frontend", frontendFingerprint())
 	if srv.LanActive() {
 		for _, u := range app.lan.ShareURLs(port) {
-			app.log.Info("局域网访问地址（带令牌的完整链接见设置页）", "url", sanitizeShareURL(u))
+			app.log.Info("局域网访问地址（带令牌的完整链接见网络管理页）", "url", sanitizeShareURL(u))
 		}
 	}
 
-	// 打开默认浏览器到 Web 界面。开发脚本（CP_NO_BROWSER=1）会禁止这一步，
-	// 避免后端把浏览器带到内嵌旧 dist；开发时应访问 Vite 前端地址。
-	if os.Getenv("CP_NO_BROWSER") == "1" {
-		app.log.Info("开发模式：不自动打开后端界面", "url", url)
+	// 打开默认浏览器到 Web 界面（支持 config.json open_browser:false 后台静默挂机）。
+	if os.Getenv("CP_NO_BROWSER") == "1" || !launchCfg.OpenBrowser {
+		app.log.Info("静默启动：不自动打开浏览器", "url", url)
 	} else if err := win.OpenURL(url); err != nil {
 		app.log.Warn("打开浏览器失败，请手动访问", "url", url, "err", err)
 	}

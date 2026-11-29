@@ -49,13 +49,21 @@ type OpenVaultResult struct {
 
 // OpenVault 新建或连接密库并装载为当前连接（同步阻塞，绑定 goroutine 中执行）。
 //
-// 编排（对照 app.py 向导回调链）：构造后端 → 建/开库（PBKDF2 秒级派生，
+// 编排（对照 app.py 向导回调链）：防爆破限流 → 构造后端 → 建/开库（PBKDF2 秒级派生，
 // 阶段文案经 progress 回调发事件）→ 换入新连接 → 记住最近记录 → 续传探测。
 // 已处于连接态时先锁旧连接，保证任意时刻至多一个连接上下文。
 //
 // 进度约定：本文件只发 EventOpProgress 阶段文案；busy 复位收口在前端
 // store.ts（调用方 finally endOp + 快照 connected 兜底），不补发终态事件。
 func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult, error) {
+	if !req.Create && s.unlockLim != nil {
+		release, lerr := s.unlockLim.acquire(ctx)
+		if lerr != nil {
+			return OpenVaultResult{}, lerr
+		}
+		defer release()
+	}
+
 	prog := func(msg string) { s.emit(EventOpProgress, msg) }
 	prog("正在连接存储位置…")
 
@@ -103,6 +111,9 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 		prog("正在凭恢复码开库（约需数秒）…")
 		var err error
 		meta, masterPassword, err = mgr.OpenWithRecovery(opCtx, recovery, req.VaultPath, prog)
+		if s.unlockLim != nil {
+			s.unlockLim.record(err, isVaultAuthErr)
+		}
 		if err != nil {
 			return OpenVaultResult{}, err
 		}
@@ -110,6 +121,9 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 		prog("正在校验主密码（密钥派生约需数秒）…")
 		var err error
 		meta, err = mgr.Open(opCtx, req.MasterPassword, req.VaultPath, prog)
+		if s.unlockLim != nil {
+			s.unlockLim.record(err, isVaultAuthErr)
+		}
 		if err != nil {
 			return OpenVaultResult{}, err
 		}
@@ -319,6 +333,13 @@ func (s *State) ListOtherVaults(ctx context.Context) ([]string, error) {
 // ConnectOtherVault 连接当前后端上的另一个密库（复用后端，仅需目标库主密码）。
 // 对照 app.py _on_connect_other_vault。
 func (s *State) ConnectOtherVault(ctx context.Context, vaultPath, masterPassword string) error {
+	if s.unlockLim != nil {
+		release, lerr := s.unlockLim.acquire(ctx)
+		if lerr != nil {
+			return lerr
+		}
+		defer release()
+	}
 	conn, err := s.requireConn()
 	if err != nil {
 		return err
@@ -331,6 +352,9 @@ func (s *State) ConnectOtherVault(ctx context.Context, vaultPath, masterPassword
 	meta, err := mgr.Open(opCtx, masterPassword, vaultPath, func(msg string) {
 		s.emit(EventOpProgress, msg)
 	})
+	if s.unlockLim != nil {
+		s.unlockLim.record(err, isVaultAuthErr)
+	}
 	if err != nil {
 		return err
 	}

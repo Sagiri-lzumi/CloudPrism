@@ -1,0 +1,702 @@
+<!--
+  NetworkView.vue —— 独立「网络管理」页面。
+
+  能力：
+   1. 本机 127.0.0.1 常驻卡（始终可访问，不可禁用，彻底杜绝自锁）；
+   2. 逐网卡白名单管理：每张网卡可独立开关「允许访问」与设置独立监听端口
+      （例如 WireGuard 网卡开启并绑定 80 端口，Wi-Fi 192.168.x.x 与有线内网保持关闭）；
+   3. 动态刷新与热重载：页面自动每 5 秒同步网卡上下线与 IP 变化，修改开关/端口立即热生效，无需重启；
+   4. 访问令牌查看、一键复制带令牌链接与热重置（旧设备即时失效）。
+-->
+<script setup lang="ts">
+import {computed, onBeforeUnmount, onMounted, reactive, ref} from 'vue'
+import {Network, unwrap, type NetworkSnapshot, type NicRule, type NicState} from '../lib/api'
+import {copyTextCompat} from '../lib/clipboard'
+import {ui} from '../lib/store'
+import {showError, showInfo, showSuccess, showWarning} from '../lib/toast'
+import PageHeader from '../components/layout/PageHeader.vue'
+import Button from '../components/fluent/Button.vue'
+import PrimaryButton from '../components/fluent/PrimaryButton.vue'
+import Switch from '../components/fluent/Switch.vue'
+import Icon from '../components/fluent/Icon.vue'
+
+const snap = ref<NetworkSnapshot>({
+  localUrl: '',
+  localPort: 7840,
+  token: '',
+  activeCount: 0,
+  legacyLan: false,
+  allowedHosts: [],
+  isLocal: true,
+  interfaces: [],
+})
+
+const loading = ref(false)
+const busy = ref(false)
+const showToken = ref(false)
+const lastSyncText = ref('')
+// 每张网卡端口输入框的草稿值（输入期间不因 5 秒自动刷新而覆盖用户光标）
+const portDrafts = reactive<Record<string, string>>({})
+const dirtyPorts = reactive<Record<string, boolean>>({})
+
+let refreshTimer: ReturnType<typeof setInterval> | null = null
+const AUTO_REFRESH_MS = 5000
+
+const canEdit = computed(() => snap.value.isLocal && ui.isLocal)
+
+const maskedToken = computed(() => {
+  const t = snap.value.token
+  if (!t) return '（尚未启用远端网卡）'
+  if (showToken.value || t.length <= 8) return t
+  return `${t.slice(0, 4)}••••••••••••${t.slice(-4)}`
+})
+
+function syncDrafts(next: NetworkSnapshot) {
+  for (const nic of next.interfaces) {
+    if (!dirtyPorts[nic.iface]) {
+      portDrafts[nic.iface] = nic.port > 0 ? String(nic.port) : ''
+    }
+  }
+}
+
+function markSyncNow() {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  lastSyncText.value = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+async function fetchStatus(forceReconcile = false, silent = false) {
+  if (loading.value && silent) return
+  if (!silent) loading.value = true
+  try {
+    const res = forceReconcile ? await Network.Refresh() : await Network.Status()
+    snap.value = res
+    syncDrafts(res)
+    markSyncNow()
+  } catch (e) {
+    if (!silent) showError('刷新网络状态失败：' + unwrap(e).message)
+  } finally {
+    if (!silent) loading.value = false
+  }
+}
+
+function buildRules(override?: {iface: string; enabled?: boolean; port?: number}): NicRule[] {
+  const out: NicRule[] = []
+  for (const nic of snap.value.interfaces) {
+    let enabled = nic.enabled
+    let port = nic.port
+    if (override && override.iface === nic.iface) {
+      if (override.enabled !== undefined) enabled = override.enabled
+      if (override.port !== undefined) port = override.port
+    }
+    // 保留所有开启项、配置了自定义端口的项，或已存在的离线项
+    if (enabled || port > 0 || !nic.online) {
+      out.push({iface: nic.iface, enabled, port})
+    }
+  }
+  return out
+}
+
+function parsePortInput(iface: string): number | null {
+  const raw = (portDrafts[iface] ?? '').trim()
+  if (!raw) return 0 // 空 = 跟随本机主端口
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    showWarning('端口必须是 1 ~ 65535 之间的整数（留空表示跟随主端口）')
+    return null
+  }
+  return n
+}
+
+async function onToggleNic(nic: NicState, on: boolean) {
+  if (!canEdit.value || busy.value) return
+  const port = parsePortInput(nic.iface)
+  if (port === null) return
+  busy.value = true
+  try {
+    const res = await Network.Apply(buildRules({iface: nic.iface, enabled: on, port}))
+    dirtyPorts[nic.iface] = false
+    snap.value = res
+    syncDrafts(res)
+    markSyncNow()
+    const updated = res.interfaces.find((i) => i.iface === nic.iface)
+    if (on && updated?.error) {
+      showError(`${nic.iface} 监听失败：${updated.error}`)
+    } else if (on && updated?.listening) {
+      showSuccess(`已开启 ${nic.iface}（端口 ${updated.activePort}）`)
+    } else if (on && !updated?.online) {
+      showInfo(`已保存 ${nic.iface} 规则，网卡上线后将自动监听`)
+    } else {
+      showInfo(`已禁止 ${nic.iface} 访问`)
+    }
+  } catch (e) {
+    showError('保存网卡规则失败：' + unwrap(e).message)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function onApplyPort(nic: NicState, presetPort?: number) {
+  if (!canEdit.value || busy.value) return
+  if (presetPort !== undefined) {
+    portDrafts[nic.iface] = String(presetPort)
+    dirtyPorts[nic.iface] = true
+  }
+  const port = parsePortInput(nic.iface)
+  if (port === null) return
+  busy.value = true
+  try {
+    const res = await Network.Apply(buildRules({iface: nic.iface, port}))
+    dirtyPorts[nic.iface] = false
+    snap.value = res
+    syncDrafts(res)
+    markSyncNow()
+    const updated = res.interfaces.find((i) => i.iface === nic.iface)
+    if (updated?.error) {
+      showError(`${nic.iface} 端口绑定失败：${updated.error}`)
+    } else if (updated?.listening) {
+      showSuccess(`${nic.iface} 已热切换到端口 ${updated.activePort}`)
+    } else {
+      showInfo(`已保存 ${nic.iface} 端口配置`)
+    }
+  } catch (e) {
+    showError('应用端口失败：' + unwrap(e).message)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function onRemoveOffline(nic: NicState) {
+  if (!canEdit.value || busy.value) return
+  busy.value = true
+  try {
+    const res = await Network.RemoveRule(nic.iface)
+    delete dirtyPorts[nic.iface]
+    delete portDrafts[nic.iface]
+    snap.value = res
+    syncDrafts(res)
+    markSyncNow()
+    showInfo(`已移除离线规则：${nic.iface}`)
+  } catch (e) {
+    showError('移除失败：' + unwrap(e).message)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function onRotateToken() {
+  if (busy.value) return
+  busy.value = true
+  try {
+    await Network.RotateToken()
+    await fetchStatus(false, true)
+    showSuccess('访问令牌已重置并立即生效，所有旧设备需重新验证')
+  } catch (e) {
+    showError('重置令牌失败：' + unwrap(e).message)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function copyText(text: string, label: string) {
+  if (!text) return
+  if (await copyTextCompat(text)) showInfo(label)
+  else showWarning('复制失败，请手动选中文本')
+}
+
+function kindLabel(k: NicState['kind']): string {
+  if (k === 'vpn') return 'VPN / 组网'
+  if (k === 'lan') return '局域网'
+  return '虚拟网卡'
+}
+
+onMounted(() => {
+  void fetchStatus(true, false)
+  refreshTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    void fetchStatus(false, true)
+  }, AUTO_REFRESH_MS)
+})
+
+onBeforeUnmount(() => {
+  if (refreshTimer) {
+    clearInterval(refreshTimer)
+    refreshTimer = null
+  }
+})
+</script>
+
+<template>
+  <div class="net-page">
+    <PageHeader
+      title="网络管理"
+      subtitle="按网卡独立控制访问权限与绑定端口（动态热生效，本机 127.0.0.1 始终可用）"
+    >
+      <template #actions>
+        <span v-if="lastSyncText" class="sync-stamp" title="每 5 秒自动检测网卡上下线与 IP 变化">
+          动态同步 {{ lastSyncText }}
+        </span>
+        <Button icon="update" :disabled="loading || busy" @click="fetchStatus(true, false)">
+          立即刷新
+        </Button>
+      </template>
+    </PageHeader>
+
+    <div class="net-scroll">
+      <div class="net-col">
+        <!-- 本机常驻回环 -->
+        <div class="group-title">本机常驻入口（始终允许）</div>
+        <div class="net-card local-card">
+          <div class="card-head">
+            <div class="nic-title-wrap">
+              <span class="nic-icon local-ic"><Icon name="lock" :size="17" /></span>
+              <div>
+                <div class="nic-name">
+                  本机回环（127.0.0.1）
+                  <span class="pill ok">始终允许</span>
+                </div>
+                <div class="nic-sub">不可禁用，保证本机始终可管理全部设置与密库</div>
+              </div>
+            </div>
+            <div class="head-right">
+              <code class="addr-pill" dir="ltr">{{ snap.localUrl || '127.0.0.1' }}</code>
+              <Button icon="copy" @click="copyText(snap.localUrl, '本机地址已复制')">复制</Button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="!canEdit" class="notice-bar">
+          <Icon name="info" :size="15" />
+          <span>当前为远端访问，出于安全考虑仅可查看状态；请在本机 127.0.0.1 页面修改网卡开关与端口。</span>
+        </div>
+
+        <div v-if="snap.legacyLan" class="notice-bar">
+          <Icon name="info" :size="15" />
+          <span>当前进程处于旧版全局局域网（0.0.0.0）兼容模式；配置下方逐网卡规则并重启后将切换为精准网卡白名单模式。</span>
+        </div>
+
+        <!-- 网卡白名单列表 -->
+        <div class="group-title">
+          网卡访问与端口释放（共 {{ snap.interfaces.length }} 项 · 活跃监听 {{ snap.activeCount }}）
+        </div>
+        <div class="hint-row">
+          白名单机制：未开启的网卡（例如 192.168.x.x Wi-Fi 或有线内网）不会监听端口且被访问闸门拦截。
+          例如仅开启 WireGuard 网卡并设端口为 80，其他组网设备直接访问 WireGuard IP 即可进入。
+        </div>
+
+        <div v-if="!snap.interfaces.length" class="net-card empty-card">
+          暂未检测到可用非回环网卡，请检查网络连接或点击右上角「立即刷新」。
+        </div>
+
+        <div
+          v-for="nic in snap.interfaces"
+          :key="nic.iface"
+          class="net-card"
+          :class="{on: nic.enabled, listening: nic.listening, err: !!nic.error}"
+        >
+          <div class="card-head">
+            <div class="nic-title-wrap">
+              <span class="nic-icon" :class="nic.kind">
+                <Icon :name="nic.kind === 'vpn' ? 'globe' : 'wifi'" :size="17" />
+              </span>
+              <div class="nic-meta">
+                <div class="nic-name">
+                  <span class="name-text">{{ nic.iface }}</span>
+                  <span class="pill" :class="nic.kind">{{ kindLabel(nic.kind) }}</span>
+                  <span v-if="nic.listening" class="pill ok">监听中 :{{ nic.activePort }}</span>
+                  <span v-else-if="nic.enabled && !nic.online" class="pill warn">离线 · 上线自动监听</span>
+                  <span v-else-if="nic.enabled && nic.error" class="pill danger">监听失败</span>
+                  <span v-else class="pill muted">已禁止访问</span>
+                </div>
+                <div class="nic-sub" dir="ltr">
+                  <template v-if="nic.ips.length">{{ nic.ips.join(' · ') }}</template>
+                  <template v-else>当前网卡未连接或无 IPv4 地址</template>
+                </div>
+              </div>
+            </div>
+
+            <div class="head-right">
+              <Button
+                v-if="!nic.online && canEdit"
+                icon="delete"
+                title="移除此离线网卡规则"
+                :disabled="busy"
+                @click="onRemoveOffline(nic)"
+              >
+                移除
+              </Button>
+              <Switch
+                :checked="nic.enabled"
+                :disabled="!canEdit || busy"
+                @change="(v: boolean) => onToggleNic(nic, v)"
+              />
+            </div>
+          </div>
+
+          <!-- 独立端口控制行 -->
+          <div class="port-row">
+            <span class="port-label">释放端口</span>
+            <input
+              v-model="portDrafts[nic.iface]"
+              type="number"
+              min="1"
+              max="65535"
+              class="port-input"
+              :placeholder="`默认 ${snap.localPort}`"
+              :disabled="!canEdit || busy"
+              @input="dirtyPorts[nic.iface] = true"
+              @keydown.enter="onApplyPort(nic)"
+            />
+            <Button
+              v-if="canEdit"
+              class="preset-btn"
+              title="一键设为 80 端口（访问无需输入端口号）"
+              :disabled="busy"
+              @click="onApplyPort(nic, 80)"
+            >
+              80 端口
+            </Button>
+            <PrimaryButton
+              v-if="canEdit"
+              :disabled="busy"
+              @click="onApplyPort(nic)"
+            >
+              应用端口
+            </PrimaryButton>
+          </div>
+
+          <!-- 监听错误提示 -->
+          <div v-if="nic.error" class="err-box">
+            {{ nic.error }}
+          </div>
+
+          <!-- 活跃访问地址（一键复制） -->
+          <div v-if="nic.urls.length" class="url-list">
+            <div v-for="(u, idx) in nic.urls" :key="u" class="url-row">
+              <Icon name="link" :size="14" class="url-ic" />
+              <span class="url-main" dir="ltr">{{ nic.baseUrls[idx] || u }}</span>
+              <Button icon="copy" @click="copyText(u, '带令牌直达链接已复制')">复制直达链接</Button>
+              <Button
+                v-if="nic.baseUrls[idx]"
+                icon="copy"
+                @click="copyText(nic.baseUrls[idx], '简洁地址已复制')"
+              >
+                仅地址
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 访问令牌管理 -->
+        <div class="group-title">远端访问令牌（热生效）</div>
+        <div class="net-card">
+          <div class="card-head">
+            <div class="nic-title-wrap">
+              <span class="nic-icon"><Icon name="lock" :size="17" /></span>
+              <div>
+                <div class="nic-name">全局访问令牌</div>
+                <div class="nic-sub">
+                  非本机设备首次访问需凭此令牌认证（种 HttpOnly Cookie）；重置后所有旧设备立即失效
+                </div>
+              </div>
+            </div>
+            <div class="head-right token-acts">
+              <code class="addr-pill" dir="ltr">{{ maskedToken }}</code>
+              <Button
+                :icon="showToken ? 'hide' : 'eye'"
+                iconOnly
+                :title="showToken ? '隐藏令牌' : '显示令牌'"
+                :disabled="!snap.token"
+                @click="showToken = !showToken"
+              />
+              <Button
+                icon="copy"
+                :disabled="!snap.token"
+                @click="copyText(snap.token, '访问令牌已复制')"
+              >
+                复制
+              </Button>
+              <Button icon="update" :disabled="busy" @click="onRotateToken">重置令牌</Button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="snap.allowedHosts.length" class="hint-row">
+          当前 config.json 额外放行域名：{{ snap.allowedHosts.join('、') }}
+        </div>
+        <div class="hint-row">
+          提示：首次绑定非回环网卡端口（尤其是 80 端口）时，请在 Windows 防火墙弹窗选择「允许」，并确保 80 端口未被 IIS / Nginx / 系统服务占用。
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.net-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+}
+
+.sync-stamp {
+  font-size: 0.786rem;
+  color: var(--text2);
+  font-variant-numeric: tabular-nums;
+}
+
+.net-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: calc(var(--page-head-h) + 12px) 24px 36px;
+}
+
+.net-col {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.group-title {
+  margin: 12px 2px 2px;
+  font-size: 0.857rem;
+  font-weight: 600;
+  color: var(--text2);
+  letter-spacing: 0.02em;
+}
+
+.hint-row {
+  margin: 0 2px;
+  font-size: 0.82rem;
+  color: var(--text2);
+  line-height: 1.55;
+}
+
+.notice-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--radius-card);
+  background: var(--accent-softer);
+  color: var(--text);
+  font-size: 0.857rem;
+}
+
+.net-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-card);
+  background: var(--glass-card);
+  border: 1px solid var(--stroke-card);
+  box-shadow: var(--shadow-card);
+}
+
+.net-card.listening {
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.net-card.err {
+  border-color: color-mix(in srgb, var(--err) 40%, transparent);
+}
+
+.empty-card {
+  color: var(--text2);
+  text-align: center;
+  padding: 24px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.nic-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.nic-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  background: var(--fill-quiet);
+  color: var(--text2);
+}
+
+.nic-icon.local-ic,
+.nic-icon.vpn {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.nic-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.nic-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  color: var(--heading);
+}
+
+.name-text {
+  word-break: break-word;
+}
+
+.nic-sub {
+  margin-top: 2px;
+  font-size: 0.82rem;
+  color: var(--text2);
+  word-break: break-all;
+}
+
+.head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--radius-round);
+  font-size: 0.75rem;
+  font-weight: 500;
+  background: var(--fill-quiet);
+  color: var(--text2);
+}
+
+.pill.vpn {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.pill.ok {
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+  color: var(--ok);
+}
+
+.pill.warn {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+
+.pill.danger {
+  background: color-mix(in srgb, var(--err) 15%, transparent);
+  color: var(--err);
+}
+
+.pill.muted {
+  opacity: 0.8;
+}
+
+.addr-pill {
+  padding: 4px 10px;
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-2);
+  border: 1px solid var(--stroke);
+  font-size: 0.82rem;
+  color: var(--text);
+}
+
+.port-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+}
+
+.port-label {
+  font-size: 0.857rem;
+  color: var(--text2);
+}
+
+.port-input {
+  width: 116px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--stroke);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.857rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.port-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.err-box {
+  padding: 8px 12px;
+  border-radius: var(--radius-ctrl);
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+  color: var(--err);
+  font-size: 0.82rem;
+  word-break: break-word;
+}
+
+.url-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-2);
+}
+
+.url-ic {
+  color: var(--accent);
+  flex: none;
+}
+
+.url-main {
+  flex: 1;
+  min-width: 120px;
+  font-size: 0.857rem;
+  font-weight: 500;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.token-acts {
+  justify-content: flex-end;
+}
+</style>

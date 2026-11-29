@@ -24,6 +24,7 @@ import {
   reloadDir,
   lockVault,
   quitApp,
+  logoutRemote,
   onDropFiles,
   pickUploadFiles,
   downloadSel,
@@ -32,9 +33,11 @@ import {
   settleLocalPick,
   type PageId,
 } from './lib/store'
+import {showWarning} from './lib/toast'
 import FilesView from './views/FilesView.vue'
 import TransfersView from './views/TransfersView.vue'
 import VaultsView from './views/VaultsView.vue'
+import NetworkView from './views/NetworkView.vue'
 import SettingsView from './views/SettingsView.vue'
 import RecoveryCodeDlg from './views/wizard/RecoveryCodeDlg.vue'
 import TransferBar from './components/layout/TransferBar.vue'
@@ -67,11 +70,12 @@ onBeforeUnmount(() => {
 
 /* --------------------------------------------------- 侧栏导航定义 */
 
-// 侧栏导航项：icon/name/page
+// 侧栏导航项：icon/name/page（新增独立「网络」管理单列页）
 const NAV_ITEMS: ReadonlyArray<{page: PageId; icon: string; title: string}> = [
   {page: 'files', icon: 'folder', title: '文件'},
   {page: 'transfers', icon: 'sync', title: '传输'},
   {page: 'vaults', icon: 'certificate', title: '密库'},
+  {page: 'network', icon: 'globe', title: '网络'},
   {page: 'settings', icon: 'setting', title: '设置'},
 ]
 
@@ -193,6 +197,10 @@ async function onDrop(e: DragEvent) {
   e.preventDefault()
   dragDepth = 0
   dropActive.value = false
+  if (!connected.value) {
+    showWarning('密库尚未解锁，请先连接密库后再拖入上传')
+    return
+  }
   const dt = e.dataTransfer
   if (!dt) return
   // 读取文件夹可能耗时（大目录要逐层枚举）：先亮「正在读取」态，避免像没反应。
@@ -274,11 +282,22 @@ async function onDrop(e: DragEvent) {
           <Icon name="chevron_right_med" :size="19" :class="{flip: !navCollapsed}" />
         </button>
         <button
+          v-if="ui.isLocal"
           type="button"
           class="foot-btn icon-only power-btn"
           title="退出应用"
           aria-label="退出应用"
           @click="quitDlgOpen = true"
+        >
+          <Icon name="power_button" :size="19" />
+        </button>
+        <button
+          v-else
+          type="button"
+          class="foot-btn icon-only power-btn"
+          title="退出远端登录"
+          aria-label="退出远端登录"
+          @click="logoutRemote"
         >
           <Icon name="power_button" :size="19" />
         </button>
@@ -300,6 +319,7 @@ async function onDrop(e: DragEvent) {
         <FilesView v-if="ui.page === 'files'" key="files" class="page-fill" />
         <TransfersView v-else-if="ui.page === 'transfers'" key="transfers" class="page-fill" />
         <VaultsView v-else-if="ui.page === 'vaults'" key="vaults" class="page-fill" />
+        <NetworkView v-else-if="ui.page === 'network'" key="network" class="page-fill" />
         <SettingsView v-else key="settings" class="page-fill" />
       </Transition>
     </main>
