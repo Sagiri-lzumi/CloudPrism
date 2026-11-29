@@ -23,8 +23,8 @@ import (
 
 // App 是依赖图装配宿主：承担数据目录→日志→设置→传输队列→应用状态→
 // 各绑定域的构造顺序。业务编排都在 internal/appstate（唯一有状态
-// 对象）与 internal/bind（Vault/Files/Transfer/Settings/Preview/
-// LocalFS/Lan 七个域 struct），本层不写逻辑。
+// 对象）与 internal/bind（Vault/Baidu/Files/Transfer/Settings/Preview/
+// LocalFS/Lan 八个域 struct），本层不写逻辑。
 //
 // v33 起 Web 模式为唯一形态：事件管线与生命周期由 internal/web Server
 // 接管，不再有 Wails OnStartup/OnShutdown 钩子；退出路径由 main.go 的
@@ -148,9 +148,6 @@ func envOr(key, def string) string {
 	}
 	return def
 }
-
-// Ping 原样回传 token，用于验证前后端绑定往返是否打通（单实例探测也用此端点）。
-func (a *App) Ping(token string) string { return "pong:" + token }
 
 // compile-time: 确保被 NewApp 间接引用的包在 web-only 构建下不被裁剪
 var _ = context.Background

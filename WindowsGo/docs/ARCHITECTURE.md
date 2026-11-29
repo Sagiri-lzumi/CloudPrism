@@ -53,10 +53,11 @@ WindowsGo/
 │   └── streaming/              令牌化流式解密代理（/s/ 播放 /t/ 缩略图 /d/ 下载）
 ├── internal/
 │   ├── appstate/               唯一有状态对象，取代参考实现的 AppController
-│   ├── bind/                   7 个域 struct（Vault/Files/Transfer/Settings/Preview/LocalFS/Lan）
-│   │                           + ContextHolder（LocalFS 无状态，不持 holder）
+│   ├── bind/                   8 个域 struct（Vault/Baidu/Files/Transfer/Settings/Preview/LocalFS/Lan）
+│   │                           + ContextHolder（LocalFS 无状态，不持 holder；单域 ≤12 方法）
 │   ├── web/                    HTTP server：/api/* JSON + /api/events SSE + 静态前端 + 10Hz 合帧循环
-│   │                           + 同源媒体路由 /s/ /t/ /d/ + 访问闸门 auth.go（局域网档）
+│   │                           + 同源媒体路由 /s/ /t/ /d/ + 访问闸门 auth.go（令牌/代理/本机隔离）
+│   │                           + 动态多网卡/多端口管理器 netmgr.go（按网卡独立开关与端口热重载）
 │   │                           + 静态资源 gzip 中间件 compress.go（§8.3）
 │   ├── tray/                   系统托盘（getlantern/systray，纯 syscall）；「退出」项自己
 │   │                           调 systray.Quit()（= systray.Run 的唯一返回条件，漏了即挂死）
@@ -115,7 +116,7 @@ go build -ldflags "-s -w -H windowsgui" -o build/bin/CloudPrismGo.exe .
   见 §9）。只改后端时可复用本地已有 dist。
 - 前端 TS 类型自 `src/types/appstate.ts`（v33 起自有，替代已删除的 `wailsjs/go/models.ts`）。
 - 发布走仓库根 `scripts/build.ps1`（前端构建 → go build + S1 嵌入断言 + S2 双形态
-  一致性 + 指纹清单），产出 `releases/<日期>-<Tag>-Go-{dir,exe}`。
+  一致性 + 指纹清单），默认 `-Tag v1.0`，产出 `Release/<日期>-<Tag>-Go-{dir,exe}`。
 
 ---
 
@@ -233,8 +234,12 @@ HTTP/SSE 与后端交互，不再依赖 Chromium Mojo IPC。
    区间才回源。
 2. **密文头部要补写**：播放器的 Range 请求只覆盖明文主体对应的密文段，
    密文头部（salt/iv，`CipherOffset` 之前）永远不会被请求。若不处理，第一个
-   块的覆盖区间将永远缺一小段、无法转正。故 `RegisterStream/RegisterDownload`
-   会把注册阶段已经下载的文件头一并 `Put` 进去（复用既有下载，零额外往返）。
+   块的覆盖区间将永远缺一小段、无法转正。故 `RegisterStream` 会把注册阶段
+   已经下载的文件头一并 `Put` 进去（复用既有下载，零额外往返）；`/d/` 下载端点
+   则读穿缓存但不写回，避免大文件下载污染视频缓存配额。
+3. **上游合批与顺序预读**：`/s/` 与 `/d/` 保持首窗 `WriteChunk=256KiB` 压低首字节延迟，
+   后续按 `UpstreamReadChunk=2MiB` 向后端合批拉取，并仍按 `256KiB` 逐片解密、刷出并
+   立刻清零明文；`/s/` 顺序 Range 完成后若启用缓存，会非阻塞后台预读下一段 2MiB 密文。
 
 ### 6.4 红线与安全
 
@@ -338,24 +343,27 @@ Web 模式意味着「凡是能连上这个端口的人，都能操作这个密�
 从未有调用方，`/s/ /t/ /d/` 因此一直 404，流量实际全走代理端口），以及
 `appstate.Snapshot.ProxyBase` 与前端同名类型字段。
 
-### 7.4 开关不热重载
+### 7.4 动态多网卡 / 独立端口热重载（`internal/web/netmgr.go`）
 
-`Listen` 在启动时确定绑定地址，切换开关**不会**重新监听。语义上：
+在保留旧版 `listen/lan` 兼容语义的同时，新增单列「网络管理」模块（`NetworkView.vue` + `/api/net/*`）：
 
-- `listen/lan` = 已保存的意愿；`web.Server.LanActive()` = 当前进程真实状态；
-- 设置页同时显示两者，不一致时显式提示「需重启程序才会生效」。
-
-这不是「隐藏的无效开关」，而是刻意避免「看似可配但要重启」的展示缺口 ——
-把生效时机如实写在卡片上。
+- **本机常驻不可禁**：主监听器恒定绑定 `127.0.0.1:<localPort>`（仅历史升级用户开启了 `listen/lan=1` 且尚未配置逐网卡规则时才兼容旧 `0.0.0.0`），本机回环永远可用且不允许关闭；
+- **逐网卡白名单 + 独立端口**：规则 `network/nic_rules`（JSON 数组 `[{iface, enabled, port}]`）默认全禁，仅对用户显式开启的网卡（例如 WireGuard 虚拟网卡绑 `80` 端口）按其 IP 独立启动 `net.Listen`，而未勾选的 Wi-Fi / 有线 192 内网网卡完全不监听、无法接入；
+- **动态热刷新**：修改开关或端口即时热重载对应网卡监听器，后台每 5 秒自动检测本机网卡上下线及 IP 变更并同步更新 `guard` 的动态 `(host, port)` 白名单（80/443 自动兼容无端口 `Host` 与简洁分享链接）；
+- **令牌即时轮换**：重置访问令牌通过锁保护即时更新运行期 `guard.token`，旧设备立即失效（无需重启）；支持 `POST /auth/login` 表单登录、`POST /auth/logout` 退出登录与 `?token=` 一次性免密链接。
 
 ### 7.4.1 启动配置 `data/config.json`
 
-端口**可配**，但不走设置页 —— 它需要一个独立的、启动前就能读到的来源。
+以下启动/穿透级参数位于 `data/config.json`（改完重启生效，支持 UTF-8 BOM）：
 
 | 键 | 含义 | 默认 |
 |---|---|---|
-| `port` | 起始监听端口 | `7840` |
+| `port` | 本机主监听起始端口 | `7840` |
 | `port_range` | 顺延范围（试 `port .. port+port_range-1`） | `10` |
+| `open_browser` | 启动后是否自动打开默认浏览器（设为 `false` 适合后台挂机） | `true` |
+| `allowed_hosts` | 反向代理 / 内网穿透附加放行的域名白名单（可含端口） | `[]` |
+| `trust_proxy_headers` | 是否信任反代 `X-Forwarded-Proto` / `X-Forwarded-For`（HTTPS 下 Cookie 自动加 `Secure`） | `false` |
+| `require_auth_for_proxy` | 反代经本机回环转发时是否仍强制校验访问令牌（防公网反代绕过回环免鉴权） | `false` |
 
 设计要点：
 

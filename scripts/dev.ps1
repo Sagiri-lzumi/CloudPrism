@@ -110,7 +110,7 @@ if (Test-Path $devCfg) {
 $owner = Resolve-PortOwner -port $intendedPort -repoRoot $ROOT
 if ($owner.State -eq "Foreign") {
     Write-Host "$TAG_DEV port $intendedPort is held by $($owner.Name) (pid $($owner.ProcessId)), not a CloudPrism process from this repo." -ForegroundColor Red
-    Write-Host "$TAG_DEV free the port yourself, or change port in .devdataconfig.json" -ForegroundColor Red
+    Write-Host "$TAG_DEV free the port yourself, or change port in WindowsGo\.devdata\config.json" -ForegroundColor Red
     exit 1
 }
 if ($owner.State -eq "Ours") {
@@ -150,7 +150,7 @@ while ((Get-Date) -lt $deadline) {
                 $buf = New-Object byte[] ($fs.Length - $beLogLen)
                 [void]$fs.Read($buf, 0, $buf.Length)
                 $tail = [System.Text.Encoding]::UTF8.GetString($buf)
-                $m = [regex]::Matches($tail, 'addr=127\.0\.0\.1:([0-9]+)')
+                $m = [regex]::Matches($tail, 'addr=[^ ]+:([0-9]+)')
                 if ($m.Count -gt 0) { $BACKEND_ACTUAL_PORT = [int]$m[$m.Count - 1].Groups[1].Value }
             }
         } finally { $fs.Dispose() }

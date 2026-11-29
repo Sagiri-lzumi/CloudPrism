@@ -100,14 +100,17 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 14 | `POST /api/vault/baidusaveauth` | 用 oob code 换 token 落盘 | 默认 |
 | 15 | `POST /api/vault/baiduclearauth` | 清除本地百度凭证 | 默认 |
 
-### 2.2 App 域（3）+ 事件（1）
+### 2.2 App 域（4）+ 认证（2）+ 事件（1）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
 | 16 | `POST /api/app/ping` | 单实例探测/心跳（回显 token） | 默认 |
-| 17 | `POST /api/app/version` | 运行时版本串 | 默认 |
-| 18 | `POST /api/app/quit` | 优雅退出进程 | **本机** |
-| 19 | `GET /api/events` | SSE 事件流 | 默认 |
+| 17 | `POST /api/app/version` | 运行时版本串（Go 版本 + 内嵌前端构建指纹） | 默认 |
+| 18 | `POST /api/app/session` | 查询当前来源是否为本机回环（`{isLocal, hasRemote}`） | 默认 |
+| 19 | `POST /api/app/quit` | 优雅退出进程 | **本机** |
+| 20 | `POST /auth/login` | 令牌登录（校验通过种 HttpOnly Cookie） | 公开（带失败限流） |
+| 21 | `POST /auth/logout` | 清除远端访问 Cookie | 默认 |
+| 22 | `GET /api/events` | SSE 事件流（附 `X-Accel-Buffering: no`） | 默认 |
 
 ### 2.3 Files 域（5）
 
@@ -166,21 +169,26 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 50 | `POST /api/preview/thumburl` | 签发缩略图 URL（/t/） | 默认 |
 | 51 | `POST /api/preview/revoke` | 吊销一个代理令牌 | 默认 |
 
-### 2.8 Lan 域（3）
+### 2.8 Lan 与 Network 域（8）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 52 | `POST /api/lan/status` | 局域网访问档状态 | 默认 |
-| 53 | `POST /api/lan/setenabled` | 写入开关（需重启生效） | 默认 |
-| 54 | `POST /api/lan/rotatetoken` | 重新生成令牌（踢掉所有设备） | 默认 |
+| 52 | `POST /api/lan/status` | 旧版局域网访问档状态（兼容保留） | 默认 |
+| 53 | `POST /api/lan/setenabled` | 写入旧版局域网开关 | **本机** |
+| 54 | `POST /api/lan/rotatetoken` | 重新生成令牌并即时热生效（踢掉旧设备） | **本机** |
+| 55 | `POST /api/net/status` | 动态网络管理快照（本机 127.0.0.1 + 逐网卡状态/独立端口/令牌） | 默认 |
+| 56 | `POST /api/net/refresh` | 立即重扫网卡并对账监听器，返回最新快照 | **本机** |
+| 57 | `POST /api/net/apply` | 保存逐网卡规则 `[{iface, enabled, port}]` 并即时热重载监听 | **本机** |
+| 58 | `POST /api/net/removerule` | 删除离线网卡残留规则 | **本机** |
+| 59 | `POST /api/net/rotatetoken` | 重置访问令牌并即时刷新运行期访问闸门 | **本机** |
 
 ### 2.9 媒体流路由（3）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 55 | `GET/HEAD /s/{token}/{display}` | 视频/音频流（Range + 流式解密，内联类型白名单见 §7.2） | 默认 |
-| 56 | `GET/HEAD /t/{token}` | 缩略图 JPEG | 默认 |
-| 57 | `GET/HEAD /d/{token}/{display}` | 全文件下载 | 默认 |
+| 60 | `GET/HEAD /s/{token}/{display}` | 音视频/图片/PDF/文本流（Range 2MiB 合批 + 预读，无 Range 返回 200 全量） | 默认 |
+| 61 | `GET/HEAD /t/{token}` | 缩略图 JPEG（单次拉取 + 单飞去重 + 失败负缓存） | 默认 |
+| 62 | `GET/HEAD /d/{token}/{display}` | 文件下载（支持 HTTP Range 断点续传，读穿缓存但不回写污染配额） | 默认 |
 
 ---
 
@@ -741,7 +749,8 @@ interface StateFrame {
 
 ### 7.4 /d/（下载）
 
-- **忽略 Range、不截断**（`<a download>` 需要完整文件）；`200` + `Content-Length=明文总长`。
+- **支持 HTTP Range 断点续传**且不截断（无 Range 返回 `200` 全量；带 Range 返回 `206 Partial Content` + `Content-Range`；非法 Range 返回 `416`）；响应恒带 `Accept-Ranges: bytes`。
+- 读穿本地分块缓存但不写回（`writeCache=false`），避免大文件下载挤出常看视频缓存。
 - `Content-Type: application/octet-stream`。
 - `Content-Disposition: attachment`，双轨文件名：`filename`（ASCII 安全回退名）+ `filename*`（RFC 5987 UTF-8 原名，中文保留）。
 
@@ -768,7 +777,7 @@ interface StateFrame {
 | 0b | **Origin 校验**（仅非 GET/HEAD/OPTIONS）：存在 Origin 时须与 Host 同口径；`null`/畸形一律拒绝；缺失放行（curl/托盘等非浏览器客户端）——防 CSRF 盲打 | `403` |
 | 1 | **回环来源永远免令牌**（本机浏览器/托盘/单实例探测零摩擦） | — |
 | 2 | **非回环必须带令牌**；令牌为空时非回环一律拒绝（fail-closed） | `401` 提示页 |
-| 3 | **本机专属端点**：`/api/app/quit`、`/api/fs/drives|dirs|mkdir`、`/api/transfer/scanpaths|uploadpaths`（v1.02 起），远端即使令牌正确也拒绝。后两者能读主机任意路径的**文件内容**，是本程序最硬的一道边界（放开 = 远程文件窃取） | `403`（API 路径回 JSON） |
+| 3 | **本机专属端点（17 条）**：`/api/app/quit`、`/api/fs/{drives,dirs,mkdir}`、`/api/transfer/{scanpaths,uploadpaths,download}`、`/api/files/export`、`/api/settings/{setcache,purgecache,setsyncdir,syncnow}`、`/api/vault/{baidusaveauth,baiduclearauth}`、`/api/lan/{setenabled,rotatetoken}`、`/api/net/{refresh,apply,removerule,rotatetoken}`，远端即使令牌正确也拒绝；另 `/api/vault/open` 对远端 `kind="local"` 禁止新建或打开未登记目录（仅允许解锁已登记的本地密库） | `403`（API 路径回 JSON） |
 
 ### 8.2 令牌呈现
 

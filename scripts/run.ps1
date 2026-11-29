@@ -10,14 +10,14 @@
 # How this differs from the other two scripts:
 #   dev.ps1   - Vite dev server (:5173) + backend, HMR, coloured log tail.
 #               Use while editing frontend code. Needs npm and a second port.
-#   build.ps1 - assemble a full portable package under releases\<stamp>\.
+#   build.ps1 - assemble a full portable package under Release\<stamp>\.
 #               Use to ship. Produces a directory you copy elsewhere.
 #   run.ps1   - this one. Compile and launch in place so you can look at the
 #               result. No Vite, no package assembly, one server on one port.
 #
 # Data goes to WindowsGo\.devdata (gitignored), the same directory dev.ps1 uses,
 # so dev.ps1 and run.ps1 share one data home: settings and recent vaults carry
-# over between them. It never touches the data of a package in releases\ or a
+# over between them. It never touches the data of a package in Release\ or a
 # real installation. (Not WindowsGo\build\bin\data: the exe lives in build\bin,
 # and the default data dir would follow the exe path.)
 param(
@@ -32,8 +32,8 @@ $goDir   = Join-Path $repo "WindowsGo"
 $feDir   = Join-Path $goDir "frontend"
 $binDir  = Join-Path $goDir "build\bin"
 # The exe name is deliberately NOT CloudPrismGo.exe: packaged builds live in
-# releases\ under this same repo root, and -Stop kills by exe name + repo-path
-# prefix. A distinct name makes a packaged instance from releases\ unreachable
+# Release\ under this same repo root, and -Stop kills by exe name + repo-path
+# prefix. A distinct name makes a packaged instance from Release\ unreachable
 # by name, so run.ps1 can never kill a real installation by accident.
 $exeName = "CloudPrismRun.exe"
 $exe     = Join-Path $binDir $exeName
@@ -140,7 +140,7 @@ if (Test-Path $cfgPath) {
 # loudly instead of silently falling forward to a port the user never expected.
 $owner = Resolve-PortOwner -port $shownPort -repoRoot $repo
 if ($owner.State -eq "Foreign") {
-    Fail "port $shownPort is held by $($owner.Name) (pid $($owner.ProcessId)), not a CloudPrism process from this repo. Free the port yourself, or change port in .devdataconfig.json"
+    Fail "port $shownPort is held by $($owner.Name) (pid $($owner.ProcessId)), not a CloudPrism process from this repo. Free the port yourself, or change port in WindowsGo\.devdata\config.json"
 }
 
 Step "starting (http://127.0.0.1:$shownPort, Ctrl+C to stop)"

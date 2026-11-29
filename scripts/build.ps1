@@ -3,17 +3,16 @@
 # 用法（在仓库根运行，路径全部自 $PSScriptRoot 推导）：
 #   powershell -ExecutionPolicy Bypass -File scripts\build.ps1 [-Tag <tag>] [-Clean] [-SkipNpmCi] [-SkipFrontend]
 #
-# 产物（小写 releases\，与既有大写 Release\ 的历史目录区分）：
-#   releases\<yyyy-MM-dd>-<Tag>-Go-dir\   便携目录版：exe + assets\ + data\config.json
-#                                          + data\tmp\ + README-便携版.txt + 版本信息.txt
-#   releases\<yyyy-MM-dd>-<Tag>-Go-exe\   单文件版：仅 CloudPrismGo.exe
-#   releases\<yyyy-MM-dd>-<Tag>-Go-MD5.txt  指纹清单（双形态 exe MD5 + 前端产物名 + 提交号）
+# 产物（统一输出到仓库根 Release\ 目录）：
+#   Release\<yyyy-MM-dd>-<Tag>-Go-dir\   便携目录版：exe + assets\ + data\config.json
+#                                         + data\tmp\ + README-便携版.txt + 版本信息.txt
+#   Release\<yyyy-MM-dd>-<Tag>-Go-exe\   单文件版：仅 CloudPrismGo.exe
+#   Release\<yyyy-MM-dd>-<Tag>-Go-MD5.txt  指纹清单（双形态 exe MD5 + 前端产物名 + 提交号）
 #
-# 版本号规则（2026-09-22 定，沿用不改）：
-#   · 未发布期：v1.0 是基线，其后每打一次包递增两位小数（v1.01、v1.02…）。
-#   · 正式发布序列从 v1.1 起（v1.1 → v1.2 → …）。
-#   · 未发布期迭代号不写 v1.10：与正式序列字面撞车。一律 v<大>.<小> 或
-#     v<大>.<两位迭代>，不打 git tag。
+# 版本号规则：
+#   · 默认统一使用 v1.0（除非显式通过 -Tag 指定新版本号，如 -Tag v1.1）。
+#   · -Tag 会直接进产物目录名（Release\<日期>-<Tag>-Go-*），按白名单只允许
+#     v<数字>.<数字>（如 v1.0 / v1.1），防止路径穿越。
 #
 # -Clean：构建**成功后**才清空旧产物（只留本次新包）。刻意放在最后：
 #   先删后建会让任何构建失败把上一个可用包一起毁掉。
@@ -22,10 +21,6 @@
 #   fresh clone 没有它，此时本开关会失败 —— 先不带开关跑一次。
 #
 # 任一一步失败立即退出并给出非 0 码，且清掉本次的半成品目录。
-#
-# -Tag 会直接进产物目录名（releases\<日期>-<Tag>-Go-*），故按版本号规则做
-# 白名单校验：只允许 v<数字>.<数字>（如 v1.0 / v1.01）。其它写法一律拒绝，
-# 否则 "..\..\x" 这类值会让产物逃逸出 releases\。
 [CmdletBinding()]
 param(
     [Parameter()]
@@ -54,7 +49,7 @@ $env:CGO_ENABLED = "0"   # 纯 Go 构建，无 cgo 依赖
 # --- 输出定位 ---
 $stamp   = Get-Date -Format "yyyy-MM-dd"
 $ver     = "$stamp-$Tag-Go"
-$relRoot = Join-Path $repo "releases"
+$relRoot = Join-Path $repo "Release"
 $dirOut  = Join-Path $relRoot "$ver-dir"
 $exeOut  = Join-Path $relRoot "$ver-exe"
 $md5File = Join-Path $relRoot "$ver-MD5.txt"
@@ -229,8 +224,15 @@ CloudPrism 便携版（Go 版）说明
     改完重启生效。文件缺失、损坏或字段非法时一律回退默认值，并在
     data\logs\cloudprism.log 记「启动配置回退」WARN，不会阻塞启动。
 
-        port        7840         起始监听端口，被占用时顺延
-        port_range  10           顺延范围：试 port .. port+port_range-1
+        port                  7840   起始监听端口，被占用时顺延
+        port_range            10     顺延范围：试 port .. port+port_range-1
+        open_browser          true   设为 false 可静默启动不弹浏览器（挂机适用）
+        allowed_hosts         []     反向代理/内网穿透附加放行域名白名单
+        trust_proxy_headers   false  信任反代 X-Forwarded-* 头（HTTPS 识别等）
+        require_auth_for_proxy false 反代走本机回环转发时强制校验访问令牌
+
+    多网卡独立访问与独立端口绑定（如 WireGuard 绑 80、禁用 Wi-Fi/有线内网）
+    请直接在界面左侧「网络」管理页实时配置，修改即时生效且无需重启。
 
     范围内所有端口都被占用时程序无法启动：把 port_range 调大或腾出一个端口。
 
@@ -273,7 +275,7 @@ Write-Host "[build] 指纹清单: $md5File"
 # ---------- 5. -Clean：成功之后才清旧产物 ----------
 # 到达这里说明双形态已组装且自检全过。此时删除历史产物才是安全的。
 # 只删目录与 *-MD5.txt（本脚管的产物形态）；散落的其它文件不动，避免误删
-# 用户放进 releases\ 的东西。
+# 用户放进 Release\ 的东西。
 if ($Clean -and (Test-Path $relRoot)) {
     Step "[5/5] 清理旧产物（-Clean）"
     $removed = 0

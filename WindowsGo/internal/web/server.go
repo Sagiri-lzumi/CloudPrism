@@ -40,6 +40,7 @@ type Server struct {
 	st       *appstate.State
 	holder   *bind.ContextHolder
 	vault    *bind.Vault
+	baidu    *bind.Baidu
 	files    *bind.Files
 	transfer *bind.Transfer
 	settings *bind.Settings
@@ -114,6 +115,7 @@ func New(log *slog.Logger, st *appstate.State, holder *bind.ContextHolder,
 		st:         st,
 		holder:     holder,
 		vault:      vault,
+		baidu:      bind.NewBaidu(st, holder),
 		files:      files,
 		transfer:   transfer,
 		settings:   settings,
@@ -298,7 +300,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	// App 域
 	mux.HandleFunc("/api/app/ping", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Token string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return "pong:" + req.Token, nil
 	}))
 	mux.HandleFunc("/api/app/version", s.wrapErr(func(r *http.Request) (any, error) {
@@ -354,7 +358,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("/api/vault/forget", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Key string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.vault.ForgetRecent(req.Key)
 	}))
 	mux.HandleFunc("/api/vault/listother", s.wrapErr(func(r *http.Request) (any, error) {
@@ -362,17 +368,23 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("/api/vault/connectother", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ VaultPath, MasterPassword string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.vault.ConnectOtherVault(req.VaultPath, req.MasterPassword)
 	}))
 	mux.HandleFunc("/api/vault/renamevault", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ NewName string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.vault.RenameVault(req.NewName)
 	}))
 	mux.HandleFunc("/api/vault/regenrecovery", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ MasterPassword string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return s.vault.RegenerateRecoveryCode(req.MasterPassword)
 	}))
 	mux.HandleFunc("/api/vault/resume", s.wrapErr(func(r *http.Request) (any, error) {
@@ -382,20 +394,24 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		return nil, s.vault.RequestStats()
 	}))
 	mux.HandleFunc("/api/vault/baidustatus", s.wrapErr(func(r *http.Request) (any, error) {
-		return s.vault.BaiduStatus(), nil
+		return s.baidu.Status(), nil
 	}))
 	mux.HandleFunc("/api/vault/baiduauthurl", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ AppID, AppKey string }
-		json.Unmarshal(body, &req)
-		return s.vault.BaiduAuthURL(req.AppID, req.AppKey)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		return s.baidu.AuthURL(req.AppID, req.AppKey)
 	}))
 	mux.HandleFunc("/api/vault/baidusaveauth", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ AppID, AppKey, SecretKey, SignKey, Code string }
-		json.Unmarshal(body, &req)
-		return nil, s.vault.BaiduSaveAuth(req.AppID, req.AppKey, req.SecretKey, req.SignKey, req.Code)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		return nil, s.baidu.SaveAuth(req.AppID, req.AppKey, req.SecretKey, req.SignKey, req.Code)
 	}))
 	mux.HandleFunc("/api/vault/baiduclearauth", s.wrapErr(func(r *http.Request) (any, error) {
-		return nil, s.vault.BaiduClearAuth()
+		return nil, s.baidu.ClearAuth()
 	}))
 
 	// LocalFS 域（网页版目录选择器）。
@@ -415,12 +431,16 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 			Path  string
 			Files bool // 「上传文件」选择器要选文件；其余调用点保持 false
 		}
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return s.localfs.ListDir(req.Path, req.Files)
 	}))
 	mux.HandleFunc("/api/fs/mkdir", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Parent, Name string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return s.localfs.MakeDir(req.Parent, req.Name)
 	}))
 
@@ -430,7 +450,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 			Remote string
 			Silent bool // 后台静默刷新：不续期自动锁空闲计时
 		}
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		if req.Silent {
 			return s.files.ListSilent(req.Remote)
 		}
@@ -438,17 +460,23 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("/api/files/newfolder", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Parent, Name string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.files.NewFolder(req.Parent, req.Name)
 	}))
 	mux.HandleFunc("/api/files/rename", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Remote, Name string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.files.Rename(req.Remote, req.Name)
 	}))
 	mux.HandleFunc("/api/files/delete", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Remotes []string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		// 返回入队任务数：删除是**异步**的（进传输队列），调用方据此提示
 		// 「已开始删除 N 项」，真正的成败去传输任务列表看。
 		n, err := s.files.Delete(req.Remotes)
@@ -460,7 +488,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/files/export", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		// Dir 由前端选定（网页版目录选择器），后端不再弹原生对话框。
 		var req struct{ Remote, Dir string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return s.files.Export(req.Remote, req.Dir)
 	}))
 
@@ -468,12 +498,16 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/settings/get", s.wrapErr(func(r *http.Request) (any, error) { return s.settings.Get(), nil }))
 	mux.HandleFunc("/api/settings/settheme", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Index int }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetTheme(req.Index)
 	}))
 	mux.HandleFunc("/api/settings/setfontsize", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Px int }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetFontSize(req.Px)
 	}))
 	mux.HandleFunc("/api/settings/setcache", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
@@ -481,34 +515,46 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 			LimitMB int
 			Path    string
 		}
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetCache(req.LimitMB, req.Path)
 	}))
 	mux.HandleFunc("/api/settings/setchunksize", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ MB int }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetChunkSize(req.MB)
 	}))
 	mux.HandleFunc("/api/settings/cacheinfo", s.wrapErr(func(r *http.Request) (any, error) { return s.settings.CacheInfo(), nil }))
 	mux.HandleFunc("/api/settings/purgecache", s.wrapErr(func(r *http.Request) (any, error) { return s.settings.PurgeCache() }))
 	mux.HandleFunc("/api/settings/settransfer", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ ChunkIndex, Concurrent int }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetTransfer(req.ChunkIndex, req.Concurrent)
 	}))
 	mux.HandleFunc("/api/settings/setautolock", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Index int }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetAutoLock(req.Index)
 	}))
 	mux.HandleFunc("/api/settings/setmaxcores", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ N int }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetMaxCores(req.N)
 	}))
 	mux.HandleFunc("/api/settings/setsyncdir", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Dir string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.settings.SetSyncDir(req.Dir)
 	}))
 	mux.HandleFunc("/api/settings/syncnow", s.wrapErr(func(r *http.Request) (any, error) { return s.settings.SyncNow() }))
@@ -613,7 +659,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	// 扫描与入队同源于 appstate.expandLocalPaths，清单与实际传输不会不一致。
 	mux.HandleFunc("/api/transfer/scanpaths", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Paths []string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		if len(req.Paths) == 0 {
 			return nil, fmt.Errorf("未选择任何文件或文件夹")
 		}
@@ -624,11 +672,13 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 			Paths     []string
 			RemoteDir string
 		}
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		if len(req.Paths) == 0 {
 			return nil, fmt.Errorf("未选择任何文件或文件夹")
 		}
-		if err := s.st.UploadPaths(r.Context(), req.Paths, req.RemoteDir); err != nil {
+		if err := s.transfer.Upload(req.Paths, req.RemoteDir); err != nil {
 			return nil, err
 		}
 		return map[string]any{"enqueued": len(req.Paths)}, nil
@@ -639,7 +689,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 			Entries  []appstate.FileEntry
 			LocalDir string
 		}
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.transfer.Download(req.Entries, req.LocalDir)
 	}))
 	mux.HandleFunc("/api/transfer/tasks", s.wrapErr(func(r *http.Request) (any, error) { return s.transfer.Tasks(), nil }))
@@ -648,7 +700,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 			Remote  string
 			Display string
 		}
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		if req.Remote == "" {
 			return nil, fmt.Errorf("缺少 remote")
 		}
@@ -660,7 +714,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("/api/transfer/retry", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Id int64 }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return nil, s.transfer.Retry(req.Id)
 	}))
 	mux.HandleFunc("/api/transfer/cancelall", s.wrapErr(func(r *http.Request) (any, error) { return nil, s.transfer.CancelAll() }))
@@ -669,17 +725,23 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	// Preview 域
 	mux.HandleFunc("/api/preview/mediaurl", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Remote, Display string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return s.preview.MediaURL(req.Remote, req.Display)
 	}))
 	mux.HandleFunc("/api/preview/thumburl", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Remote string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		return s.preview.ThumbURL(req.Remote)
 	}))
 	mux.HandleFunc("/api/preview/revoke", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Token string }
-		json.Unmarshal(body, &req)
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
 		s.preview.Revoke(req.Token)
 		return nil, nil
 	}))
