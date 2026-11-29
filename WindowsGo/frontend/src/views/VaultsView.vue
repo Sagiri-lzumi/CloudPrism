@@ -275,8 +275,9 @@ async function chooseSyncDir() {
       start: String(ui.settings.syncDir ?? ''),
     })
     if (!dir) return // 用户取消
-    ui.settings.syncDir = dir
+    // 先落盘再回写前端状态，防止后端拒绝（如权限/非目录）时界面展示过期假值
     await Settings.SetSyncDir(dir)
+    ui.settings.syncDir = dir
     showSuccess('本地同步目录已更新')
   } catch (e) {
     showError('设置同步目录失败：' + unwrap(e).message)

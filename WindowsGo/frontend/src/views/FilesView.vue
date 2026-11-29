@@ -222,10 +222,16 @@ const barItems = computed<CtxItem[]>(() => {
     ]
   }
   if (barMenu.value === 'more') {
+    const hasExportableFile = multiSel.value.some((x) => !x.isDir)
     const items: CtxItem[] = [{id: 'refresh', label: '刷新', icon: 'update'}]
     if (ui.isLocal) {
       items.push({divider: true})
-      items.push({id: 'export', label: `导出 (${multiSel.value.length})`, icon: 'share', disabled: !multiSel.value.length})
+      items.push({
+        id: 'export',
+        label: `导出 (${multiSel.value.length})`,
+        icon: 'share',
+        disabled: !hasExportableFile,
+      })
     }
     items.push({divider: true})
     items.push({id: 'clearMulti', label: '取消选择', icon: 'cancel', disabled: !multiSel.value.length})
@@ -243,8 +249,9 @@ function openBar(which: Exclude<BarMenu, 'none'>, ev: MouseEvent) {
 }
 
 function onBarIndex(i: number) {
-  const id = barItems.value[i]?.id
-  if (!id) return
+  const item = barItems.value[i]
+  if (!item?.id || item.disabled) return
+  const id = item.id
   barMenu.value = 'none'
   // 顶栏操作始终作用于当前目录，显式清空陈旧右键目标 ctxEntry，防止上传到上一次右键的目录/文件
   ctxEntry.value = null
@@ -322,10 +329,12 @@ const ctxMulti = computed(
 function buildCtxItems(): CtxItem[] {
   const e = ctxEntry.value
   if (ctxMulti.value && e) {
-    // 多选批量菜单：精简版（动词领先 + 数量括号）；远端模式隐藏仅限宿主机的导出项
+    // 多选批量菜单：精简版（动词领先 + 数量括号）；含文件夹时禁用下载，无文件时禁用导出
     const n = ui.multi.length
-    const items: CtxItem[] = [{id: 'download', label: `下载 (${n})`, icon: 'download'}]
-    if (ui.isLocal) items.push({id: 'export', label: `导出 (${n})`, icon: 'share'})
+    const hasDir = ui.multi.some((x) => x.isDir)
+    const hasFile = ui.multi.some((x) => !x.isDir)
+    const items: CtxItem[] = [{id: 'download', label: `下载 (${n})`, icon: 'download', disabled: hasDir}]
+    if (ui.isLocal) items.push({id: 'export', label: `导出 (${n})`, icon: 'share', disabled: !hasFile})
     items.push(
       {divider: true},
       {id: 'delete', label: `删除 (${n})`, icon: 'delete', danger: true},
@@ -347,8 +356,6 @@ function buildCtxItems(): CtxItem[] {
       {id: 'newSubFolder', label: '新建子文件夹', icon: 'folder_add'},
       {id: 'uploadFiles', label: '上传文件', icon: 'send'},
       {id: 'uploadFolder', label: '上传文件夹', icon: 'folder-up'},
-      {divider: true},
-      {id: 'download', label: '下载', icon: 'download'},
       {divider: true},
       {id: 'copyPath', label: '复制路径', icon: 'copy'},
       {divider: true},
@@ -377,8 +384,9 @@ const ctxItems = computed<CtxItem[]>(() => buildCtxItems())
 /** RoundMenu 以数组下标回调（其 items 契约不含 id，且被 ComboBoxCard 共用），
  *  这里做一次下标→动作 id 的适配；分隔线不会被点中，故取不到 id 时静默忽略。 */
 function onCtxIndex(i: number) {
-  const id = ctxItems.value[i]?.id
-  if (id) void onCtx(id)
+  const item = ctxItems.value[i]
+  if (!item?.id || item.disabled) return
+  void onCtx(item.id)
 }
 
 function openCtx(ev: MouseEvent, entry?: appstate.FileEntry | null) {

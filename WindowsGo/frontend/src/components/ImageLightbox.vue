@@ -10,6 +10,7 @@ import Icon from './fluent/Icon.vue'
 const props = defineProps<{
   open: boolean
   url: string
+  error?: string
   display: string
   index: number
   total: number
@@ -34,6 +35,9 @@ const rotate = ref(0)
 const tx = ref(0)
 const ty = ref(0)
 const panning = ref(false)
+// 单张图片 <img> 加载或解码失败标记，切图或重新打开时复位
+const imgErr = ref(false)
+const errText = computed(() => props.error || (imgErr.value ? '图片加载或解码失败' : ''))
 let panStartX = 0
 let panStartY = 0
 let panBaseX = 0
@@ -119,14 +123,18 @@ function onKey(e: KeyboardEvent) {
 }
 
 watch(
-  () => props.url,
-  () => resetTransform(),
+  () => [props.url, props.display] as const,
+  () => {
+    imgErr.value = false
+    resetTransform()
+  },
 )
 
 watch(
   () => props.open,
   (open) => {
     if (open) {
+      imgErr.value = false
       resetTransform()
       depth.value = pushModal(modalId)
       window.addEventListener('keydown', onKey)
@@ -192,14 +200,23 @@ const imgStyle = computed(() => ({
           @pointercancel="onPointerUp"
           @click.self="emit('close')"
         >
+          <div v-if="errText" class="lb-err" role="alert">
+            <Icon name="cancel" :size="28" />
+            <p class="lb-err-msg">{{ errText }}</p>
+            <button type="button" class="lb-err-btn" @click.stop="emit('download')">
+              <Icon name="download" :size="14" />
+              下载原图
+            </button>
+          </div>
           <img
-            v-if="url"
+            v-else-if="url"
             class="lb-img"
             :src="url"
             :alt="display"
             :style="imgStyle"
             draggable="false"
             @dblclick="toggleDoubleZoom"
+            @error="imgErr = true"
           />
           <div v-else class="lb-loading" aria-label="加载图片中">
             <Icon name="sync" :size="28" />
@@ -374,6 +391,41 @@ const imgStyle = computed(() => ({
 .lb-loading {
   color: rgba(255, 255, 255, 0.78);
   animation: lb-spin 1s linear infinite;
+}
+
+.lb-err {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 360px;
+  padding: 20px 24px;
+  color: rgba(255, 255, 255, 0.88);
+  text-align: center;
+}
+
+.lb-err-msg {
+  margin: 0;
+  font-size: 0.929rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.lb-err-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: var(--radius-ctrl);
+  cursor: pointer;
+}
+
+.lb-err-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
 }
 
 @keyframes lb-spin {

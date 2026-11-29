@@ -38,6 +38,14 @@ const curImageIndex = computed(() => {
 })
 const lightboxOpen = ref(false)
 
+// 锁库/断开连接时主动关闭看图灯箱，避免遮罩滞留或陷入无限加载态
+watch(
+  () => !!ui.snap?.connected,
+  (conn) => {
+    if (!conn) lightboxOpen.value = false
+  },
+)
+
 function stepImage(delta: -1 | 1) {
   const idx = curImageIndex.value
   const list = imageEntries.value
@@ -367,10 +375,11 @@ const leadText = computed(() => {
         </div>
       </div>
 
-      <!-- 全屏看图 Lightbox（切图拉取新 URL 期间保持开启，避免遮罩闪退重开） -->
+      <!-- 全屏看图 Lightbox（切图拉取新 URL 期间保持开启，传入 loadErr 避免失败时无限旋转） -->
       <ImageLightbox
         :open="lightboxOpen && kind === 'image'"
         :url="url"
+        :error="loadErr"
         :display="title"
         :index="curImageIndex"
         :total="imageEntries.length"

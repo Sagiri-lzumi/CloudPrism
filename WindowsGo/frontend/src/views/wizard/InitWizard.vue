@@ -69,6 +69,15 @@ const form = reactive({
   recovery: '',
 })
 
+// 远端会话异步回包把 ui.isLocal 置为 false 时，立即将默认后端切离 local 防止误入空白本地配置页
+watch(
+  () => ui.isLocal,
+  (local) => {
+    if (!local && form.kind === 'local') form.kind = 'webdav'
+  },
+  {immediate: true},
+)
+
 const status = ref('') // 面板内错误/提示（红）
 const busy = ref(false) // 执行中（阶段文案走全局忙碌态，见 store 顶部约定）
 

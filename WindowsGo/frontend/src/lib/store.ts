@@ -375,12 +375,22 @@ function onLocked() {
 /* ------------------------------------------------------------ 事件订阅（SSE） */
 
 let eventSource: EventSource | null = null
+let lastAuthProbeAt = 0
 
 /** 订阅后端事件（SSE）。幂等：重复 start 不重复注册。 */
 export function start() {
   if (started) return
   started = true
   eventSource = new EventSource('/api/events')
+  // 远端被踢断（令牌重置/网卡禁用）时 EventSource 无法读取 401 状态码，
+  // 节流探测一次 Session：若返回 401 由 api.ts 自动触发 cp:unauthorized 回登录页。
+  eventSource.onerror = () => {
+    if (!started || reloadingForAuth || ui.isLocal) return
+    const now = Date.now()
+    if (now - lastAuthProbeAt < 3000) return
+    lastAuthProbeAt = now
+    void App.Session().catch(() => {})
+  }
   // 所有 SSE 载荷先做空值与 JSON 守卫：服务端异常帧（如空 data）不得
   // 触发全局 unhandledrejection → boot-err 红屏（曾因空帧 JSON.parse 崩溃）。
   eventSource.addEventListener(evt.EvtFrame, (ev) => {
@@ -1216,6 +1226,10 @@ export async function exportSel() {
   if (!list.length) return
   if (list.length === 1) {
     const e = list[0]
+    if (e.isDir) {
+      showError('暂不支持导出文件夹，请选择文件')
+      return
+    }
     // 先选目录：取消即静默返回（与「取消原生框不算错误」的既有语义一致）
     const dir = await pickLocalDir({title: '选择导出位置', start: lastExportDir()})
     if (!dir) return
@@ -1230,6 +1244,10 @@ export async function exportSel() {
     } catch (err) {
       showError('导出失败：' + unwrap(err).message)
     }
+    return
+  }
+  if (!list.some((e) => !e.isDir)) {
+    showError('暂不支持导出文件夹，请选择文件')
     return
   }
   // 多选批量导出（浏览器下载）：仅统计真实发起成功的文件数

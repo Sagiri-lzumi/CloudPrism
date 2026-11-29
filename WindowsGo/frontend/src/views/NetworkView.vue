@@ -205,7 +205,9 @@ async function onApplyPort(nic: NicState, presetPort?: number) {
     dirtyPorts[nic.iface] = false
     const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
-    if (updated?.error) {
+    if (res.legacyLan) {
+      showInfo(`已保存 ${nic.iface} 端口配置；重启程序后将从旧版 0.0.0.0 切换为精准网卡白名单模式`)
+    } else if (updated?.error) {
       showError(`${nic.iface} 端口绑定失败：${updated.error}`)
     } else if (updated?.listening) {
       showSuccess(`${nic.iface} 已热切换到端口 ${updated.activePort}`)
@@ -426,18 +428,24 @@ onBeforeUnmount(() => {
             {{ nic.error }}
           </div>
 
-          <!-- 活跃访问地址（一键复制） -->
-          <div v-if="nic.urls.length" class="url-list">
-            <div v-for="(u, idx) in nic.urls" :key="u" class="url-row">
+          <!-- 活跃访问地址（本机展示带令牌直达链接 + 简洁地址；远端仅展示无令牌简洁地址） -->
+          <div v-if="nic.urls.length || nic.baseUrls.length" class="url-list">
+            <div
+              v-for="(addr, idx) in (nic.baseUrls.length ? nic.baseUrls : nic.urls)"
+              :key="addr"
+              class="url-row"
+            >
               <Icon name="link" :size="14" class="url-ic" />
-              <span class="url-main" dir="ltr">{{ nic.baseUrls[idx] || u }}</span>
-              <Button icon="copy" @click="copyText(u, '带令牌直达链接已复制')">复制直达链接</Button>
+              <span class="url-main" dir="ltr">{{ addr }}</span>
               <Button
-                v-if="nic.baseUrls[idx]"
+                v-if="nic.urls[idx]"
                 icon="copy"
-                @click="copyText(nic.baseUrls[idx], '简洁地址已复制')"
+                @click="copyText(nic.urls[idx], '带令牌直达链接已复制')"
               >
-                仅地址
+                复制直达链接
+              </Button>
+              <Button icon="copy" @click="copyText(addr, '简洁地址已复制')">
+                {{ nic.urls[idx] ? '仅地址' : '复制地址' }}
               </Button>
             </div>
           </div>
