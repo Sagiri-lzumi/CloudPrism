@@ -314,6 +314,16 @@ func (s *State) connSnapshot() (label, addr, kind string, vaultPath string, meta
 	return "", "", "", "", nil
 }
 
+// BackendKindAndAddr 返回当前已连接密库的后端类型（local/webdav/baidu）与地址，未连接返回空串。
+func (s *State) BackendKindAndAddr() (kind, addr string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if c := s.conn; c != nil {
+		return c.kind, c.addr
+	}
+	return "", ""
+}
+
 // Meta 返回当前密库元信息（未连接返回 nil；只读共享，勿修改）。
 func (s *State) Meta() *cryptox.VaultMetadata {
 	s.mu.RLock()

@@ -321,3 +321,82 @@ func TestNetworkSnapshotJSONNeverNullSlices(t *testing.T) {
 		}
 	}
 }
+
+// TestNetManagerHardening 验证 Batch 1 网络安全加固：
+//  1. 远端 Snapshot 不返回明文 token 与带 ?token= 的直达链接；
+//  2. ApplyRules 同步清零旧版 KeyLanEnabled，防止全关网卡重启回退 0.0.0.0；
+//  3. 新增 localOnlyPaths 端点对远端一律返回 403；
+//  4. 令牌轮换与关闭网卡监听会主动踢断远端 SSE，同时保留本机回环 SSE。
+func TestNetManagerHardening(t *testing.T) {
+	srv, lan, nm, _ := newTestNetEnv(t)
+	defer nm.Stop()
+	srv.clients = map[chan event]*sseClient{}
+
+	// 模拟历史开启过旧版全局局域网档
+	if err := lan.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	nm.ifaceScan = func() []sysIface {
+		return []sysIface{{name: "WireGuard", kind: "vpn", ips: []string{"10.10.0.2"}}}
+	}
+	if err := nm.ApplyRules([]bind.NicRule{{Iface: "WireGuard", Enabled: true, Port: 80}}); err != nil {
+		t.Fatal(err)
+	}
+	if lan.Enabled() {
+		t.Fatal("通过网络管理保存规则后应清零旧版 KeyLanEnabled，避免重启静默回退 0.0.0.0")
+	}
+
+	// 远端快照不得泄露 token 与 ?token= 链接
+	remoteSnap := nm.Snapshot(false, nil)
+	if remoteSnap.Token != "" {
+		t.Fatalf("远端快照不得返回明文 token，实得 %q", remoteSnap.Token)
+	}
+	if len(remoteSnap.Interfaces) != 1 || len(remoteSnap.Interfaces[0].URLs) != 0 || len(remoteSnap.Interfaces[0].BaseURLs) != 1 {
+		t.Fatalf("远端快照应保留 BaseURLs 并隐藏带令牌 URLs，实得 %+v", remoteSnap.Interfaces)
+	}
+
+	// 注册一个本机 SSE 和一个远端 SSE，验证轮换令牌只踢断远端
+	localCh := make(chan event, 1)
+	remoteCh := make(chan event, 1)
+	localCli := &sseClient{isLocal: true, done: make(chan struct{})}
+	remoteCli := &sseClient{isLocal: false, done: make(chan struct{})}
+	srv.clients[localCh] = localCli
+	srv.clients[remoteCh] = remoteCli
+
+	if _, err := srv.rotateAccessToken(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-remoteCli.done:
+	default:
+		t.Fatal("轮换令牌后应立即踢断远端 SSE 客户端")
+	}
+	select {
+	case <-localCli.done:
+		t.Fatal("轮换令牌不应断开本机回环 SSE 客户端")
+	default:
+	}
+
+	// 验证新增 localOnlyPaths 端点对远端全部 403
+	tok, _ := lan.Token()
+	h := srv.guard.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, p := range []string{
+		"/api/net/rotatetoken",
+		"/api/lan/rotatetoken",
+		"/api/net/refresh",
+		"/api/vault/baiduauthurl",
+		"/api/settings/setautolock",
+	} {
+		req := httptest.NewRequest(http.MethodPost, p, nil)
+		req.Host = "10.10.0.2"
+		req.RemoteAddr = "10.10.0.99:50000"
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("远端访问 %s 应返回 403，实得 %d", p, rec.Code)
+		}
+	}
+}

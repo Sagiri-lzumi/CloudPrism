@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // 百度凭证的加密落盘存储。对照 baidu_backend.py:110-158（BaiduCredentialStore）
@@ -49,8 +50,9 @@ func (plainProtector) Protect(d []byte) ([]byte, error)   { return d, nil }
 func (plainProtector) Unprotect(d []byte) ([]byte, error) { return d, nil }
 func (plainProtector) Scheme() string                     { return "PLAIN" }
 
-// BaiduCredStore 负责凭证文件的读写（Save/Load/Clear 三方法对应 Python）。
+// BaiduCredStore 负责凭证文件的并发安全读写与原子落盘（Save/Load/Clear）。
 type BaiduCredStore struct {
+	mu   sync.Mutex
 	path string
 	prot BaiduProtector
 }
@@ -63,10 +65,13 @@ func NewBaiduCredStore(path string, prot BaiduProtector) *BaiduCredStore {
 	return &BaiduCredStore{path: path, prot: prot}
 }
 
-// Save 序列化并加密写入。注入了加密器（非 nil）时若 Protect 失败，一律向上报错，
+// Save 序列化并加密原子写入。注入了加密器（非 nil）时若 Protect 失败，一律向上报错，
 // 绝不静默降级为 PLAIN 明文落盘（与 pkg/secret 红线对齐）。
 // 仅在构造时显式传 prot=nil（非 Windows/测试）时写出 PLAIN: 前缀。
 func (s *BaiduCredStore) Save(d BaiduCredData) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	raw, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -78,18 +83,51 @@ func (s *BaiduCredStore) Save(d BaiduCredData) error {
 	scheme := s.prot.Scheme()
 	blob := scheme + ":" + base64.StdEncoding.EncodeToString(payload)
 
-	if dir := filepath.Dir(s.path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
+	dir := filepath.Dir(s.path)
+	if dir == "" {
+		dir = "."
 	}
-	return os.WriteFile(s.path, []byte(blob), 0o600)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	// 同目录临时文件原子替换，避免并发 Load 读到截断空文件
+	tmp, err := os.CreateTemp(dir, ".cp-baidu-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write([]byte(blob)); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		return err
+	}
+	keep = true
+	return nil
 }
 
 // Load 读取并解密凭证；文件不存在或任何环节损坏都返回 nil（不报错），
 // 对齐 Python load 的 except Exception: return None —— 上层把 nil 视为
 // 「未授权」，走授权向导而不是把坏文件当故障弹给用户。
 func (s *BaiduCredStore) Load() *BaiduCredData {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	payload, err := os.ReadFile(s.path)
 	if err != nil {
 		return nil
@@ -127,6 +165,8 @@ func (s *BaiduCredStore) Load() *BaiduCredData {
 
 // Clear 删除凭证文件；文件不存在时容忍（对齐 Python clear 的 except OSError）。
 func (s *BaiduCredStore) Clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		// Python 静默吞一切 OSError；这里同样不向调用方报错
 		_ = err

@@ -42,13 +42,18 @@ var localOnlyPaths = map[string]string{
 	"/api/files/export":         "导出到本机磁盘",
 	"/api/settings/setcache":    "修改本机缓存目录",
 	"/api/settings/purgecache":  "清空本机缓存",
+	"/api/settings/setautolock": "修改自动锁定策略",
 	"/api/settings/setsyncdir":  "配置本机同步目录",
 	"/api/settings/syncnow":     "触发本机目录同步",
+	"/api/vault/baiduauthurl":   "在本机打开百度授权页",
 	"/api/vault/baidusaveauth":  "修改本机百度授权",
 	"/api/vault/baiduclearauth": "清除本机百度授权",
 	"/api/lan/setenabled":       "修改本机网络监听策略",
+	"/api/lan/rotatetoken":      "重置远端访问令牌",
+	"/api/net/refresh":          "刷新本机网卡监听",
 	"/api/net/apply":            "修改本机网络监听策略",
 	"/api/net/removerule":       "修改本机网络监听策略",
+	"/api/net/rotatetoken":      "重置远端访问令牌",
 }
 
 // hostPort 描述一个活跃的 (IP/Host, Port) 监听绑定。

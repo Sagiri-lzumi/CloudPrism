@@ -167,3 +167,38 @@ func TestNewTokenShapeAndUniqueness(t *testing.T) {
 		seen[tok] = true
 	}
 }
+
+// TestSaveLoadConcurrentAtomic 验证并发 Save/Load 永远读到完整有效值，不会因截断写读到空文件。
+func TestSaveLoadConcurrentAtomic(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "token")
+	f := NewFile(p, nil)
+	if err := f.Save("init-token"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(done)
+		for i := 0; i < 40; i++ {
+			if err := f.Save("tok-" + strings.Repeat("a", 16)); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			select {
+			case err := <-errCh:
+				t.Fatalf("并发写失败: %v", err)
+			default:
+				return
+			}
+		default:
+			if v, ok := f.Load(); !ok || v == "" {
+				t.Fatalf("并发读到空或损坏秘密: ok=%v v=%q", ok, v)
+			}
+		}
+	}
+}

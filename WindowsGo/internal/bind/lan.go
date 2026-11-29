@@ -183,14 +183,14 @@ func (l *Lan) Status(port int, active bool) map[string]any {
 	return out
 }
 
-// ShareURLs 返回带访问令牌的局域网分享地址（启动日志用；port<=0 返回 nil）。
+// ShareURLs 返回带访问令牌的局域网分享地址（启动日志用；无可用地址返回空切片）。
 func (l *Lan) ShareURLs(port int) []string {
 	if port <= 0 {
-		return nil
+		return []string{}
 	}
 	tok, err := l.Token()
 	if err != nil || tok == "" {
-		return nil
+		return []string{}
 	}
 	addrs := shareAddrs(port, tok)
 	out := make([]string, 0, len(addrs))
@@ -246,9 +246,9 @@ func looksVirtual(iface *net.Interface) bool {
 func lanIPv4Addrs() []LanAddr {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return []LanAddr{}
 	}
-	var out []LanAddr
+	out := make([]LanAddr, 0)
 	seen := map[string]bool{}
 	for i := range ifaces {
 		ifc := &ifaces[i]

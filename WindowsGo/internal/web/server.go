@@ -53,9 +53,10 @@ type Server struct {
 	// token 为空时为 fail-closed 的纯本机模式。Listen 时构造。
 	guard *guard
 
-	// SSE 事件收集器：appstate.Emit 注入此收集器，事件进 SSE 广播
+	// SSE 事件收集器：appstate.Emit 注入此收集器，事件进 SSE 广播；
+	// 记录每个客户端是否来自本机回环，以便令牌轮换/禁用网卡时精准踢断远端长连接。
 	mu      sync.Mutex
-	clients map[chan event]struct{}
+	clients map[chan event]*sseClient
 
 	// 10Hz 状态帧合帧循环（替代 Wails 时代的 bind.Events 专用循环）。
 	// Listen 启动、Shutdown 停止；帧走 collect 进 SSE 广播。
@@ -105,6 +106,17 @@ type event struct {
 	data any
 }
 
+// sseClient 记录单个 SSE 长连接的来源与主动踢断通道。
+type sseClient struct {
+	isLocal   bool
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+func (c *sseClient) kick() {
+	c.closeOnce.Do(func() { close(c.done) })
+}
+
 // New 构造 Web server（未启动；Listen 才监听）。distFS 是内嵌的前端 dist（main.go 注入）。
 func New(log *slog.Logger, st *appstate.State, holder *bind.ContextHolder,
 	vault *bind.Vault, files *bind.Files, transfer *bind.Transfer,
@@ -123,7 +135,7 @@ func New(log *slog.Logger, st *appstate.State, holder *bind.ContextHolder,
 		localfs:    localfs,
 		lan:        lan,
 		distFS:     distFS,
-		clients:    make(map[chan event]struct{}),
+		clients:    make(map[chan event]*sseClient),
 		quit:       make(chan struct{}),
 		shutdownCh: make(chan struct{}),
 	}
@@ -370,6 +382,14 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		var req struct{ VaultPath, MasterPassword string }
 		if err := decodeJSON(body, &req); err != nil {
 			return nil, err
+		}
+		// 远端切换子目录密库同样受本地已登记白名单约束，防止借 connectother 探测未登记宿主机目录
+		if s.guard != nil && !s.guard.isTrustedLoopback(r) {
+			if kind, addr := s.st.BackendKindAndAddr(); strings.EqualFold(kind, "local") {
+				if !s.isRegisteredLocalVault(addr, req.VaultPath) {
+					return nil, errors.New("出于安全限制，远端仅允许切换到本机已登记过的本地密库")
+				}
+			}
 		}
 		return nil, s.vault.ConnectOtherVault(req.VaultPath, req.MasterPassword)
 	}))
@@ -756,8 +776,12 @@ func (s *Server) version() string {
 }
 
 // rotateAccessToken 重置访问令牌并即时刷新运行期访问闸门（仅在存在远端访问能力时写入，
-// 纯本机模式下维持空令牌 fail-closed 不变），使旧设备立刻失效。
+// 纯本机模式下维持空令牌 fail-closed 不变），同时主动踢断存量远端 SSE 长连接，使旧设备立刻失效。
 func (s *Server) rotateAccessToken() (string, error) {
+	if s.netMgr != nil {
+		s.netMgr.reconcileMu.Lock()
+		defer s.netMgr.reconcileMu.Unlock()
+	}
 	tok, err := s.lan.Rotate()
 	if err != nil {
 		return "", err
@@ -765,7 +789,24 @@ func (s *Server) rotateAccessToken() (string, error) {
 	if s.guard != nil && (s.lanActive || s.NetworkActiveCount() > 0 || s.proxyAuthEnabled) {
 		s.guard.setToken(tok)
 	}
+	s.kickRemoteSSE()
 	return tok, nil
+}
+
+// kickRemoteSSE 主动断开所有非本机回环的 SSE 长连接（令牌轮换或禁用网卡时调用），
+// 保留本机 127.0.0.1 控制台连接不受影响。
+func (s *Server) kickRemoteSSE() {
+	s.mu.Lock()
+	var victims []*sseClient
+	for _, c := range s.clients {
+		if !c.isLocal {
+			victims = append(victims, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range victims {
+		c.kick()
+	}
 }
 
 // isRegisteredLocalVault 判断 (localDir, vaultPath) 是否匹配本机已登记的最近本地密库。
@@ -828,8 +869,10 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch := make(chan event, 64)
+	isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+	client := &sseClient{isLocal: isLocal, done: make(chan struct{})}
 	s.mu.Lock()
-	s.clients[ch] = struct{}{}
+	s.clients[ch] = client
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -848,6 +891,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-s.shutdownCh:
+			return
+		case <-client.done:
 			return
 		case ev := <-ch:
 			var dataBytes []byte
@@ -873,15 +918,14 @@ func (s *Server) registerStatic(mux *http.ServeMux) {
 		if rel != "" {
 			// 文件存在则直接服务；不存在（SPA 历史路由）回退 index.html。
 			if _, err := fs.Stat(s.distFS, rel); err == nil {
-				// 带内容 hash 的构建产物可强缓存一年；但 .html 必须例外 ——
-				// .html 文件名里没有内容 hash。注意 /index.html 会被
-				// http.FileServer 301 重定向到 ./，这条 301 若带上 immutable，
-				// 浏览器会把它当永久重定向缓存；而 dist 里若出现非 index 的
-				// .html，FileServer 会直接服务、不重定向，那才是真被钉死一年。
+				// 仅对 /assets/* 下带内容 hash 的 Vite 产物设一年 immutable；
+				// .html 禁止缓存，其余无 hash 静态资源（如 brand.png / favicon）走协商缓存。
 				if strings.EqualFold(filepath.Ext(rel), ".html") {
 					w.Header().Set("Cache-Control", "no-store")
-				} else {
+				} else if strings.HasPrefix(rel, "assets/") {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else {
+					w.Header().Set("Cache-Control", "no-cache")
 				}
 				serve.ServeHTTP(w, r)
 				return
@@ -1023,6 +1067,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, nil, fmt.Errorf("创建暂存目录失败: %w", err))
 		return
 	}
+	// 原始分片先写进独立隐藏子目录，彻底避免业务文件名为 .cp-raw-N 时与后续条目冲突
+	incomingDir := filepath.Join(stageDir, ".cp-incoming")
+	if err := os.MkdirAll(incomingDir, 0o755); err != nil {
+		_ = os.RemoveAll(stageDir)
+		s.writeJSON(w, nil, fmt.Errorf("创建暂存收件目录失败: %w", err))
+		return
+	}
 	enqueued := false
 	defer func() {
 		if !enqueued {
@@ -1068,7 +1119,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 			rawPaths = string(b)
 		case "files":
-			tmpFile := filepath.Join(stageDir, fmt.Sprintf(".cp-raw-%d", len(staged)))
+			tmpFile := filepath.Join(incomingDir, fmt.Sprintf("%d", len(staged)))
 			dst, cerr := os.Create(tmpFile)
 			if cerr != nil {
 				_ = part.Close()
@@ -1106,7 +1157,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 将流式落盘的临时文件按清洗后的相对路径同卷 O(1) 归位，完整保留文件夹嵌套结构。
+	// 将流式落盘的临时文件按清洗后的相对路径同卷 O(1) 归位，禁止同批次重名静默覆盖。
+	seenRel := make(map[string]bool, len(staged))
 	for i, st := range staged {
 		rawRel := ""
 		if i < len(rels) {
@@ -1117,6 +1169,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, nil, fmt.Errorf("上传路径非法 %q: %w", rawRel, rerr))
 			return
 		}
+		if strings.HasPrefix(rel, ".cp-incoming/") || rel == ".cp-incoming" {
+			s.writeJSON(w, nil, fmt.Errorf("上传路径使用了保留目录名: %q", rel))
+			return
+		}
+		key := strings.ToLower(rel)
+		if seenRel[key] {
+			s.writeJSON(w, nil, fmt.Errorf("上传清单包含重复路径，已拒绝覆盖: %s", rel))
+			return
+		}
+		seenRel[key] = true
 		dstPath := filepath.Join(stageDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 			s.writeJSON(w, nil, fmt.Errorf("创建暂存子目录失败: %w", err))
@@ -1127,6 +1189,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 移除空的临时收件目录，防止 UploadPaths 把它当空子目录上传
+	_ = os.Remove(incomingDir)
 
 	if err := s.st.UploadPaths(r.Context(), []string{stageDir}, remoteDir); err != nil {
 		s.writeJSON(w, nil, bind.Wrap(err))

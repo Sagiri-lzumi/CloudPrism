@@ -158,7 +158,8 @@ func (g *gzipResponseWriter) Close() error {
 // 其余情况（已有 Content-Encoding / 非 2xx / 类型不可压缩）由 WriteHeader 判定。
 func withGzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !acceptsGzip(r) || r.Header.Get("Range") != "" {
+		// HEAD 响应严禁写入正文（gzip Close 会写出 CRC/尾部触发 ErrBodyNotAllowed）
+		if r.Method == http.MethodHead || !acceptsGzip(r) || r.Header.Get("Range") != "" {
 			next.ServeHTTP(w, r)
 			return
 		}

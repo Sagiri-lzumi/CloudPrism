@@ -291,3 +291,31 @@ func TestRegisterStaticFallsBackToIndex(t *testing.T) {
 		t.Errorf("未回退 index.html，正文 = %q", rec.Body.String())
 	}
 }
+
+func TestWithGzipSkipsHeadAndUnhashedNotImmutable(t *testing.T) {
+	mux := newStaticMux(t, map[string]string{
+		"index.html":    "<!doctype html><html><body>spa</body></html>",
+		"brand.png":     strings.Repeat("pngdata", 50),
+		"assets/app.js": strings.Repeat("console.log(1);", 50),
+	})
+
+	// HEAD 请求不得写 gzip 尾部导致正文非空
+	reqHead := httptest.NewRequest(http.MethodHead, "/assets/app.js", nil)
+	reqHead.Header.Set("Accept-Encoding", "gzip")
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, reqHead)
+	if recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD 响应正文应为空，实得 %d 字节", recHead.Body.Len())
+	}
+	if got := recHead.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("HEAD 不应启用 gzip，Content-Encoding=%q", got)
+	}
+
+	// 非 /assets/* 的无 hash 静态资源不得带 immutable
+	reqBrand := httptest.NewRequest(http.MethodGet, "/brand.png", nil)
+	recBrand := httptest.NewRecorder()
+	mux.ServeHTTP(recBrand, reqBrand)
+	if cc := recBrand.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") {
+		t.Fatalf("无 hash 静态文件 /brand.png 不得设 immutable，实得 %q", cc)
+	}
+}

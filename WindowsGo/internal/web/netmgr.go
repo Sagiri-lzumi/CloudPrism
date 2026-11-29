@@ -67,6 +67,9 @@ type netManager struct {
 	// listenFn 允许单测注入假 net.Listen（生产默认 net.Listen）。
 	listenFn func(network, address string) (net.Listener, error)
 
+	// reconcileMu 串行化 Reconcile 与令牌轮换，防止并发对账复活已禁用网卡或将旧令牌写回 guard。
+	reconcileMu sync.Mutex
+
 	mu       sync.Mutex
 	rules    map[string]bind.NicRule // iface -> rule
 	bindings map[string]*nicBinding  // "ip:port" -> binding
@@ -216,10 +219,15 @@ func (m *netManager) Stop() {
 }
 
 // ApplyRules 保存并立即热应用新的逐网卡配置（无需重启程序）。
+// 一旦用户通过网络管理保存逐网卡规则，同步清零旧版全局 0.0.0.0 局域网标志，
+// 避免「全部网卡关掉后重启却静默回退 0.0.0.0 全网监听」的安全陷阱。
 func (m *netManager) ApplyRules(rules []bind.NicRule) error {
 	if m.lan != nil {
 		if err := m.lan.SaveRules(rules); err != nil {
 			return err
+		}
+		if m.lan.Enabled() {
+			_ = m.lan.SetEnabled(false)
 		}
 	}
 	m.mu.Lock()
@@ -267,6 +275,9 @@ func (m *netManager) Reconcile() {
 	if m.srv == nil || m.srv.guard == nil {
 		return
 	}
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
 	ifaces := m.ifaceScan()
 	primaryPort := m.srv.Port()
 
@@ -370,6 +381,7 @@ func (m *netManager) Reconcile() {
 		m.log.Info("已开启网卡监听", "iface", w.iface, "addr", addr)
 	}
 
+	var staleOpened []*nicBinding
 	m.mu.Lock()
 	if m.stopped {
 		m.mu.Unlock()
@@ -379,6 +391,16 @@ func (m *netManager) Reconcile() {
 		return
 	}
 	for _, b := range newlyOpened {
+		// 锁外 Listen 期间若网卡规则已被禁用或端口已改，立即丢弃防止复活已禁用网卡
+		curRule, ok := m.rules[b.iface]
+		wantPort := curRule.Port
+		if wantPort <= 0 {
+			wantPort = primaryPort
+		}
+		if !ok || !curRule.Enabled || wantPort != b.port {
+			staleOpened = append(staleOpened, b)
+			continue
+		}
 		addr := net.JoinHostPort(b.ip, strconv.Itoa(b.port))
 		m.bindings[addr] = b
 		if m.srv.srv != nil {
@@ -402,12 +424,31 @@ func (m *netManager) Reconcile() {
 	hasRemote := len(activeHP) > 0 || m.srv.LanActive() || m.srv.proxyAuthEnabled
 	m.mu.Unlock()
 
-	// 3) 原子刷新访问闸门的活跃网卡白名单与令牌（无远端监听时令牌置空保持 fail-closed）
+	for _, b := range staleOpened {
+		_ = b.ln.Close()
+	}
+
+	// 3) 原子刷新访问闸门的活跃网卡白名单与令牌（在 reconcileMu 保护下重读权威最新令牌，
+	// 防止覆盖并发轮换后的新令牌；无远端监听时令牌置空保持 fail-closed）
 	m.srv.guard.setDynamicBindings(activeHP)
-	if hasRemote && activeTok != "" {
-		m.srv.guard.setToken(activeTok)
+	if hasRemote {
+		latestTok := activeTok
+		if m.lan != nil {
+			if t, err := m.lan.Token(); err == nil && t != "" {
+				latestTok = t
+			}
+		}
+		if latestTok != "" {
+			m.srv.guard.setToken(latestTok)
+		} else {
+			m.srv.guard.setToken("")
+		}
 	} else {
 		m.srv.guard.setToken("")
+	}
+	// 关闭过任意远端网卡监听器时，主动踢断存量远端 SSE 长连接，避免旧连接继续收帧
+	if len(toClose) > 0 {
+		m.srv.kickRemoteSSE()
 	}
 }
 
@@ -426,8 +467,9 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 	if port > 0 {
 		localURL = formatOriginURL("127.0.0.1", port)
 	}
+	// 远端设备仅允许查看干净地址，不暴露明文令牌与带 ?token= 的直达链接
 	tok := ""
-	if m.lan != nil {
+	if isLocal && m.lan != nil {
 		if t, err := m.lan.Token(); err == nil {
 			tok = t
 		}
