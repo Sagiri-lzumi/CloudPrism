@@ -547,12 +547,15 @@ func (b *Baidu) entryOf(ctx context.Context, path string) (*baiduEntry, error) {
 // Backend 实现
 // ---------------------------------------------------------------------------
 
-// ListDir 列出目录条目。对照 baidu_backend.py:287-300。
+// ListDir 列出目录条目并回填条目缓存（消除后续 GetSize/下载的 N+1 listParent）。
+// 对照 baidu_backend.py:287-300。
 func (b *Baidu) ListDir(ctx context.Context, path string) ([]Entry, error) {
-	entries, err := b.listByDir(ctx, baiduAbs(path))
+	absDir := baiduAbs(path)
+	entries, err := b.listByDir(ctx, absDir)
 	if err != nil {
 		return nil, err
 	}
+	b.cache.seedDir(absDir, entries)
 	out := make([]Entry, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, Entry{Name: e.Name, IsDir: e.IsDir, Size: e.Size})
@@ -600,61 +603,79 @@ func (b *Baidu) Exists(ctx context.Context, path string) (bool, error) {
 //
 // 状态码分支与 WebDAV 后端一致：404→ErrNotFound、206→原样、200→整文件回退
 // 本地切 [start, end] 且长度不足必须报错（否则错位解密）。
+// 若缓存的 dlink 提前失效或 access_token 过期返回 401/403，自动清缓存（401 同时尝试刷 token）后重试一次。
 func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64) ([]byte, error) {
 	if start < 0 || end < start {
 		return nil, fmt.Errorf("%w: [%d, %d]", ErrRange, start, end)
 	}
-	fsid, dlink, err := b.cache.getDlink(ctx, b, path)
-	if err != nil {
-		return nil, err
-	}
-
-	// 真实百度 filemetas 返回的 dlink 通常已带查询串（?fid=...&sign=...），
-	// 必须经 url.Parse 合并 access_token，禁止直接拼 "?" 造成非法双问号 URL。
-	dlURL, err := appendAccessToken(dlink, b.currentToken())
-	if err != nil {
-		return nil, fmt.Errorf("%w: 解析 dlink 失败: %v", ErrBackend, err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("%w: 构造 dlink 下载请求失败: %v", ErrBackend, sanitizeHTTPErr(err))
-	}
-	// 百度要求携带固定 User-Agent，否则拒绝下载（baidu_backend.py:330）
-	req.Header.Set("User-Agent", baiduUA)
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-
-	resp, err := b.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%w: dlink 下载 %s (fsid=%d) 失败: %v", ErrBackend, path, fsid, sanitizeHTTPErr(err))
-	}
-	defer resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusNotFound:
-		// dlink 指向的文件被删除：条目缓存已失效，但稳妥起见移除缓存
-		b.cache.remove(path)
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
-	case http.StatusPartialContent:
-		data, err := io.ReadAll(resp.Body)
+	for attempt := 0; attempt < 2; attempt++ {
+		fsid, dlink, err := b.cache.getDlink(ctx, b, path)
 		if err != nil {
-			return nil, fmt.Errorf("%w: 读取 %s 206 响应失败: %v", ErrBackend, path, sanitizeHTTPErr(err))
+			return nil, err
 		}
-		return data, nil
-	case http.StatusOK:
-		// 与 WebDAV 后端同款性能修正：只读 end+1 字节而非整文件
-		need := end + 1
-		data, err := io.ReadAll(io.LimitReader(resp.Body, need))
+		usedToken := b.currentToken()
+		// 真实百度 filemetas 返回的 dlink 通常已带查询串（?fid=...&sign=...），
+		// 必须经 url.Parse 合并 access_token，禁止直接拼 "?" 造成非法双问号 URL。
+		dlURL, err := appendAccessToken(dlink, usedToken)
 		if err != nil {
-			return nil, fmt.Errorf("%w: 读取 %s 下载响应失败: %v", ErrBackend, path, err)
+			return nil, fmt.Errorf("%w: 解析 dlink 失败: %v", ErrBackend, err)
 		}
-		if int64(len(data)) != need {
-			return nil, fmt.Errorf("%w: %s 的 200 整文件回退切片不足：需 %d 字节，实际 %d 字节",
-				ErrBackend, path, need, len(data))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%w: 构造 dlink 下载请求失败: %v", ErrBackend, sanitizeHTTPErr(err))
 		}
-		return data[start:], nil
-	default:
-		return nil, fmt.Errorf("%w: dlink 下载失败：HTTP %d", ErrBackend, resp.StatusCode)
+		// 百度要求携带固定 User-Agent，否则拒绝下载（baidu_backend.py:330）
+		req.Header.Set("User-Agent", baiduUA)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+
+		resp, err := b.client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("%w: dlink 下载 %s (fsid=%d) 失败: %v", ErrBackend, path, fsid, sanitizeHTTPErr(err))
+		}
+
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			resp.Body.Close()
+			b.cache.remove(path)
+			if attempt == 0 {
+				if resp.StatusCode == http.StatusUnauthorized {
+					_ = b.refreshIfChanged(ctx, usedToken)
+				}
+				continue
+			}
+			return nil, fmt.Errorf("%w: dlink 下载失败：HTTP %d", ErrBackend, resp.StatusCode)
+		case http.StatusNotFound:
+			resp.Body.Close()
+			// dlink 指向的文件被删除：条目缓存已失效，稳妥起见移除缓存
+			b.cache.remove(path)
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
+		case http.StatusPartialContent:
+			data, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				return nil, fmt.Errorf("%w: 读取 %s 206 响应失败: %v", ErrBackend, path, sanitizeHTTPErr(err))
+			}
+			return data, nil
+		case http.StatusOK:
+			// 与 WebDAV 后端同款性能修正：只读 end+1 字节而非整文件
+			need := end + 1
+			data, err := io.ReadAll(io.LimitReader(resp.Body, need))
+			resp.Body.Close()
+			if err != nil {
+				return nil, fmt.Errorf("%w: 读取 %s 下载响应失败: %v", ErrBackend, path, err)
+			}
+			if int64(len(data)) != need {
+				return nil, fmt.Errorf("%w: %s 的 200 整文件回退切片不足：需 %d 字节，实际 %d 字节",
+					ErrBackend, path, need, len(data))
+			}
+			return data[start:], nil
+		default:
+			code := resp.StatusCode
+			resp.Body.Close()
+			return nil, fmt.Errorf("%w: dlink 下载失败：HTTP %d", ErrBackend, code)
+		}
 	}
+	return nil, fmt.Errorf("%w: dlink 下载重试耗尽", ErrBackend)
 }
 
 // Mkdir 创建目录。对照 baidu_backend.py:466-478。
@@ -787,7 +808,7 @@ func (b *Baidu) UploadChunked(
 			return err
 		}
 	} else {
-		if err := b.uploadSuperfile(ctx, f, abs, total, onProgress); err != nil {
+		if err := b.uploadSuperfile(ctx, f, abs, total, false, onProgress); err != nil {
 			return err
 		}
 	}
@@ -845,7 +866,7 @@ func (b *Baidu) UploadOverwrite(ctx context.Context, local, remote string) error
 			return err
 		}
 	} else {
-		if err := b.uploadSuperfile(ctx, f, abs, total, nil); err != nil {
+		if err := b.uploadSuperfile(ctx, f, abs, total, true, nil); err != nil {
 			return err
 		}
 	}

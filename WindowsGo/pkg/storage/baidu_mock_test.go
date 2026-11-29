@@ -356,7 +356,8 @@ func (m *baiduMock) methodList(w http.ResponseWriter, r *http.Request) {
 func (m *baiduMock) methodCreate(w http.ResponseWriter, r *http.Request) {
 	form, _ := m.parseForm(r)
 	path := form["path"]
-	if m.exists(path) {
+	// 分片合并：带 uploadid 且 rtype=3 允许原地覆盖既有路径；其余冲突回 errno=-8
+	if m.exists(path) && !(form["uploadid"] != "" && form["rtype"] == "3") {
 		m.writeJSON(w, map[string]any{"errno": -8, "errmsg": "already exists"})
 		return
 	}

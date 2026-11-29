@@ -62,12 +62,17 @@ func freshEntry(at time.Time) bool {
 	return !at.IsZero() && time.Since(at) < baiduEntryTTL
 }
 
-// freshDlink 判断 dlink 字段是否可复用：dlink 在保鲜期内还不够，
-// 条目（fsid）也必须新鲜——同名文件被替换后旧 dlink 可能指向新内容，
+// dlinkNotExpired 仅判断 dlink 本身是否在 6 小时保鲜期内（与 5 分钟的 entryAt 解耦），
+// 供条目刷新确认 fsid 未变后决定是否继续沿用旧 dlink。
+func dlinkNotExpired(e cachedEntry) bool {
+	return e.dlinkValid && !e.dlinkAt.IsZero() && time.Since(e.dlinkAt) < baiduDlinkTTL
+}
+
+// freshDlink 判断 dlink 字段是否可直接锁内命中复用：dlink 本身在保鲜期内还不够，
+// 条目（fsid）也必须新鲜——同名文件被替换后旧 dlink 可能指向旧内容，
 // 复用会读到错位数据。
 func freshDlink(e cachedEntry) bool {
-	return e.dlinkValid && freshEntry(e.entryAt) &&
-		!e.dlinkAt.IsZero() && time.Since(e.dlinkAt) < baiduDlinkTTL
+	return freshEntry(e.entryAt) && dlinkNotExpired(e)
 }
 
 // acquire 登记一个回源航班；返回 (航班, 本调用是否 owner)。
@@ -157,7 +162,9 @@ func (c *baiduEntryCache) getEntry(ctx context.Context, b *Baidu, path string) (
 		c.mu.Lock()
 		old, hasOld := c.items[key]
 		c.mu.Unlock()
-		if hasOld && freshDlink(old) && old.fsid == e.FsID {
+		// 只要 dlink 本身仍在 6 小时内且 fsid 未变化，就沿用旧 dlink，
+		// 不再因 5 分钟的 entryAt 过期被误判连带作废。
+		if hasOld && dlinkNotExpired(old) && old.fsid == e.FsID {
 			out.dlink = old.dlink
 			out.dlinkValid = true
 			out.dlinkAt = old.dlinkAt
@@ -200,19 +207,30 @@ func (c *baiduEntryCache) getDlink(ctx context.Context, b *Baidu, path string) (
 	}
 
 	c.store(flightKey, call, func() (cachedEntry, error) {
-		// 组装基础条目：新鲜则复用缓存里的 fsid；否则回源列父目录
+		// 组装基础条目：新鲜则复用缓存里的 fsid；否则回源列父目录，
+		// 若 fsid 未变且旧 dlink 仍在 6 小时内则直接沿用，省去一次 filemetas。
 		c.mu.Lock()
-		cur, fresh := c.items[key]
+		old, hasOld := c.items[key]
 		c.mu.Unlock()
-		if !fresh || !freshEntry(cur.entryAt) {
+
+		cur := old
+		if !hasOld || !freshEntry(old.entryAt) {
 			e, err := b.entryOf(ctx, path)
 			if err != nil {
 				return cachedEntry{}, err
 			}
 			cur = cachedEntry{fsid: e.FsID, size: e.Size, isdir: e.IsDir, entryAt: time.Now()}
+			if hasOld && dlinkNotExpired(old) && old.fsid == e.FsID {
+				cur.dlink = old.dlink
+				cur.dlinkValid = true
+				cur.dlinkAt = old.dlinkAt
+			}
 		}
 		if cur.isdir {
 			return cachedEntry{}, fmt.Errorf("%w: 百度网盘目录没有 dlink：%s", ErrNotFound, path)
+		}
+		if dlinkNotExpired(cur) {
+			return cur, nil
 		}
 
 		dlink, err := b.fetchDlink(ctx, cur.fsid)
@@ -255,6 +273,37 @@ func (b *Baidu) fetchDlink(ctx context.Context, fsid int64) (string, error) {
 		return "", fmt.Errorf("%w: 获取 dlink 失败：%s", ErrBackend, truncateJSON(out))
 	}
 	return dlink, nil
+}
+
+// seedDir 用 ListDir 的目录快照批量回填条目缓存，避免后续 GetSize/缩略图/预览
+// 为目录下每个文件重复发起 N+1 次 listParent API 请求。
+// 若已有条目的 fsid 未变且 dlink 仍未过期，沿用旧 dlink。
+func (c *baiduEntryCache) seedDir(dirAbs string, entries []baiduEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	base := strings.TrimSuffix(dirAbs, "/")
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, e := range entries {
+		if e.Name == "" {
+			continue
+		}
+		key := base + "/" + e.Name
+		item := cachedEntry{
+			fsid:    e.FsID,
+			size:    e.Size,
+			isdir:   e.IsDir,
+			entryAt: now,
+		}
+		if old, ok := c.items[key]; ok && dlinkNotExpired(old) && old.fsid == e.FsID {
+			item.dlink = old.dlink
+			item.dlinkValid = true
+			item.dlinkAt = old.dlinkAt
+		}
+		c.items[key] = item
+	}
 }
 
 // remove 使路径缓存失效（改名/删除/上传后调用）。进行中的两类回源航班

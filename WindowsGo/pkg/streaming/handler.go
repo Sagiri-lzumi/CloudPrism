@@ -162,37 +162,150 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, e *Entry) {
 		return
 	}
 
-	// 首窗口：取到且解密成功才发响应头（否则可回 502）
-	firstEnd := min(rng.Start+WriteChunk-1, end)
-	ct, part, err := s.fetchWindow(r.Context(), e, rng.Start, firstEnd, ctr)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "backend error")
+	// 首窗口按 WriteChunk（256KiB）拉取，压低首字节延迟并避免播放器探测即断流浪费流量；
+	// 取到首窗口后才发响应头（否则可回 502），后续按 UpstreamReadChunk（2MiB）合批拉取。
+	statusCode := http.StatusOK
+	contentRange := ""
+	if hasRange {
+		statusCode = http.StatusPartialContent
+		contentRange = fmt.Sprintf("bytes %d-%d/%d", rng.Start, end, total)
+	}
+	if !s.streamPlainRange(w, r, e, rng.Start, end, ctr, statusCode, contentRange, true) {
 		return
 	}
-	h.Set("Content-Length", strconv.FormatInt(end-rng.Start+1, 10))
-	if hasRange {
-		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.Start, end, total))
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		w.WriteHeader(http.StatusOK)
+	// 带 Range 的顺序播放完成后，后台预读下一段 2MiB 密文进分块缓存，降低下一次续请等待。
+	if hasRange && end < total-1 {
+		s.schedulePrefetch(e, end+1, total)
 	}
-	if !writeScrubbed(w, ct, part) {
-		return // 客户端中断：静默
+}
+
+// streamPlainRange 以「首窗口 256KiB 低延迟 + 后续 2MiB 合批拉取」方式解密写出明文区间 [start, end]。
+// writeCache=true 时写回本地密文缓存（/s/）；false 时仅读穿缓存不写回（/d/）。
+// 返回 true 表示全部字节成功写出；返回 false 表示出错或客户端提前断开。
+func (s *Server) streamPlainRange(
+	w http.ResponseWriter, r *http.Request, e *Entry,
+	start, end int64, ctr *cryptox.CTR,
+	statusCode int, contentRange string, writeCache bool,
+) bool {
+	firstEnd := min(start+WriteChunk-1, end)
+	raw, cr, err := s.fetchCipherBatch(r.Context(), e, start, firstEnd, writeCache)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "backend error")
+		return false
+	}
+	h := w.Header()
+	h.Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+	if contentRange != "" {
+		h.Set("Content-Range", contentRange)
+	}
+	w.WriteHeader(statusCode)
+	if !decryptAndWriteBatch(w, raw, cr.FirstBlock, start, firstEnd, ctr) {
+		return false
 	}
 
-	// 后续窗口：失败只能断流（头已发），客户端自动重试
+	// 后续批次按 UpstreamReadChunk（2MiB）向远端拉取，减少 WAN/网盘 RTT 放大，
+	// 解密写出仍严格按 WriteChunk（256KiB）切分并逐段清零，保证明文驻留内存有界。
 	pos := firstEnd + 1
 	for pos <= end {
-		winEnd := min(pos+WriteChunk-1, end)
-		ct, part, err := s.fetchWindow(r.Context(), e, pos, winEnd, ctr)
+		batchEnd := min(pos+UpstreamReadChunk-1, end)
+		raw, cr, err := s.fetchCipherBatch(r.Context(), e, pos, batchEnd, writeCache)
 		if err != nil {
-			return
+			return false
 		}
-		if !writeScrubbed(w, ct, part) {
-			return
+		if !decryptAndWriteBatch(w, raw, cr.FirstBlock, pos, batchEnd, ctr) {
+			return false
 		}
-		pos = winEnd + 1
+		pos = batchEnd + 1
 	}
+	return true
+}
+
+// decryptAndWriteBatch 把一整批密文 raw 按 WriteChunk（256KiB，16B 对齐）逐段就地解密、
+// 截取落在 [batchStart, batchEnd] 内的有效明文写出 + Flush，并立即清零该段内存。
+// 客户端提前断开时未处理的后续密文段不再解密，立刻返回 false。
+func decryptAndWriteBatch(
+	w http.ResponseWriter, raw []byte, firstBlock int64,
+	batchStart, batchEnd int64, ctr *cryptox.CTR,
+) bool {
+	basePlain := firstBlock * int64(protocol.BlockSize)
+	totalLen := int64(len(raw))
+	for off := int64(0); off < totalLen; off += WriteChunk {
+		chunkEnd := min(off+WriteChunk, totalLen)
+		slice := raw[off:chunkEnd]
+		blockIdx := uint64(firstBlock) + uint64(off/int64(protocol.BlockSize))
+		ctr.XORAt(slice, slice, blockIdx)
+
+		slicePlainStart := basePlain + off
+		slicePlainEnd := basePlain + chunkEnd - 1
+		lo := max(batchStart, slicePlainStart) - slicePlainStart
+		hi := min(batchEnd, slicePlainEnd) - slicePlainStart + 1
+		if lo < hi {
+			if !writeScrubbed(w, slice, slice[lo:hi]) {
+				return false
+			}
+		} else {
+			Scrub(slice)
+		}
+	}
+	return true
+}
+
+// schedulePrefetch 在后台预读下一段 2MiB 密文写入本地分块缓存（仅 /s/ 使用）。
+// 非阻塞：已缓存、同段正在预读、并发槽已满或代理已关闭时均静默跳过。
+func (s *Server) schedulePrefetch(e *Entry, nextStart, total int64) {
+	if s.cc == nil || s.backend == nil || s.prefetchCtx == nil || s.prefetchCtx.Err() != nil {
+		return
+	}
+	if nextStart >= total {
+		return
+	}
+	nextEnd := min(nextStart+MaxResponseBytes-1, total-1)
+	cr := pipeline.PlaintextToCipher(e.Header.CipherOffset(), nextStart, nextEnd+1)
+	if cr.CtEnd > e.CipherSize {
+		cr.CtEnd = e.CipherSize
+	}
+	if cr.CtEnd <= cr.CtStart {
+		return
+	}
+	// 内存元信息快判：已覆盖则零 I/O 直接跳过
+	if s.cc.Has(e.RemotePath, e.CipherSize, cr.CtStart, cr.CtEnd-1) {
+		return
+	}
+	key := fmt.Sprintf("%s@%d", e.RemotePath, cr.CtStart)
+	s.prefetchMu.Lock()
+	if _, busy := s.prefetchActive[key]; busy {
+		s.prefetchMu.Unlock()
+		return
+	}
+	select {
+	case s.prefetchSem <- struct{}{}:
+		s.prefetchActive[key] = struct{}{}
+	default:
+		s.prefetchMu.Unlock()
+		return
+	}
+	s.prefetchMu.Unlock()
+
+	remotePath := e.RemotePath
+	displayName := e.DisplayName
+	cipherSize := e.CipherSize
+	ctStart, ctEnd := cr.CtStart, cr.CtEnd-1
+
+	go func() {
+		defer func() {
+			<-s.prefetchSem
+			s.prefetchMu.Lock()
+			delete(s.prefetchActive, key)
+			s.prefetchMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(s.prefetchCtx, prefetchTimeout)
+		defer cancel()
+		raw, err := s.backend.DownloadRange(ctx, remotePath, ctStart, ctEnd)
+		if err != nil || len(raw) == 0 {
+			return
+		}
+		s.cc.Put(remotePath, displayName, cipherSize, ctStart, raw)
+	}()
 }
 
 // cdAttrChars 是 RFC 5987 的 attr-char 集合（filename* 值里可直出的 ASCII），
@@ -233,16 +346,18 @@ func contentDisposition(name string) string {
 	return `attachment; filename="` + string(fallback) + `"; filename*=UTF-8''` + string(enc)
 }
 
-// serveDownload 输出下载端点：全文件流式解密 + Content-Disposition:
+// serveDownload 输出下载端点：全文件或断点续传 Range 流式解密 + Content-Disposition:
 // attachment（浏览器触发保存而非播放）。GET 触发下载；HEAD 返回长度。
 //
-// 与 serveStream 的区别：忽略 Range、不截断（浏览器 <a download> 需要完整
-// 文件），Content-Length = 明文总长，响应状态 200。
+// 与 serveStream 的区别：
+//   - 不受 MaxResponseBytes 截断（完整下载与断点续传 Range 一次流到底）；
+//   - 读穿本地分块缓存但不写回（writeCache=false），防止大文件下载驱逐常看视频缓存。
 func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry) {
 	hl := e.Header.CipherOffset()
 	total := pipeline.PlaintextTotal(hl, e.CipherSize)
 
 	h := w.Header()
+	h.Set("Accept-Ranges", "bytes")
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", contentDisposition(e.DisplayName))
 	h.Set("Cache-Control", "no-store")
@@ -252,10 +367,23 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	rangeHeader := r.Header.Get("Range")
 	if total <= 0 {
+		if rangeHeader != "" {
+			writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
+				"Content-Range", "bytes */0")
+			return
+		}
 		// 空文件：下载得到 0 字节文件（浏览器端正常）
 		h.Set("Content-Length", "0")
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	rng, ok := ParseRangeHeader(rangeHeader, total)
+	if !ok {
+		writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
+			"Content-Range", "bytes */"+strconv.FormatInt(total, 10))
 		return
 	}
 
@@ -265,77 +393,46 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry)
 		return
 	}
 
-	// 首窗口：失败可回 502（响应头未发）。
-	firstEnd := min(WriteChunk-1, total-1)
-	ct, part, err := s.fetchWindow(r.Context(), e, 0, firstEnd, ctr)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "backend error")
-		return
+	statusCode := http.StatusOK
+	contentRange := ""
+	if rangeHeader != "" {
+		statusCode = http.StatusPartialContent
+		contentRange = fmt.Sprintf("bytes %d-%d/%d", rng.Start, rng.End, total)
 	}
-	h.Set("Content-Length", strconv.FormatInt(total, 10))
-	w.WriteHeader(http.StatusOK)
-	if !writeScrubbed(w, ct, part) {
-		return // 客户端中断：静默
-	}
-	// 后续窗口：失败只能断流（头已发），浏览器按 Content-Length 感知中断。
-	pos := firstEnd + 1
-	for pos < total {
-		winEnd := min(pos+WriteChunk-1, total-1)
-		ct, part, err := s.fetchWindow(r.Context(), e, pos, winEnd, ctr)
-		if err != nil {
-			return
-		}
-		if !writeScrubbed(w, ct, part) {
-			return
-		}
-		pos = winEnd + 1
-	}
+	s.streamPlainRange(w, r, e, rng.Start, rng.End, ctr, statusCode, contentRange, false)
 }
 
-// fetchWindow 下载并解密一个明文窗口 [pos, winEnd]（含两端）。
-//
-// 返回 ct 为解密后的整段明文缓冲（含窗口前块内对齐的块首字节），
-// part 是精确窗口视图（写响应用）；调用方写完后必须 Scrub(ct)
-// （writeScrubbed 负责），缓冲不进入任何池 —— 见 memguard.go。
-func (s *Server) fetchWindow(ctx context.Context, e *Entry, pos, winEnd int64, ctr *cryptox.CTR) (ct, part []byte, err error) {
-	cr := pipeline.PlaintextToCipher(e.Header.CipherOffset(), pos, winEnd+1)
+// fetchCipherBatch 拉取明文区间 [pos, batchEnd]（含两端）对应的 16B 对齐密文批次。
+func (s *Server) fetchCipherBatch(
+	ctx context.Context, e *Entry, pos, batchEnd int64, writeCache bool,
+) ([]byte, pipeline.CipherRange, error) {
+	cr := pipeline.PlaintextToCipher(e.Header.CipherOffset(), pos, batchEnd+1)
 	// 密文终点 clamp 到文件尾（尾块可能不满 16 字节）
 	if cr.CtEnd > e.CipherSize {
 		cr.CtEnd = e.CipherSize
 	}
 	if cr.CtEnd <= cr.CtStart {
-		return nil, nil, errContainerShort
+		return nil, pipeline.CipherRange{}, errContainerShort
 	}
-	raw, err := s.readCipher(ctx, e, cr.CtStart, cr.CtEnd-1)
+	raw, err := s.readCipher(ctx, e, cr.CtStart, cr.CtEnd-1, writeCache)
 	if err != nil {
-		return nil, nil, err
+		return nil, pipeline.CipherRange{}, err
 	}
 	if int64(len(raw)) != cr.CtEnd-cr.CtStart {
 		// 下载不足：远端被截断/覆盖（注册时的大小已失效）
-		return nil, nil, errContainerShort
+		return nil, pipeline.CipherRange{}, errContainerShort
 	}
-	// 就地解密（CTR 随机访问：块索引 = 明文主体偏移 / 16）
-	ctr.XORAt(raw, raw, uint64(cr.FirstBlock))
 	from := pos % int64(protocol.BlockSize)
-	need := winEnd - pos + 1
+	need := batchEnd - pos + 1
 	if int64(len(raw))-from < need {
-		Scrub(raw)
-		return nil, nil, errContainerShort
+		return nil, pipeline.CipherRange{}, errContainerShort
 	}
-	return raw, raw[from : from+need], nil
+	return raw, cr, nil
 }
 
 // readCipher 取密文区间 [start, end]（含两端），优先走本地分块缓存。
-//
-// 读穿语义（见 pkg/cache 包注释）：
-//
-//   - 命中：直接返回本地字节，零网络往返（重看 / 回拖的加速来源）；
-//   - 未命中：按原路径从远端拉取**同样的区间**（首字节延迟与无缓存时
-//     完全一致，绝不为了填块而扩大单次下载），随后把这一段喂给缓存。
-//
-// 缓存写入是「尽力而为」：失败只记日志，绝不影响本次响应 —— 缓存是
-// 性能优化而非正确性依赖。
-func (s *Server) readCipher(ctx context.Context, e *Entry, start, end int64) ([]byte, error) {
+// writeCache=false 时仅读穿缓存、未命中拉取后不回填缓存（/d/ 避免大下载污染缓存配额）。
+func (s *Server) readCipher(ctx context.Context, e *Entry, start, end int64, writeCache bool) ([]byte, error) {
 	if s.cc != nil {
 		if data, ok := s.cc.Fetch(e.RemotePath, e.CipherSize, start, end); ok {
 			return data, nil
@@ -345,7 +442,7 @@ func (s *Server) readCipher(ctx context.Context, e *Entry, start, end int64) ([]
 	if err != nil {
 		return nil, err
 	}
-	if s.cc != nil && len(raw) > 0 {
+	if writeCache && s.cc != nil && len(raw) > 0 {
 		s.cc.Put(e.RemotePath, e.DisplayName, e.CipherSize, start, raw)
 	}
 	return raw, nil

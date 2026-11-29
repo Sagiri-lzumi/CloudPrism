@@ -27,7 +27,7 @@ import (
 // 进度回调按「已上传字节 / 总字节」原子累计并保证单调递增——并发完成
 // 顺序不定，直接回调会出现进度倒退的视觉抖动。
 func (b *Baidu) uploadSuperfile(
-	ctx context.Context, f *os.File, abs string, total int64, onProgress func(float64),
+	ctx context.Context, f *os.File, abs string, total int64, overwrite bool, onProgress func(float64),
 ) error {
 	partCount := (total + baiduPartSize - 1) / baiduPartSize
 
@@ -60,7 +60,13 @@ func (b *Baidu) uploadSuperfile(
 	form.Set("size", strconv.FormatInt(total, 10))
 	form.Set("isdir", "0")
 	form.Set("block_list", string(blockList))
-	form.Set("ondup", "newcopy")
+	if overwrite {
+		// rtype=3：百度 XPAN 覆盖同名文件策略，避免生成带序号副本
+		form.Set("rtype", "3")
+		form.Set("ondup", "overwrite")
+	} else {
+		form.Set("ondup", "newcopy")
+	}
 	out, err := b.api(ctx, apiParams{endpoint: "file", query: q, form: form})
 	if err != nil {
 		return err
@@ -164,6 +170,9 @@ waitAll:
 	form2.Set("isdir", "0")
 	form2.Set("uploadid", uploadid)
 	form2.Set("block_list", string(blockList))
+	if overwrite {
+		form2.Set("rtype", "3")
+	}
 	if _, err := b.api(ctx, apiParams{endpoint: "file", query: q2, form: form2}); err != nil {
 		return err
 	}

@@ -1,12 +1,15 @@
 package thumb
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/protocol"
@@ -16,11 +19,27 @@ import (
 // 磁盘缓存文件扩展名与 GCM 载荷布局（对照 thumbnail.py:105-115）：
 // 文件 = nonce(12) + tag(16) + 密文；文件名 = <sha256hex>.cthumb。
 const (
-	cacheExt      = ".cthumb"
-	nonceLen      = 12
-	gcmTagLen     = 16
-	defaultMaxMem = 200 // 内存 LRU 上限（对照 thumbnail.py:53）
+	cacheExt           = ".cthumb"
+	nonceLen           = 12
+	gcmTagLen          = 16
+	defaultMaxMem      = 200             // 内存 LRU 上限（对照 thumbnail.py:53）
+	defaultNegTTL      = 5 * time.Minute // 不可解码/超限图负缓存时长，防列表反复重下
+	defaultMaxNeg      = 512             // 负缓存条目上限
+	maxConcurrentFetch = 6               // 缩略图远端拉取并发上限，避免突发打满带宽
 )
+
+// negEntry 记录某远端路径的失败负缓存（仅缓存格式/超限等确定性失败，不缓存网络故障）。
+type negEntry struct {
+	err   string
+	until time.Time
+}
+
+// thumbFlight 用于同键并发缩略图请求的单飞合并。
+type thumbFlight struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
 
 // cacheSalt 磁盘缓存密钥派生用固定盐（密钥本体来自会话主密码，盐不敏感；
 // 与 Python _CACHE_SALT = sha256("cloudprism-thumb-cache")[:16] 逐字节一致）。
@@ -38,19 +57,25 @@ type Cache struct {
 	sess *session.Session
 	dir  string
 
-	mu    sync.Mutex
-	key   []byte // 惰性派生（PBKDF2 较重）
-	mem   map[string][]byte
-	order []string // LRU 顺序（队尾最新）
+	mu       sync.Mutex
+	key      []byte // 惰性派生（PBKDF2 较重）
+	mem      map[string][]byte
+	order    []string                // LRU 顺序（队尾最新）
+	failed   map[string]negEntry     // 失败负缓存（key=KeyFor(remote)）
+	inflight map[string]*thumbFlight // 并发去重单飞表
+	sem      chan struct{}           // 远端拉取并发闸门
 }
 
 // NewCache 构造缓存；dir 为磁盘缓存目录（上层传 data/thumb-cache）。
 func NewCache(sess *session.Session, dir string) *Cache {
 	return &Cache{
-		sess:  sess,
-		dir:   dir,
-		mem:   make(map[string][]byte, defaultMaxMem),
-		order: make([]string, 0, defaultMaxMem),
+		sess:     sess,
+		dir:      dir,
+		mem:      make(map[string][]byte, defaultMaxMem),
+		order:    make([]string, 0, defaultMaxMem),
+		failed:   make(map[string]negEntry),
+		inflight: make(map[string]*thumbFlight),
+		sem:      make(chan struct{}, maxConcurrentFetch),
 	}
 }
 
@@ -96,6 +121,7 @@ func (c *Cache) Remove(remotePath string) {
 
 	c.mu.Lock()
 	delete(c.mem, key)
+	delete(c.failed, key)
 	for i, k := range c.order {
 		if k == key {
 			c.order = append(c.order[:i], c.order[i+1:]...)
@@ -107,11 +133,12 @@ func (c *Cache) Remove(remotePath string) {
 	_ = os.Remove(filepath.Join(c.dir, key+cacheExt))
 }
 
-// Clear 清空内存 LRU 与磁盘上的全部缩略图缓存文件（设置页「清空缓存」调用）。
+// Clear 清空内存 LRU、负缓存与磁盘上的全部缩略图缓存文件（设置页「清空缓存」调用）。
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	c.mem = make(map[string][]byte, defaultMaxMem)
 	c.order = c.order[:0]
+	c.failed = make(map[string]negEntry)
 	dir := c.dir
 	c.mu.Unlock()
 
@@ -120,7 +147,7 @@ func (c *Cache) Clear() {
 	}
 }
 
-// Close 锁库/切换密库时调用：原地清零内存中缓存的缩略图派生密钥并释放 LRU。
+// Close 锁库/切换密库时调用：原地清零内存中缓存的缩略图派生密钥并释放 LRU 与负缓存。
 func (c *Cache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -130,6 +157,78 @@ func (c *Cache) Close() {
 	}
 	c.mem = make(map[string][]byte)
 	c.order = nil
+	c.failed = make(map[string]negEntry)
+}
+
+// isFailed 查询远端路径是否命中未过期的失败负缓存。
+func (c *Cache) isFailed(remotePath string) (error, bool) {
+	key := KeyFor(remotePath)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.failed[key]
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(ent.until) {
+		delete(c.failed, key)
+		return nil, false
+	}
+	return errors.New(ent.err), true
+}
+
+// markFailed 写入失败负缓存（达到上限时先清过期项，必要时重置以保持有界内存）。
+func (c *Cache) markFailed(remotePath string, err error) {
+	if err == nil {
+		return
+	}
+	key := KeyFor(remotePath)
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed == nil {
+		c.failed = make(map[string]negEntry)
+	}
+	if len(c.failed) >= defaultMaxNeg {
+		for k, v := range c.failed {
+			if now.After(v.until) {
+				delete(c.failed, k)
+			}
+		}
+		if len(c.failed) >= defaultMaxNeg {
+			c.failed = make(map[string]negEntry)
+		}
+	}
+	c.failed[key] = negEntry{err: err.Error(), until: now.Add(defaultNegTTL)}
+}
+
+// doSingleFlight 合并同一 remotePath 的并发缩略图生成请求，避免重复拉取与解码。
+func (c *Cache) doSingleFlight(ctx context.Context, remotePath string, fn func() ([]byte, error)) ([]byte, error) {
+	key := KeyFor(remotePath)
+	c.mu.Lock()
+	if c.inflight == nil {
+		c.inflight = make(map[string]*thumbFlight)
+	}
+	if fl, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.data, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fl := &thumbFlight{done: make(chan struct{})}
+	c.inflight[key] = fl
+	c.mu.Unlock()
+
+	data, err := fn()
+	fl.data = data
+	fl.err = err
+	c.mu.Lock()
+	delete(c.inflight, key)
+	c.mu.Unlock()
+	close(fl.done)
+	return data, err
 }
 
 // ---------------------------------------------------------------------------

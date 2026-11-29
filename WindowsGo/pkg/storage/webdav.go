@@ -1,12 +1,11 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,9 +41,16 @@ var (
 // 带 Content-Range 的请求会在压缩时忽略 Range 返回整文件（200 回退分支
 // 就是为这类服务器准备的，没必要主动制造它们）。
 var sharedTransport = &http.Transport{
-	MaxIdleConnsPerHost: 8, // 与 Python 契约测试对齐的保守值
-	IdleConnTimeout:     90 * time.Second,
-	DisableCompression:  true,
+	DialContext: (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	TLSHandshakeTimeout:   15 * time.Second,
+	ExpectContinueTimeout: 2 * time.Second,
+	ResponseHeaderTimeout: 60 * time.Second,
+	MaxIdleConnsPerHost:   8, // 与 Python 契约测试对齐的保守值
+	IdleConnTimeout:       90 * time.Second,
+	DisableCompression:    true,
 }
 
 // NewWebDAV 构造 WebDAV 后端。
@@ -435,40 +441,37 @@ func (b *WebDAV) UploadChunked(
 		return nil
 	}
 
-	// 与 Local.UploadChunked 同一处理：缓冲取「分块尺寸」与「文件大小」的小者，
-	// 不给小文件白开一个大缓冲（此处 total > 0，前面已短路空文件分支）。
-	buf := make([]byte, min(int64(chunk), total))
+	// 逐分块以 io.SectionReader 直接从文件流式 PUT（零大内存缓冲分配，避免高 chunk 设置下
+	// 多并发上传占用数百 MB 堆内存）；同时显式设置 ContentLength 与 GetBody 兼容不支持
+	// chunked 传输编码的 WebDAV 服务端及连接复用的透明重试。
 	pos := offset
 	for pos < total {
 		if err := ctx.Err(); err != nil { // 每个分块边界检查取消
 			return err
 		}
-		n, err := f.ReadAt(buf, pos)
-		if n > 0 {
-			end := pos + int64(n) - 1
-			req, rerr := b.newRequest(ctx, http.MethodPut, url, bytes.NewReader(buf[:n]))
-			if rerr != nil {
-				return rerr
-			}
-			req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", pos, end, total))
-			resp, perr := b.client.Do(req)
-			if perr != nil {
-				return fmt.Errorf("%w: PUT 分块 [%d-%d] 失败: %v", ErrBackend, pos, end, perr)
-			}
-			resp.Body.Close()
-			if resp.StatusCode != 200 && resp.StatusCode != 201 &&
-				resp.StatusCode != 204 && resp.StatusCode != 308 {
-				return statusErr("PUT", url, resp.StatusCode)
-			}
-			pos += int64(n)
-			emit(float64(pos) / float64(total))
+		partLen := min64(int64(chunk), total-pos)
+		end := pos + partLen - 1
+		partStart := pos
+		req, rerr := b.newRequest(ctx, http.MethodPut, url, io.NewSectionReader(f, partStart, partLen))
+		if rerr != nil {
+			return rerr
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("%w: 读取本地源文件 %s 失败: %v", ErrBackend, local, err)
+		req.ContentLength = partLen
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(io.NewSectionReader(f, partStart, partLen)), nil
 		}
-		if err == io.EOF || n == 0 {
-			break
+		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", pos, end, total))
+		resp, perr := b.client.Do(req)
+		if perr != nil {
+			return fmt.Errorf("%w: PUT 分块 [%d-%d] 失败: %v", ErrBackend, pos, end, perr)
 		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 && resp.StatusCode != 201 &&
+			resp.StatusCode != 204 && resp.StatusCode != 308 {
+			return statusErr("PUT", url, resp.StatusCode)
+		}
+		pos += partLen
+		emit(float64(pos) / float64(total))
 	}
 	return nil
 }
@@ -526,42 +529,35 @@ func (b *WebDAV) UploadRange(
 		return nil
 	}
 
-	buf := make([]byte, DefaultChunk)
+	// 与 UploadChunked 同样走 SectionReader 流式 PUT，且按本卷剩余长度精确夹取 want，
+	// 防止越界读入下一卷字节。
 	for pos < length {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// **必须按本卷长度夹一次读取量**：ReadAt 会一直读到文件末尾（或填满
-		// buf），不夹就会把本卷之后的字节一起装进这一卷 —— 结果是每一卷都
-		// 比它应有的长，卷与卷内容重叠，逻辑大小被放大好几倍，读出的是
-		// 错位的字节。与 Local.UploadRange 同一写法。
-		want := min64(int64(len(buf)), length-pos)
-		n, rerr := src.ReadAt(buf[:want], off+pos)
-		if n > 0 {
-			end := pos + int64(n) - 1
-			req, rerr2 := b.newRequest(ctx, http.MethodPut, url, bytes.NewReader(buf[:n]))
-			if rerr2 != nil {
-				return rerr2
-			}
-			req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", pos, end, length))
-			resp, perr := b.client.Do(req)
-			if perr != nil {
-				return fmt.Errorf("%w: PUT 分卷 [%d-%d] 失败: %v", ErrBackend, pos, end, perr)
-			}
-			resp.Body.Close()
-			if resp.StatusCode != 200 && resp.StatusCode != 201 &&
-				resp.StatusCode != 204 && resp.StatusCode != 308 {
-				return statusErr("PUT", url, resp.StatusCode)
-			}
-			pos += int64(n)
-			emit(float64(pos) / float64(length))
+		want := min64(int64(DefaultChunk), length-pos)
+		end := pos + want - 1
+		partOff := off + pos
+		req, rerr2 := b.newRequest(ctx, http.MethodPut, url, io.NewSectionReader(src, partOff, want))
+		if rerr2 != nil {
+			return rerr2
 		}
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return fmt.Errorf("%w: 读取本地源文件 %s 失败: %v", ErrBackend, local, rerr)
+		req.ContentLength = want
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(io.NewSectionReader(src, partOff, want)), nil
 		}
-		if rerr == io.EOF || n == 0 {
-			break
+		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", pos, end, length))
+		resp, perr := b.client.Do(req)
+		if perr != nil {
+			return fmt.Errorf("%w: PUT 分卷 [%d-%d] 失败: %v", ErrBackend, pos, end, perr)
 		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 && resp.StatusCode != 201 &&
+			resp.StatusCode != 204 && resp.StatusCode != 308 {
+			return statusErr("PUT", url, resp.StatusCode)
+		}
+		pos += want
+		emit(float64(pos) / float64(length))
 	}
 	return nil
 }

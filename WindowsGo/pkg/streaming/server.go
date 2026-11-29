@@ -39,9 +39,19 @@ const (
 	// 密文文件 —— 与 Python MAX_RESPONSE_BYTES 同值（proxy_server.py:41）。
 	MaxResponseBytes = 2 << 20
 
-	// WriteChunk 流式写出步长：每个窗口独立下载、解密、写出 + Flush，
-	// 首字节延迟 ≈ 一个窗口的下载时间（Python 是一次性全量缓冲）。
+	// WriteChunk 流式写出与明文解密步长：首窗口按此大小即时刷出以压低首字节延迟，
+	// 后续 2MiB 批次也按此步长分段解密、写出并立即清零明文缓冲。
 	WriteChunk = 256 << 10
+
+	// UpstreamReadChunk 首窗口之后的上游单次拉取粒度（2 MiB）：与 WriteChunk 解耦，
+	// 避免一次 2MiB Range 或大文件下载被拆成大量串行 256KiB 远端请求。
+	UpstreamReadChunk = 2 << 20
+
+	// maxPrefetchWorkers 顺序播放后台预读的并发槽上限，避免抢占主播放连接。
+	maxPrefetchWorkers = 2
+
+	// prefetchTimeout 单次后台预读的超时上限。
+	prefetchTimeout = 30 * time.Second
 
 	// headFetchLen 注册时下载的文件头前缀长度（默认头 51 字节，
 	// 64 足够覆盖 salt/iv 均 16 字节的情形，对照 decryptor.py:48）。
@@ -74,14 +84,27 @@ type Server struct {
 	mu   sync.RWMutex // 保护 httpSrv/addr
 	http *http.Server
 	addr string // 实际监听地址 "host:port"
+
+	// 顺序播放后台预读控制：只拉密文喂给 cc 缓存，不涉及密钥与明文；
+	// Close 时取消上下文，并发受 prefetchSem 限流并用 prefetchActive 去重。
+	prefetchCtx    context.Context
+	prefetchCancel context.CancelFunc
+	prefetchSem    chan struct{}
+	prefetchMu     sync.Mutex
+	prefetchActive map[string]struct{}
 }
 
 // NewServer 构造代理（sess/backend 为 nil 的校验延迟到注册时）。
 func NewServer(sess *session.Session, backend storage.Backend) *Server {
+	pctx, pcancel := context.WithCancel(context.Background())
 	return &Server{
-		sess:    sess,
-		backend: backend,
-		reg:     NewRegistry(),
+		sess:           sess,
+		backend:        backend,
+		reg:            NewRegistry(),
+		prefetchCtx:    pctx,
+		prefetchCancel: pcancel,
+		prefetchSem:    make(chan struct{}, maxPrefetchWorkers),
+		prefetchActive: map[string]struct{}{},
 	}
 }
 
@@ -137,6 +160,7 @@ func (s *Server) RegisterStream(ctx context.Context, remotePath, displayName str
 	if err != nil {
 		return nil, fmt.Errorf("streaming: 派生密钥失败: %w", err)
 	}
+	// 密文文件头随注册写入缓存，补齐首块偏移 [0, CipherOffset) 区间以便转正。
 	s.cacheHead(remotePath, displayName, size, head)
 	token, err := newToken()
 	if err != nil {
@@ -221,7 +245,7 @@ func (s *Server) RegisterDownload(ctx context.Context, remotePath, displayName s
 	if err != nil {
 		return nil, fmt.Errorf("streaming: 派生密钥失败: %w", err)
 	}
-	s.cacheHead(remotePath, displayName, size, head)
+	// /d/ 下载端点只读穿缓存、不写入缓存，此处不调用 cacheHead 以免创建缓存条目污染配额。
 	token, err := newToken()
 	if err != nil {
 		return nil, fmt.Errorf("streaming: 生成令牌失败: %w", err)
@@ -290,8 +314,11 @@ func (s *Server) RevokeRemote(remotePath string) { s.reg.RevokePath(remotePath) 
 // RevokeAll 清空全部令牌（锁库/切换后端时调用，派生密钥一并清零）。
 func (s *Server) RevokeAll() { s.reg.RevokeAll() }
 
-// Close 停止监听并清空令牌。幂等。
+// Close 停止监听、取消后台预读并清空令牌。幂等。
 func (s *Server) Close() error {
+	if s.prefetchCancel != nil {
+		s.prefetchCancel()
+	}
 	s.reg.RevokeAll()
 	s.mu.Lock()
 	defer s.mu.Unlock()

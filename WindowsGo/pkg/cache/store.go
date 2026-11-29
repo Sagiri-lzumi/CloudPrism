@@ -314,6 +314,38 @@ func (s *Store) Fetch(remote string, cipherSize, start, end int64) ([]byte, bool
 	return data, true
 }
 
+// Has 仅根据内存元信息判断密文区间 [start, end]（含两端）是否已被缓存完整覆盖，
+// 不触发磁盘读取与访问时间刷新，供流式预读快速跳过已缓存窗口。
+func (s *Store) Has(remote string, cipherSize, start, end int64) bool {
+	if start < 0 || end < start {
+		return false
+	}
+	e := s.lookup(remote, cipherSize)
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.removed {
+		return false
+	}
+	for _, idx := range e.chunkIndexes(start, end) {
+		chunk := e.meta.Chunks[strconv.Itoa(idx)]
+		if chunk == nil {
+			return false
+		}
+		base := int64(idx) * e.meta.ChunkSize
+		from, to := max64(start, base), min64(end, base+chunk.Len-1)
+		if to < from {
+			continue
+		}
+		if !chunk.Done && !covers(chunk.Cov, from-base, to-base+1) {
+			return false
+		}
+	}
+	return true
+}
+
 // lookup 取出与当前文件匹配的条目：文件大小或分块大小不一致一律视为
 // 未命中（远端文件被覆盖，或用户改了分块设置导致旧布局不兼容）。
 func (s *Store) lookup(remote string, cipherSize int64) *entry {
