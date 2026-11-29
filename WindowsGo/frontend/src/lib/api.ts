@@ -166,7 +166,8 @@ export const LocalFS = {
 
 /** Files 域：目录列表/新建/重命名/删除/导出。 */
 export const Files = {
-  List: (remote: string) => call<appstate.FileEntry[]>('/files/list', {remote}),
+  List: (remote: string, silent = false) =>
+    call<appstate.FileEntry[]>('/files/list', silent ? {remote, silent: true} : {remote}),
   NewFolder: (parent: string, name: string) => call<void>('/files/newfolder', {parent, name}),
   Rename: (remote: string, name: string) => call<void>('/files/rename', {remote, name}),
   // 删除为**异步**：返回入队任务数（enqueued），真正的进度与成败在传输任务

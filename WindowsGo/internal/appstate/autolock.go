@@ -91,8 +91,10 @@ func (s *State) checkAutoLockDue() {
 	if min <= 0 || !connected {
 		return
 	}
-	// 传输进行中或同步批次运行中：豁免（空闲计时继续走，结束后下一拍即可能锁）
+	// 传输进行中或同步批次运行中：豁免锁库并同步续期 lastActive，
+	// 避免长时间上传/同步刚结束下一拍就被立刻锁库。
 	if s.cfg.Queue.HasActive() || syncRunning {
+		s.Activity()
 		return
 	}
 	if idleFor >= time.Duration(min)*time.Minute {

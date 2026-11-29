@@ -20,28 +20,35 @@ func (s *State) RequestStats(ctx context.Context) {
 		return
 	}
 	backend := conn.backend
+	rootPath := trimSlash(conn.vaultPath)
 
 	s.mu.Lock()
 	if s.statsRunning {
 		s.mu.Unlock()
 		return
 	}
+	if s.statsCancel != nil {
+		s.statsCancel()
+	}
+	statsCtx, cancel := context.WithCancel(ctx)
 	s.statsSeq++
 	seq := s.statsSeq
+	s.statsCancel = cancel
 	s.statsRunning = true
 	s.statsDone = false
 	s.statsFailed = false
 	s.mu.Unlock()
 
 	go func() {
-		total, files, err := walkStats(ctx, backend)
+		defer cancel()
+		total, files, err := walkStats(statsCtx, backend, rootPath)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.statsRunning = false
-		// 仅最新一轮结果回填；期间锁库/切库后序号已变，直接丢弃
 		if seq != s.statsSeq {
-			return
+			return // 期间锁库/切库：作废在飞结果
 		}
+		s.statsCancel = nil
 		if err != nil {
 			s.statsFailed = true
 			s.cfg.Log.Warn("云端占用统计失败", "err", err)
@@ -54,11 +61,10 @@ func (s *State) RequestStats(ctx context.Context) {
 	}()
 }
 
-// walkStats 递归遍历后端累计总字节与文件数（对目录容错：单个目录
-// 列出失败跳过，对照 app.py _bg 的 except: continue）。
-func walkStats(ctx context.Context, backend storage.Backend) (total int64, files int64, err error) {
+// walkStats 从当前密库根路径（子目录密库为 vaultPath，根密库为 ""）起递归遍历累计总字节与文件数。
+func walkStats(ctx context.Context, backend storage.Backend, root string) (total int64, files int64, err error) {
 	var stack []string
-	stack = append(stack, "")
+	stack = append(stack, root)
 	for len(stack) > 0 {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return total, files, ctxErr

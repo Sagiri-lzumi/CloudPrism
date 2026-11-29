@@ -65,10 +65,20 @@ func (s *Settings) SetCache(limitMB int, path string) error {
 			return Wrap(errors.New(why))
 		}
 	}
+	if limitMB < 0 {
+		limitMB = 0
+	}
+	if limitMB > 65536 {
+		limitMB = 65536
+	}
 	store := s.st.Store()
 	store.SetInt(settings.KeyCacheLimitMB, limitMB)
 	store.Set(settings.KeyCachePath, path)
-	return wrapSync(store.Sync())
+	if err := wrapSync(store.Sync()); err != nil {
+		return err
+	}
+	s.st.ApplyCachePrefs()
+	return nil
 }
 
 // SetChunkSize 设置大文件分块读缓存的分块大小（MB）。
@@ -83,7 +93,11 @@ func (s *Settings) SetChunkSize(mb int) error {
 	if mb > cache.MaxChunkMB {
 		mb = cache.MaxChunkMB
 	}
-	return s.putInt(settings.KeyCacheChunkMB, mb)
+	if err := s.putInt(settings.KeyCacheChunkMB, mb); err != nil {
+		return err
+	}
+	s.st.ApplyCachePrefs()
+	return nil
 }
 
 // CacheInfo 返回缓存目录、占用与生效分块大小（设置页展示）。
@@ -102,6 +116,18 @@ func (s *Settings) PurgeCache() (appstate.CacheInfo, error) {
 // 档位同时决定「云端分卷尺寸」：超过它的文件在远端拆成多个对象，
 // 因此改档位只影响后续写入（已有分卷照旧可读）。
 func (s *Settings) SetTransfer(chunkIndex, concurrent int) error {
+	if chunkIndex < 0 {
+		chunkIndex = 0
+	}
+	if chunkIndex > 3 {
+		chunkIndex = 3
+	}
+	if concurrent < 1 {
+		concurrent = 1
+	}
+	if concurrent > 4 {
+		concurrent = 4
+	}
 	store := s.st.Store()
 	store.SetInt(settings.KeyChunkIndex, chunkIndex)
 	store.SetInt(settings.KeyConcurrent, concurrent)

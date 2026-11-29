@@ -64,6 +64,11 @@ type Server struct {
 	// quit 由 /api/app/quit 触发：前端 NavRail「退出」经此优雅关闭进程。
 	quit chan struct{}
 
+	// shutdownCh 在 Shutdown 时关闭，通知所有长连 SSE goroutine 立即退出，
+	// 避免 srv.Shutdown 每次都要等满 5 秒超时。
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+
 	addr string // 实际监听地址（端口冲突后可能与配置不同）
 	ln   net.Listener
 	srv  *http.Server
@@ -96,19 +101,20 @@ func New(log *slog.Logger, st *appstate.State, holder *bind.ContextHolder,
 	settings *bind.Settings, preview *bind.Preview, localfs *bind.LocalFS,
 	lan *bind.Lan, distFS fs.FS) *Server {
 	s := &Server{
-		log:      log,
-		st:       st,
-		holder:   holder,
-		vault:    vault,
-		files:    files,
-		transfer: transfer,
-		settings: settings,
-		preview:  preview,
-		localfs:  localfs,
-		lan:      lan,
-		distFS:   distFS,
-		clients:  make(map[chan event]struct{}),
-		quit:     make(chan struct{}),
+		log:        log,
+		st:         st,
+		holder:     holder,
+		vault:      vault,
+		files:      files,
+		transfer:   transfer,
+		settings:   settings,
+		preview:    preview,
+		localfs:    localfs,
+		lan:        lan,
+		distFS:     distFS,
+		clients:    make(map[chan event]struct{}),
+		quit:       make(chan struct{}),
+		shutdownCh: make(chan struct{}),
 	}
 	// 注入 Emit 收集器：appstate 事件 → SSE 广播
 	st.SetEmit(s.collect)
@@ -174,9 +180,10 @@ func (s *Server) Serve() error {
 // Addr 返回实际监听地址。
 func (s *Server) Addr() string { return s.addr }
 
-// Shutdown 停止 server（先停帧循环，再停 HTTP）。
+// Shutdown 停止 server（先停帧循环并踢断 SSE 长连，再停 HTTP）。
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopFrameLoop()
+	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 	return s.srv.Shutdown(ctx)
 }
 
@@ -349,8 +356,14 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 
 	// Files 域
 	mux.HandleFunc("/api/files/list", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
-		var req struct{ Remote string }
+		var req struct {
+			Remote string
+			Silent bool // 后台静默刷新：不续期自动锁空闲计时
+		}
 		json.Unmarshal(body, &req)
+		if req.Silent {
+			return s.files.ListSilent(req.Remote)
+		}
 		return s.files.List(req.Remote)
 	}))
 	mux.HandleFunc("/api/files/newfolder", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
@@ -574,6 +587,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	// 禁止 Nginx / 反向代理缓冲 SSE 事件流，保证状态帧与操作进度实时到达
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch := make(chan event, 64)
 	s.mu.Lock()
@@ -594,6 +609,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdownCh:
 			return
 		case ev := <-ch:
 			var dataBytes []byte
@@ -652,6 +669,8 @@ func (s *Server) registerStream(mux *http.ServeMux) {
 	// streamer 每请求取一次：连接建立/锁库/换连时 appstate 会整体替换
 	// 代理实例，缓存指针会拿到过期对象。
 	streamer := func(w http.ResponseWriter, r *http.Request) {
+		// 播放/预览/下载流式传输属于用户活跃访问：续期空闲自动锁，避免看视频中途被锁库
+		s.st.Activity()
 		proxy := s.st.StreamProxy()
 		if proxy == nil {
 			http.NotFound(w, r)

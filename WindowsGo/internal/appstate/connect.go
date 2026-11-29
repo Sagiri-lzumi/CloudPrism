@@ -2,6 +2,7 @@ package appstate
 
 import (
 	"context"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -158,9 +159,8 @@ func (s *State) applyConnection(conn *connState) error {
 		s.cfg.Log.Warn("流式代理启动失败", "err", err)
 	}
 
-	// 缩略图缓存：加密磁盘缓存与会话绑定，锁库时一并丢弃。
-	// 目录与分块缓存共用同一个可配置缓存根（<根>/thumbs）。
-	dir := s.thumbCacheDir()
+	// 缩略图缓存：按密库作用域隔离目录，防止多密库同名路径在 thumbs/ 下互相碰撞。
+	dir := s.thumbCacheDirFor(conn)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		s.cfg.Log.Warn("缩略图缓存目录不可用", "err", err)
 	}
@@ -172,7 +172,7 @@ func (s *State) applyConnection(conn *connState) error {
 
 	s.mu.Lock()
 	s.conn = conn
-	s.resumeCount = len(s.pendingRecords())
+	s.resumeCount = len(s.matchingPendingRecordsLocked(conn))
 	s.mu.Unlock()
 
 	// 自动锁按设置重启：applyConnection 只做装配，锁库 Lock() 会 stop 心跳，
@@ -226,8 +226,12 @@ func (s *State) LockVault() {
 	s.mu.Lock()
 	conn := s.conn
 	s.conn = nil
-	// 统计全量复位（作废在飞结果 + 清掉旧数字，切库不带上一库的占用）
+	// 统计全量复位（作废在飞结果 + 中断在飞遍历 + 清掉旧数字，切库不带上一库的占用）
 	s.statsSeq++
+	if s.statsCancel != nil {
+		s.statsCancel()
+		s.statsCancel = nil
+	}
 	s.statsRunning = false
 	s.statsDone = false
 	s.statsTotal = 0
@@ -249,13 +253,21 @@ func (s *State) LockVault() {
 		return
 	}
 
-	// 先持久化未完成任务（续传记录），再清空队列：
-	// 任务完成/失败回调只在运行期写记录，锁库打断的任务必须在此补拍。
-	s.persistPending()
+	// 先持久化未完成任务（续传记录），再回收所有未落为续传的暂存上传文件，最后清空队列：
+	// Queue.Clear() 不触发 OnTaskFinished，必须在此主动回收暂存明文防泄漏。
+	s.persistPendingFor(conn)
+	for _, t := range s.cfg.Queue.AllTasks() {
+		if t.Direction == transfer.DirUpload {
+			reapStagedUpload(t.LocalPath)
+		}
+	}
 	s.cfg.Queue.Clear()
 
 	if conn.proxy != nil {
 		_ = conn.proxy.Close()
+	}
+	if conn.cache != nil {
+		conn.cache.Close() // 清零内存中的缩略图派生密钥
 	}
 	if conn.mediaCache != nil {
 		// 落盘元信息后再丢弃：已下载的块在下次连接时继续可用
@@ -361,31 +373,71 @@ func (s *State) pendingRecords() []map[string]any {
 	return s.cfg.Store.JSONList(settings.KeyPendingTransfers)
 }
 
-// persistPending 把队列未完成任务快照写为续传记录（重启/锁库后续传用）。
-// 对照 app.py _sync_pending_records；仅路径与快照，无任何秘密。
-//
-// 持 s.mu 保证读-写原子：终态回调可能从多个 goroutine 并发进入（并发
-// 任务各自收尾，见 queue.finish），无锁时读队列-写存储会被交错，丢记录
-// 意味着用户下次连接看不到可续传任务。锁序 s.mu→queue.mu，与快照/锁库
-// 路径一致，无反向加锁。
+// vaultScopeKey 返回密库唯一归属标识（后端类型 + 地址 + 密库路径 + VaultID），
+// 用于隔离续传记录，防止切换密库后把 A 库的未完成任务误续传到 B 库。
+func vaultScopeKey(conn *connState) string {
+	if conn == nil || conn.meta == nil {
+		return ""
+	}
+	return conn.kind + "|" + conn.addr + "|" + conn.vaultPath + "|" + hex.EncodeToString(conn.meta.VaultID)
+}
+
+// matchingPendingRecordsLocked 筛选归属于 conn 的续传记录（兼容无 vault_scope 的旧记录）。
+func (s *State) matchingPendingRecordsLocked(conn *connState) []map[string]any {
+	all := s.pendingRecords()
+	if conn == nil {
+		return nil
+	}
+	scope := vaultScopeKey(conn)
+	out := make([]map[string]any, 0, len(all))
+	for _, rec := range all {
+		rs := strOf(rec["vault_scope"])
+		if rs == "" || rs == scope {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// persistPending 把当前连接队列中的未完成任务快照落盘为续传记录。
 func (s *State) persistPending() {
+	s.mu.Lock()
+	conn := s.conn
+	s.mu.Unlock()
+	s.persistPendingFor(conn)
+}
+
+// persistPendingFor 把队列未完成任务快照按归属密库落盘（锁库时 conn 已从 s.conn 摘出，
+// 故显式传 conn 以保留 vault_scope 归属并执行 Store.Sync 确保重启不丢）。
+func (s *State) persistPendingFor(conn *connState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	scope := vaultScopeKey(conn)
+	// 保留其他密库的续传记录，仅替换当前密库的未完成条目
 	var records []map[string]any
+	if scope != "" {
+		for _, rec := range s.pendingRecords() {
+			rs := strOf(rec["vault_scope"])
+			if rs != "" && rs != scope {
+				records = append(records, rec)
+			}
+		}
+	}
 	for _, t := range s.cfg.Queue.UnfinishedTasks() {
-		// 删除任务**不写续传记录**：删除是一次性动作，「恢复」它没有意义也
-		// 不安全（用户下次进来看见横幅写着「有 1 个任务未完成，可恢复」而点下去
-		// 是在删东西，语义完全出乎意料）。锁库打断的删除只留下一批已删/未删的
-		// 现状，用户重连后看列表即可，不需要「恢复」。
 		if transfer.IsDirDelete(t.Direction) {
 			continue
 		}
+		// 浏览器拖拽暂存文件在锁库时会被立刻清理，不能写进续传记录（否则重连必报文件不存在）
+		if t.Direction == transfer.DirUpload && isStagedUploadPath(t.LocalPath) {
+			continue
+		}
 		rec := map[string]any{
-			"local":     t.LocalPath,
-			"remote":    t.RemotePath,
-			"name":      t.DisplayName,
-			"direction": t.Direction,
+			"local":       t.LocalPath,
+			"remote":      t.RemotePath,
+			"name":        t.DisplayName,
+			"direction":   t.Direction,
+			"vault_scope": scope,
 		}
 		if t.ExpectedSize != nil {
 			rec["size"] = *t.ExpectedSize
@@ -396,16 +448,28 @@ func (s *State) persistPending() {
 		records = append(records, rec)
 	}
 	s.cfg.Store.SetJSONList(settings.KeyPendingTransfers, records)
+	_ = s.cfg.Store.Sync()
 }
 
-// ResumePending 把续传记录重建为任务重新入队（横幅按钮）。
+// ResumePending 把当前密库的续传记录重建为任务重新入队（横幅按钮）。
 // 对照 app.py _resume_pending_transfers。
 func (s *State) ResumePending() (int, error) {
 	conn, err := s.requireConn()
 	if err != nil {
 		return 0, err
 	}
-	records := s.pendingRecords()
+	scope := vaultScopeKey(conn)
+	all := s.pendingRecords()
+	var records []map[string]any
+	var others []map[string]any
+	for _, rec := range all {
+		rs := strOf(rec["vault_scope"])
+		if rs == "" || rs == scope {
+			records = append(records, rec)
+		} else {
+			others = append(others, rec)
+		}
+	}
 	if len(records) == 0 {
 		return 0, ErrNoResume
 	}
@@ -421,8 +485,6 @@ func (s *State) ResumePending() (int, error) {
 		if direction == "" {
 			direction = transfer.DirUpload
 		}
-		// 防御性跳过：删除任务从不写续传记录，这里再挡一次，防的是被手工
-		// 改过的 settings 或更早版本留下的记录把删除塞进「恢复上传」。
 		if transfer.IsDirDelete(direction) {
 			continue
 		}
@@ -450,21 +512,21 @@ func (s *State) ResumePending() (int, error) {
 		}
 		tasks = append(tasks, task)
 	}
-	// 无论是否全部有效都清空横幅：无效记录随本次重写清理
-	s.cfg.Store.SetJSONList(settings.KeyPendingTransfers, nil)
-	s.cfg.Store.Sync()
+	// 清空当前密库的旧记录，保留其他密库的续传记录
+	s.cfg.Store.SetJSONList(settings.KeyPendingTransfers, others)
+	_ = s.cfg.Store.Sync()
 
 	if len(tasks) > 0 {
-		s.enqueueTasks(conn, tasks)
+		_ = s.enqueueTasks(conn, tasks)
 	}
 	s.refreshResumeCount()
 	return len(tasks), nil
 }
 
-// refreshResumeCount 重算续传横幅计数（入队/清除后调用）。
+// refreshResumeCount 重算当前密库续传横幅计数（入队/清除后调用）。
 func (s *State) refreshResumeCount() {
 	s.mu.Lock()
-	s.resumeCount = len(s.pendingRecords())
+	s.resumeCount = len(s.matchingPendingRecordsLocked(s.conn))
 	s.mu.Unlock()
 }
 

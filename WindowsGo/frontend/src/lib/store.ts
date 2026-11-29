@@ -138,6 +138,8 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 const POLL_MS = 5000
 
 function pollTick() {
+  // 页面在后台隐藏时不轮询，避免无意义的云盘 API 空刷
+  if (typeof document !== 'undefined' && document.hidden) return
   if (!ui.snap?.connected) return
   if (ui.page !== 'files') return
   if (ui.snap.transferActive) return
@@ -466,7 +468,7 @@ export async function listDir(
     ui.multi = []
   }
   try {
-    const entries = await Files.List(remote)
+    const entries = await Files.List(remote, !!opts.silent)
     if (seq !== ui.seq) return null // 期间已切换目录
     if (opts.silent) {
       // 仅在条目集合变化时写回，保留当前 sel 避免闪烁

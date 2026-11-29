@@ -20,9 +20,18 @@ func NewFiles(st *appstate.State, ctx *ContextHolder) *Files {
 	return &Files{st: st, ctx: ctx}
 }
 
-// List 列目录；remote 为空串表示密库根。
+// List 列目录；remote 为空串表示密库根。用户主动浏览时续期自动锁空闲计时。
 func (f *Files) List(remote string) ([]appstate.FileEntry, error) {
 	f.st.Activity()
+	entries, err := f.st.ListDir(f.ctx.Context(), remote)
+	if err != nil {
+		return nil, Wrap(err)
+	}
+	return entries, nil
+}
+
+// ListSilent 后台静默刷新目录：不续期自动锁计时，防止页面定时刷新导致自动锁永远失效。
+func (f *Files) ListSilent(remote string) ([]appstate.FileEntry, error) {
 	entries, err := f.st.ListDir(f.ctx.Context(), remote)
 	if err != nil {
 		return nil, Wrap(err)

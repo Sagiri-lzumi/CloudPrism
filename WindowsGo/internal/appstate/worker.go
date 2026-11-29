@@ -29,11 +29,16 @@ import (
 // bindTaskCallbacks 装配队列终态回调（进程生命周期一次）。
 func (s *State) bindTaskCallbacks() {
 	q := s.cfg.Queue
-	q.OnTaskFinished = func(t *transfer.Task, _ bool) {
-		// 浏览器上传的暂存明文：任务终态才可回收（入队是异步的，handler
-		// 返回时任务还没读文件）。下载任务落盘的是用户文件，前缀判据不命中。
+	q.OnTaskFinished = func(t *transfer.Task, success bool) {
+		// 浏览器上传暂存明文回收策略：
+		//   - 成功或已取消：立即回收暂存文件；
+		//   - 失败（StateFailed）：暂留暂存文件以便用户在传输页点「重试」，
+		//     在「清空已完成 / 取消全部 / 锁库 / 下次启动」时统一兜底清理。
 		if t.Direction == transfer.DirUpload {
-			reapStagedUpload(t.LocalPath)
+			st := t.Snapshot().State
+			if success || st == transfer.StateCancelled {
+				reapStagedUpload(t.LocalPath)
+			}
 		}
 		s.persistPending() // 终态即落续传记录（锁库打断由 Lock 补拍）
 		s.refreshResumeCount()
@@ -300,20 +305,14 @@ func splitRelTail(rel string) (parent, base string) {
 	return "", rel
 }
 
-// listChildDirs 列出 parentRemote（已拼 vaultPath 的远端路径）下的子目录，
-// 返回「解密后的展示名 → 实际密文名」。
+// listChildDirs 列出 parentRemote（密库内相对路径，不含 vaultPath）下的子目录，
+// 返回「解密后的展示名 → 实际密文目录名」。
 //
-// 存在的意义只有一个：历史密库里同一逻辑目录可能存有**多个**密文名
-// （v1.01 及更早用随机 nonce 加密目录名，上传一次就多裂一个），
-// 上传前先查一遍，命中就复用，避免继续裂下去。重复同名时取先列到的那个
-// —— 无法从名字判断哪个是有内容的，多出来的空目录需要用户自行清理。
-//
-// 列不出（目录不存在 / 后端故障）时返回空表：调用方退回确定性密文名自建，
-// 不让一次列目录失败把整次上传打掉。
-func (s *State) listChildDirs(ctx context.Context, conn *connState, parentRemote string) map[string]string {
+// 注意：s.ListDir 内部会自动拼 conn.vaultPath，此处严禁再次拼 vaultPath，
+// 否则子目录密库会列出 vaultPath/vaultPath/... 导致历史目录复用失效。
+func (s *State) listChildDirs(ctx context.Context, _ *connState, parentRemote string) map[string]string {
 	out := map[string]string{}
-	full := joinRemote(conn.vaultPath, parentRemote)
-	entries, err := s.ListDir(ctx, full)
+	entries, err := s.ListDir(ctx, parentRemote)
 	if err != nil {
 		return out
 	}
@@ -324,18 +323,40 @@ func (s *State) listChildDirs(ctx context.Context, conn *connState, parentRemote
 		if _, dup := out[e.Display]; dup {
 			continue
 		}
-		out[e.Display] = strings.TrimPrefix(strings.TrimPrefix(e.Remote, full), "/")
+		out[e.Display] = e.Name
 	}
 	return out
 }
 
 // DownloadFiles 下载远端条目（文件或目录；目录递归展开，本地保留明文
-// 目录结构）到本地目录。重名文件自动序号化。目录在本端逐层预建，
-// 任务入队后由队列执行解密落盘。
+// 目录结构）到本地目录。重名文件自动序号化且同批预占位防并发互盖，
+// 文件名/目录名经清洗防目录穿越。
 func (s *State) DownloadFiles(ctx context.Context, entries []FileEntry, localDir string) error {
 	conn, err := s.requireConn()
 	if err != nil {
 		return err
+	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		return err
+	}
+
+	reserved := map[string]struct{}{}
+	reserveUnique := func(basePath string) string {
+		cand := basePath
+		ext := filepath.Ext(basePath)
+		stem := strings.TrimSuffix(basePath, ext)
+		for n := 1; n < 10000; n++ {
+			low := strings.ToLower(cand)
+			_, taken := reserved[low]
+			_, statErr := os.Stat(cand)
+			if !taken && os.IsNotExist(statErr) {
+				reserved[low] = struct{}{}
+				return cand
+			}
+			cand = fmt.Sprintf("%s (%d)%s", stem, n, ext)
+		}
+		reserved[strings.ToLower(cand)] = struct{}{}
+		return cand
 	}
 
 	var (
@@ -343,36 +364,37 @@ func (s *State) DownloadFiles(ctx context.Context, entries []FileEntry, localDir
 		walk  func(fe FileEntry, destDir string) error
 	)
 	walk = func(fe FileEntry, destDir string) error {
+		safeName := sanitizeLocalSegment(fe.Display)
 		if fe.IsDir {
-			// 递归展开：目录名解密后作为本地目录名（可读的目录结构）
+			// 递归展开：目录名解密清洗后作为本地子目录名，先建目录防写盘报父目录不存在
+			subDir := filepath.Join(destDir, safeName)
+			if err := os.MkdirAll(subDir, 0o755); err != nil {
+				return err
+			}
 			sub, lErr := s.ListDir(ctx, fe.Remote)
 			if lErr != nil {
 				return lErr
 			}
 			for _, child := range sub {
-				if wErr := walk(child, filepath.Join(destDir, fe.Display)); wErr != nil {
+				if wErr := walk(child, subDir); wErr != nil {
 					return wErr
 				}
 			}
 			return nil
 		}
-		dest := filepath.Join(destDir, fe.Display)
-		if _, sErr := os.Stat(dest); sErr == nil {
-			dest = uniqueLocalPath(dest) // 本端已存在同名 → 序号化
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			return err
 		}
+		dest := reserveUnique(filepath.Join(destDir, safeName))
 		t := transfer.NewTask(dest, joinRemote(conn.vaultPath, trimSlash(fe.Remote)), transfer.DirDownload)
-		t.DisplayName = fe.Display
+		t.DisplayName = safeName
 		tasks = append(tasks, t)
 		return nil
 	}
 	for _, fe := range entries {
-		// 目录逐层预建，保证任务启动前父目录存在
 		if wErr := walk(fe, localDir); wErr != nil {
 			return wErr
 		}
-	}
-	if err := os.MkdirAll(localDir, 0o755); err != nil {
-		return err
 	}
 	return s.enqueueTasks(conn, tasks)
 }
@@ -420,8 +442,15 @@ func (s *State) CancelAll() {
 	s.refreshResumeCount()
 }
 
-// ClearFinished 清空终态任务（done/failed/cancelled）的记录。
+// ClearFinished 清空终态任务（done/failed/cancelled）的记录，并回收失败上传留存的暂存文件。
 func (s *State) ClearFinished() {
+	for _, t := range s.cfg.Queue.AllTasks() {
+		snap := t.Snapshot()
+		if snap.Direction == transfer.DirUpload &&
+			(snap.State == transfer.StateDone || snap.State == transfer.StateFailed || snap.State == transfer.StateCancelled) {
+			reapStagedUpload(snap.LocalPath)
+		}
+	}
 	s.cfg.Queue.RemoveFinished()
 	s.persistPending()
 	s.refreshResumeCount()

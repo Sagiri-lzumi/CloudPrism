@@ -70,6 +70,25 @@ func isStagedUploadPath(local string) bool {
 	return false
 }
 
+// CleanStaleTempFiles 启动时清扫 data/tmp/ 下历史崩溃残留的暂存上传目录与
+// 未收尾临时加密文件（单实例互斥体已确保此刻没有同目录的其他进程在用它们）。
+func CleanStaleTempFiles(tmpDir string) {
+	if tmpDir == "" {
+		return
+	}
+	ents, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range ents {
+		name := ent.Name()
+		if strings.HasPrefix(name, StagedUploadDirPrefix) ||
+			strings.HasPrefix(name, "cloudprism-") {
+			_ = os.RemoveAll(filepath.Join(tmpDir, name))
+		}
+	}
+}
+
 // isDirEmpty 判断目录是否为空（不存在也视为"空"，便于回收流程继续向上）。
 func isDirEmpty(dir string) bool {
 	f, err := os.Open(dir)

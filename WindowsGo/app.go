@@ -63,6 +63,10 @@ func (dpapiProtector) Scheme() string                     { return "DPAPI" }
 // 任何 HTTP 请求执行本函数）。
 func NewApp() *App {
 	paths.EnsureDataDir()
+	// 单实例互斥体已确保此刻没有同 data/ 进程在运行：清扫上次异常退出遗留的暂存文件
+	if tmpDir, ok := paths.TempDir(false); ok {
+		appstate.CleanStaleTempFiles(tmpDir)
+	}
 
 	logger, closeLog := loggingx.New(paths.DataDir())
 

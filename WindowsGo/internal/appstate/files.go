@@ -319,6 +319,28 @@ func parentRemote(remote string) string {
 	return ""
 }
 
+// sanitizeLocalSegment 清洗解密后的单个文件名或目录名段，防止恶意密文名包含
+// ".."、路径分隔符、控制字符或 Windows 保留字符导致落盘路径穿越出目标目录。
+func sanitizeLocalSegment(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			b.WriteByte('_')
+		case r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimSpace(strings.TrimRight(b.String(), ". "))
+	if out == "" || out == "." || out == ".." {
+		return "unnamed"
+	}
+	return out
+}
+
 // ExportRemote 解密导出到本地目录（替代 Python drag-out；文件保留展示名，
 // 已存在时自动追加序号）。返回落盘路径。目录入口由绑定层对话框选择。
 func (s *State) ExportRemote(ctx context.Context, remote, localDir string) (string, error) {
@@ -326,9 +348,12 @@ func (s *State) ExportRemote(ctx context.Context, remote, localDir string) (stri
 	if err != nil {
 		return "", err
 	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		return "", err
+	}
 	name := filepath.Base(remote)
 	name = strings.TrimSuffix(name, protocol.FileExtension)
-	display := s.decryptName(conn, name)
+	display := sanitizeLocalSegment(s.decryptName(conn, name))
 	dest := uniqueLocalPath(filepath.Join(localDir, display))
 	opts := s.cfg.Queue.Options()
 	dec := &pipeline.Decryptor{Sess: conn.sess, Backend: conn.backend, Workers: opts.MaxWorkers}

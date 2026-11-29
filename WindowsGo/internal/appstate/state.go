@@ -95,7 +95,7 @@ type State struct {
 	// 续传横幅：连接时由 pending 记录探测，>0 表示可提供续传入口。
 	resumeCount int
 
-	// 云端占用统计（stats.go）：seq 竞态防护，最新一轮结果才回填。
+	// 云端占用统计（stats.go）：seq 竞态防护，最新一轮结果才回填；statsCancel 随锁库立即中止遍历。
 	statsSeq      int64
 	statsRunning  bool
 	statsDone     bool // 最新一轮是否已产出结果
@@ -103,6 +103,7 @@ type State struct {
 	statsFiles    int64
 	statsFailed   bool
 	statsFinished time.Time
+	statsCancel   context.CancelFunc
 
 	// 同步批次状态（sync.go）。
 	syncRun    syncState

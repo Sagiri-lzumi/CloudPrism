@@ -107,6 +107,31 @@ func (c *Cache) Remove(remotePath string) {
 	_ = os.Remove(filepath.Join(c.dir, key+cacheExt))
 }
 
+// Clear 清空内存 LRU 与磁盘上的全部缩略图缓存文件（设置页「清空缓存」调用）。
+func (c *Cache) Clear() {
+	c.mu.Lock()
+	c.mem = make(map[string][]byte, defaultMaxMem)
+	c.order = c.order[:0]
+	dir := c.dir
+	c.mu.Unlock()
+
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// Close 锁库/切换密库时调用：原地清零内存中缓存的缩略图派生密钥并释放 LRU。
+func (c *Cache) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.key != nil {
+		clear(c.key)
+		c.key = nil
+	}
+	c.mem = make(map[string][]byte)
+	c.order = nil
+}
+
 // ---------------------------------------------------------------------------
 // 内部实现
 // ---------------------------------------------------------------------------

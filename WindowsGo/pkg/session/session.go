@@ -49,19 +49,40 @@ func (s *Session) MasterPassword() string {
 	return string(s.pw)
 }
 
+// maxKeyCache 派生密钥缓存容量上限，防止长期挂机浏览海量不同盐文件导致内存无界增长。
+const maxKeyCache = 1024
+
 // DeriveKey 按 salt 派生 32 字节密钥并缓存；同一 salt 只派生一次。
-// 会话已关闭时返回 ErrClosed。
+// PBKDF2（20 万轮）在锁外执行，避免阻塞并发文件的缓存命中与其他盐的并行派生；
+// 派生完成后二次检查会话未关闭才写入缓存，防止锁库后回写残留密钥。
 func (s *Session) DeriveKey(salt []byte) ([protocol.KeyLen]byte, error) {
+	key := string(salt)
+
+	s.mu.Lock()
+	if s.pw == nil {
+		s.mu.Unlock()
+		return [protocol.KeyLen]byte{}, ErrClosed
+	}
+	if k, ok := s.keyCache[key]; ok {
+		s.mu.Unlock()
+		return k, nil
+	}
+	pwCopy := make([]byte, len(s.pw))
+	copy(pwCopy, s.pw)
+	s.mu.Unlock()
+
+	defer zeroize(pwCopy)
+	k := cryptox.DeriveKey(string(pwCopy), salt)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pw == nil {
+		zeroize(k[:])
 		return [protocol.KeyLen]byte{}, ErrClosed
 	}
-	key := string(salt)
-	if k, ok := s.keyCache[key]; ok {
-		return k, nil
+	if len(s.keyCache) >= maxKeyCache {
+		zeroCache(s.keyCache)
 	}
-	k := cryptox.DeriveKey(string(s.pw), salt)
 	s.keyCache[key] = k
 	return k, nil
 }

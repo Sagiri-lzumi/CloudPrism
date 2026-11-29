@@ -110,6 +110,7 @@ type entry struct {
 
 	lastFlush time.Time // 上次元信息落盘时间
 	dirty     bool      // 元信息有待落盘
+	removed   bool      // 已被 removeLocked 摘除（entry.mu 保护），防并发 Put 复活已删文件
 }
 
 // touch 记录最近访问时间（调用方须持 entry.mu）。
@@ -344,35 +345,69 @@ func (s *Store) Put(remote, display string, cipherSize, start int64, data []byte
 	if len(data) == 0 || start < 0 {
 		return
 	}
-	e, err := s.ensureEntry(remote, display, cipherSize)
+	// acquireEntry 在持有 s.mu 时递增 e.busy，杜绝 ensureEntry 解锁后、
+	// busy.Add(1) 前被 Purge/Invalidate 删除再写回复活文件的竞态。
+	e, err := s.acquireEntry(remote, display, cipherSize)
 	if err != nil {
-		s.warn("建立缓存条目失败", err, remote)
+		if err != errSkipCacheOverLimit {
+			s.warn("建立缓存条目失败", err, remote)
+		}
 		return
 	}
-
-	e.busy.Add(1)
 	defer e.busy.Add(-1)
 
-	s.writeChunks(e, start, data)
+	added := s.writeChunks(e, start, data)
 
-	s.mu.Lock()
-	s.total += int64(len(data))
-	s.mu.Unlock()
+	if added > 0 {
+		s.mu.Lock()
+		s.total += added
+		s.mu.Unlock()
+	}
 	s.enforceLimit(e.remote)
 }
 
+// errSkipCacheOverLimit 表示活跃条目自身已超容量上限，跳过继续写盘（非异常）。
+var errSkipCacheOverLimit = fmt.Errorf("cache: 单条目已达上限")
+
+// SetLimits 运行期热更新分块大小与容量上限（MB），并立即按新上限裁剪。
+func (s *Store) SetLimits(chunkMB, limitMB int) {
+	if chunkMB < MinChunkMB {
+		chunkMB = DefaultChunkMB
+	}
+	if chunkMB > MaxChunkMB {
+		chunkMB = MaxChunkMB
+	}
+	s.mu.Lock()
+	s.chunkSize = int64(chunkMB) << 20
+	if limitMB <= 0 {
+		s.limit = 0
+	} else {
+		s.limit = int64(limitMB) << 20
+	}
+	s.mu.Unlock()
+	s.enforceLimit("")
+}
+
 // writeChunks 在 entry.mu 保护下把片段写进所属块并落盘元信息。
+// 返回本次**净新增**的覆盖字节数，避免重复写入同一区间虚增 s.total。
 //
 // 只碰条目自己的状态，不取 Store.mu（锁序见 Put）。
-func (s *Store) writeChunks(e *entry, start int64, data []byte) {
+func (s *Store) writeChunks(e *entry, start int64, data []byte) int64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.removed {
+		return 0 // 条目已被 Purge/Invalidate 摘除，放弃写入避免复活磁盘文件
+	}
 
+	var added int64
 	end := start + int64(len(data)) - 1
 	for _, idx := range e.chunkIndexes(start, end) {
 		chunk := e.meta.Chunks[strconv.Itoa(idx)]
 		if chunk == nil {
 			continue
+		}
+		if chunk.Done {
+			continue // 已转正块无需重复落盘或重复记账
 		}
 		base := int64(idx) * e.meta.ChunkSize
 		from, to := max64(start, base), min64(end, base+chunk.Len-1)
@@ -384,10 +419,12 @@ func (s *Store) writeChunks(e *entry, start int64, data []byte) {
 			s.warn("写入缓存块失败", nil, e.remote)
 			continue
 		}
-		if chunk.Done {
-			continue
-		}
+		before := coveredBytes(chunk.Cov)
 		chunk.Cov = mergeInterval(chunk.Cov, interval{Start: relFrom, End: to - base + 1})
+		after := coveredBytes(chunk.Cov)
+		if after > before {
+			added += after - before
+		}
 		if covers(chunk.Cov, 0, chunk.Len) {
 			// 整块补齐：去掉 .part 后缀转正，元信息不再需要覆盖区间
 			if promote(s.finalPath(e, chunk)) {
@@ -400,11 +437,23 @@ func (s *Store) writeChunks(e *entry, start int64, data []byte) {
 	if err := s.flushMeta(e, false); err != nil {
 		s.warn("写元信息失败", err, e.remote)
 	}
+	return added
 }
 
-// ensureEntry 取出或建立条目；分块大小/文件大小变更导致旧条目不可用时
-// 丢弃重建（旧布局与新设置不兼容）。
-func (s *Store) ensureEntry(remote, display string, cipherSize int64) (*entry, error) {
+// coveredBytes 统计有序不重叠区间列表的总覆盖字节数。
+func coveredBytes(list []interval) int64 {
+	var sum int64
+	for _, iv := range list {
+		if iv.End > iv.Start {
+			sum += iv.End - iv.Start
+		}
+	}
+	return sum
+}
+
+// acquireEntry 取出或建立条目并在锁内递增 busy 计数。
+// 若单部活跃大文件自身已超过总上限 limit，直接跳过继续写盘防止把小磁盘写爆。
+func (s *Store) acquireEntry(remote, display string, cipherSize int64) (*entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -412,6 +461,11 @@ func (s *Store) ensureEntry(remote, display string, cipherSize int64) (*entry, e
 	}
 	if e, ok := s.entries[remote]; ok {
 		if e.meta.CipherSize == cipherSize && e.meta.ChunkSize == s.chunkSize {
+			// 仅剩当前条目且其自身已超限：不再继续写新块（仍可正常读取已有块）
+			if s.limit > 0 && len(s.entries) == 1 && s.total >= s.limit {
+				return nil, errSkipCacheOverLimit
+			}
+			e.busy.Add(1)
 			return e, nil
 		}
 		s.removeLocked(e) // 布局失效：清掉旧块与旧元信息
@@ -440,6 +494,7 @@ func (s *Store) ensureEntry(remote, display string, cipherSize int64) (*entry, e
 	}
 	s.entries[remote] = e
 	s.total += s.measure(remote, meta)
+	e.busy.Add(1)
 	return e, nil
 }
 
@@ -571,6 +626,7 @@ func (s *Store) enforceLimit(keep string) {
 func (s *Store) removeLocked(e *entry) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.removed = true
 
 	// 先按真实占用扣账，再删文件（删完就量不到了）
 	s.total -= s.measure(e.remote, e.meta)

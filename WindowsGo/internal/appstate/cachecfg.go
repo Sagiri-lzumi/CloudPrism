@@ -81,6 +81,31 @@ func (s *State) openMediaCache(conn *connState) *cache.Store {
 	return cc
 }
 
+// thumbCacheDirFor 返回指定密库作用域隔离的缩略图缓存目录（<缓存根>/thumbs/<scope>），
+// 防止多个密库下相同远端相对路径（如 /1.jpg）在公共 thumbs/ 目录中互相覆盖碰撞。
+func (s *State) thumbCacheDirFor(conn *connState) string {
+	base := s.thumbCacheDir()
+	if conn == nil || conn.meta == nil {
+		return base
+	}
+	scope := cache.BuildScope(vaultDisplayName(conn.meta),
+		conn.kind, conn.addr, conn.vaultPath, hex.EncodeToString(conn.meta.VaultID))
+	return filepath.Join(base, scope)
+}
+
+// ApplyCachePrefs 热更新当前连接的媒体分块缓存上限与分块大小，无需重连密库。
+func (s *State) ApplyCachePrefs() {
+	s.mu.RLock()
+	conn := s.conn
+	s.mu.RUnlock()
+	if conn == nil || conn.mediaCache == nil {
+		return
+	}
+	chunkMB := s.cfg.Store.Int(settings.KeyCacheChunkMB, cache.DefaultChunkMB)
+	limitMB := s.cfg.Store.Int(settings.KeyCacheLimitMB, 512)
+	conn.mediaCache.SetLimits(chunkMB, limitMB)
+}
+
 // thumbCacheDir 返回缩略图加密缓存目录（<缓存根>/thumbs）。
 //
 // 与分块缓存共用同一个可配置根目录：设置页只需要一个「缓存目录」，
@@ -153,6 +178,9 @@ func (s *State) PurgeCache() error {
 	if err == nil && conn.mediaCache != nil {
 		if err := conn.mediaCache.Purge(); err != nil {
 			return err
+		}
+		if conn.cache != nil {
+			conn.cache.Clear() // 同步清空内存 LRU 与当前密库磁盘缩略图
 		}
 		_ = os.RemoveAll(s.thumbCacheDir())
 		return nil

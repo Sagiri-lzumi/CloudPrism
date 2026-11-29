@@ -139,9 +139,18 @@ func (d *Decryptor) DownloadAndDecrypt(ctx context.Context, remote, local string
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	if totalPlain == 0 {
+		closed = true
+		if cerr := f.Close(); cerr != nil {
+			return cerr
+		}
 		report(1.0)
 		return nil
 	}
@@ -158,7 +167,11 @@ func (d *Decryptor) DownloadAndDecrypt(ctx context.Context, remote, local string
 	if workers < 1 || totalPlain < minParallelSize {
 		workers = 1
 	}
-	return decryptShards(ctx, d.Backend, remote, f, ctr, int64(header.HeaderLength), totalPlain, workers, report)
+	if err := decryptShards(ctx, d.Backend, remote, f, ctr, int64(header.HeaderLength), totalPlain, workers, report); err != nil {
+		return err
+	}
+	closed = true
+	return f.Close()
 }
 
 // decryptShards 分片下载解密主循环：workers 个 goroutine 消费分片任务。
@@ -228,7 +241,11 @@ func decryptOneShard(ctx context.Context, b storage.Backend, remote string, dst 
 		return err
 	}
 	buf := cryptox.GetLarge()
-	defer cryptox.PutLarge(buf)
+	// 归还缓冲池前清零明文，防止解密后的明文片段残留在复用池内存中
+	defer func() {
+		clear(*buf)
+		cryptox.PutLarge(buf)
+	}()
 	ctStart := hl + s.Offset
 	ctEnd := ctStart + s.Length - 1 // Range 含两端
 	n, err := storage.ReadRangeInto(ctx, b, remote, ctStart, ctEnd, *buf)
