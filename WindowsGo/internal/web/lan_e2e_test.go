@@ -262,4 +262,7 @@ func TestLanE2EStatusEndpoint(t *testing.T) {
 	if !strings.Contains(string(body), lanIP) {
 		t.Errorf("/api/lan/status 返回体应包含本机局域网地址 %s，got %s", lanIP, body)
 	}
+	if strings.Contains(string(body), token) {
+		t.Errorf("远端 /api/lan/status 不得回传明文 token，got %s", body)
+	}
 }

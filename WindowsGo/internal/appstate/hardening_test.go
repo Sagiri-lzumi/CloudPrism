@@ -8,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/protocol"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/session"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/settings"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/storage"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/transfer"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/vault"
 )
 
 // TestLockedQueueOpsPreserveAllPendingTransfers 回归防线：未连接/锁库状态下调用
@@ -80,6 +82,9 @@ func TestCleanSubPathAndReservedVaultEntry(t *testing.T) {
 	if !isReservedVaultEntry(protocol.VaultMarkerName) || !isReservedVaultEntry("sub/"+protocol.SyncIndexName) {
 		t.Fatal("系统元数据文件必须被识别为受保护条目")
 	}
+	if !isReservedVaultEntry(".CLOUDPRISM_VAULT") || !isReservedVaultEntry("sub/.CloudPrism_Index") {
+		t.Fatal("大小写变体的系统元数据文件也必须被识别为受保护条目")
+	}
 	if isReservedVaultEntry("normal.cpenc") {
 		t.Fatal("普通文件不应误判为系统元数据")
 	}
@@ -132,5 +137,137 @@ func TestTransferActiveClearsOnFailedTask(t *testing.T) {
 	done, total := q.Aggregate()
 	if total != 0 || done != 0 {
 		t.Fatalf("仅剩失败任务时聚合字节应为 (0,0)，实得 (%d,%d)", done, total)
+	}
+}
+
+// TestSwitchVaultOldInFlightTaskDoesNotWipeTargetPending 高危回归防线：
+// 切库 A → B 时，A 的在飞任务在队列 Clear() + Bind(B) 之后延迟退出取消路径，
+// 队列代次守卫必须阻止该旧任务触发 OnTaskFinished，绝不能把 B 库已有的续传记录清空。
+func TestSwitchVaultOldInFlightTaskDoesNotWipeTargetPending(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDPRISM_DATA_DIR", filepath.Join(dir, "data"))
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultADir := t.TempDir()
+	vaultBDir := t.TempDir()
+	bA, err := storage.NewLocal(vaultADir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bB, err := storage.NewLocal(vaultBDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaA, err := vault.NewManager(bA).Create(context.Background(), "pw-a", false, "VaultA", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaB, err := vault.NewManager(bB).Create(context.Background(), "pw-b", false, "VaultB", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	q := transfer.New()
+	st := New(Config{
+		Store: store,
+		Queue: q,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	connA := &connState{
+		sess: session.New("pw-a"), backend: bA, meta: metaA,
+		label: "本地文件夹", addr: vaultADir, kind: "local", connected: time.Now(),
+	}
+	if err := st.applyConnection(connA, st.currentLockSeq(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 预先写入归属于 B 库的续传记录，验证切库过程中不被 A 库的延迟取消回调抹掉
+	connB := &connState{
+		sess: session.New("pw-b"), backend: bB, meta: metaB,
+		label: "本地文件夹", addr: vaultBDir, kind: "local", connected: time.Now(),
+	}
+	scopeB := vaultScopeKey(connB)
+	pendingB := filepath.Join(dir, "pending-b.bin")
+	mustWriteFile(t, pendingB, "keep-me")
+	store.SetJSONList(settings.KeyPendingTransfers, []map[string]any{
+		{"local": pendingB, "remote": "b.cpenc", "direction": transfer.DirUpload, "vault_scope": scopeB},
+	})
+	_ = store.Sync()
+
+	// 在 A 库启动一个慢退出的在飞任务：收到 ctx.Done() 后刻意等待 release 再返回，
+	// 复现「切库已完成 Bind(B) 后旧任务的 runOne 才收尾」的真实竞态时序。
+	started := make(chan struct{})
+	release := make(chan struct{})
+	exited := make(chan struct{})
+	q.SetRunner(func(ctx context.Context, task *transfer.Task, report func(float64)) error {
+		close(started)
+		<-ctx.Done()
+		<-release
+		close(exited)
+		return ctx.Err()
+	})
+	srcA := filepath.Join(dir, "a.bin")
+	mustWriteFile(t, srcA, "payload-a")
+	q.Enqueue([]*transfer.Task{transfer.NewTask(srcA, "a.cpenc", transfer.DirUpload)})
+	<-started
+
+	// 切库 A → B（内部先锁 A、Clear 取消 A 任务，再 Bind(B) 并设置 s.conn = connB）
+	if err := st.applyConnection(connB, st.currentLockSeq(), connA); err != nil {
+		t.Fatal(err)
+	}
+	// 放行 A 的旧任务收尾，等待其彻底退出
+	close(release)
+	<-exited
+	time.Sleep(50 * time.Millisecond)
+
+	// 断言 B 库的续传记录完好无损
+	got := store.JSONList(settings.KeyPendingTransfers)
+	foundB := false
+	for _, rec := range got {
+		if strOf(rec["vault_scope"]) == scopeB && strOf(rec["remote"]) == "b.cpenc" {
+			foundB = true
+		}
+	}
+	if !foundB {
+		t.Fatalf("旧库在飞任务延迟取消回调绝不得清空目标库 B 的续传记录，当前落盘: %+v", got)
+	}
+	st.LockVault()
+}
+
+// TestApplyConnectionRejectsStaleLockSeq 验证 PBKDF2 派生期间若触发 LockVault，
+// 过期解锁不得在锁库后把连接重新装回。
+func TestApplyConnectionRejectsStaleLockSeq(t *testing.T) {
+	dir := t.TempDir()
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := New(Config{
+		Store: store,
+		Queue: transfer.New(),
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	seqBefore := st.currentLockSeq()
+	st.LockVault() // 模拟解锁期间并发锁库
+
+	b, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := session.New("pw")
+	defer sess.Close()
+	conn := &connState{
+		sess: sess, backend: b,
+		meta: &cryptox.VaultMetadata{Salt: make([]byte, protocol.SaltLen), VaultID: make([]byte, 16)},
+		kind: "local", addr: dir,
+	}
+	if err := st.applyConnection(conn, seqBefore, nil); err != ErrLocked {
+		t.Fatalf("锁库后的过期 applyConnection 应返回 ErrLocked，实得 %v", err)
+	}
+	if st.Connected() {
+		t.Fatal("锁库后绝不能重新进入已连接态")
 	}
 }

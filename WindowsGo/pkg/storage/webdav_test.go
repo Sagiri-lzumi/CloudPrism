@@ -465,6 +465,41 @@ func TestWebDAVGetSizeAndExists(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("exists 错误码区分 404/410 与 401/403/500", func(t *testing.T) {
+		for _, tc := range []struct {
+			code    int
+			wantErr bool
+		}{
+			{http.StatusNotFound, false},
+			{http.StatusGone, false},
+			{http.StatusUnauthorized, true},
+			{http.StatusForbidden, true},
+			{http.StatusInternalServerError, true},
+			{http.StatusServiceUnavailable, true},
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.code)
+			}))
+			wb, err := NewWebDAV(srv.URL, "", "")
+			if err != nil {
+				srv.Close()
+				t.Fatal(err)
+			}
+			exists, err := wb.Exists(ctx, ".cloudprism_vault")
+			srv.Close()
+			if exists {
+				t.Errorf("HTTP %d 时 Exists 应为 false", tc.code)
+			}
+			if tc.wantErr {
+				if !errors.Is(err, ErrBackend) {
+					t.Errorf("HTTP %d 时 Exists 应返回 ErrBackend，实得 %v", tc.code, err)
+				}
+			} else if err != nil {
+				t.Errorf("HTTP %d 时 Exists 应返回 (false, nil)，实得 err=%v", tc.code, err)
+			}
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

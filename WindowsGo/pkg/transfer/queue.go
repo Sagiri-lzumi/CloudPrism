@@ -187,7 +187,8 @@ type Queue struct {
 	cancelAll context.CancelFunc
 	tasks     []*Task
 	running   map[*Task]context.CancelFunc
-	draining  bool // Clear 后置位：运行中任务终态不再回调
+	gen       uint64 // 连接/清场代际号：Clear 与 Bind 递增，屏蔽旧连接在飞 worker 回调穿透新连接
+	draining  bool   // Clear 后置位：运行中任务终态不再回调
 	pumping   bool
 	notify    chan struct{}
 }
@@ -216,6 +217,7 @@ func (q *Queue) Bind(session *session.Session, backend storage.Backend, kdfSalt 
 	q.Session = session
 	q.Backend = backend
 	q.KDFSalt = kdfSalt
+	q.gen++
 	q.draining = false
 	q.mu.Unlock()
 	q.kick()
@@ -348,6 +350,7 @@ func (q *Queue) CancelAll() {
 // QObject 析构时序问题。
 func (q *Queue) Clear() {
 	q.mu.Lock()
+	q.gen++
 	q.draining = true
 	cancels := make([]context.CancelFunc, 0, len(q.running))
 	for _, c := range q.running {
@@ -510,11 +513,12 @@ func (q *Queue) pumpOnce() bool {
 			break
 		}
 		ctx, cancel := context.WithCancel(q.rootCtx)
+		gen := q.gen
 		q.running[t] = cancel
 		t.lock()
 		t.State = StateRunning
 		t.unlock()
-		go q.runOne(ctx, t)
+		go q.runOne(ctx, t, gen)
 	}
 	return len(q.running) > 0 || q.hasWaitingLocked()
 }
@@ -532,34 +536,52 @@ func (q *Queue) hasWaitingLocked() bool {
 }
 
 // runOne 执行单个任务并落地终态（成功/失败/重试/取消）。
-func (q *Queue) runOne(ctx context.Context, task *Task) {
+// 携带启动时的代际号 gen：若期间发生 Clear/Bind 切库，陈旧 worker 的一切状态写回与回调
+// 均被静默忽略，彻底杜绝旧连接任务取消回调穿透到新密库并清空新库续传记录。
+func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
 	// 启动前准备：统计总字节 + 脏续传校验；失败直接置 failed（不重试，
 	// 与 Python _start_task 的 prepare 异常路径一致）
 	if err := q.prepare(ctx, task); err != nil {
-		q.finish(task, false, err.Error())
+		q.finish(task, gen, false, err.Error())
 		return
 	}
 
-	report := func(p float64) { q.report(task, p) }
+	report := func(p float64) {
+		q.mu.Lock()
+		stale := q.gen != gen
+		q.mu.Unlock()
+		if stale {
+			return
+		}
+		q.report(task, p)
+	}
 	// 锁内取执行器快照再锁外调用：SetRunner 可在连接切换时并发替换，
 	// 直接锁外读 q.runner 会与其构成数据竞争（-race 必报）。
 	q.mu.Lock()
+	if q.gen != gen {
+		q.mu.Unlock()
+		return
+	}
 	runner := q.runner
 	q.mu.Unlock()
 	if runner == nil {
 		// 防御分支：pumpOnce 启动时已判 bound，此处 nil 只可能是启动后
 		// 被 Clear/SetRunner(nil) 介入 —— 按无法启动收尾，不重试。
-		q.finish(task, false, "队列未绑定执行器")
+		q.finish(task, gen, false, "队列未绑定执行器")
 		return
 	}
 	err := runner(ctx, task, report)
 
 	switch {
 	case err == nil:
-		q.finish(task, true, "")
+		q.finish(task, gen, true, "")
 	case ctx.Err() != nil:
-		// 取消（CancelAll/根 ctx 中断）：任务置 cancelled
+		// 取消（CancelAll/根 ctx 中断）：仅当代际号仍匹配时才写终态并发回调
 		q.mu.Lock()
+		if q.gen != gen {
+			q.mu.Unlock()
+			return
+		}
 		delete(q.running, task)
 		q.mu.Unlock()
 		task.lock()
@@ -570,13 +592,17 @@ func (q *Queue) runOne(ctx context.Context, task *Task) {
 		q.emitAggregate()
 		q.kick()
 	default:
-		q.finish(task, false, err.Error())
+		q.finish(task, gen, false, err.Error())
 	}
 }
 
 // finish 统一收尾：成功 → done；失败 → 自动重试 1 次或 failed。
-func (q *Queue) finish(task *Task, success bool, errMsg string) {
+func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string) {
 	q.mu.Lock()
+	if q.gen != gen {
+		q.mu.Unlock()
+		return
+	}
 	delete(q.running, task)
 	q.mu.Unlock()
 

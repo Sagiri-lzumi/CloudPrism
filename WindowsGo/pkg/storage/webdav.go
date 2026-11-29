@@ -629,9 +629,9 @@ func (b *WebDAV) Delete(ctx context.Context, path string) error {
 	}
 }
 
-// Exists 用 HEAD 判断存在性。对照 webdav_backend.py:243-247。
-// 注意：状态码 ≥400 返回 (false, nil)，**网络故障返回 error** ——
-// 只有后者才该向用户报「连接失败」，前者是「确实不存在」。
+// Exists 用 HEAD 判断存在性。
+// 仅 404/410 视为「确实不存在」（返回 false, nil）；401/403/5xx 等鉴权或服务端故障
+// 必须向上返回 ErrBackend，避免上层 downloadMarker 误报「无密库」或 Parted 删旧静默吞错。
 func (b *WebDAV) Exists(ctx context.Context, path string) (bool, error) {
 	url := b.remoteURL(path)
 	req, err := b.newRequest(ctx, http.MethodHead, url, nil)
@@ -643,5 +643,12 @@ func (b *WebDAV) Exists(ctx context.Context, path string) (bool, error) {
 		return false, fmt.Errorf("%w: HEAD %s 失败: %v", ErrBackend, url, err)
 	}
 	resp.Body.Close()
-	return resp.StatusCode < 400, nil
+	switch {
+	case resp.StatusCode < 400:
+		return true, nil
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
+		return false, nil
+	default:
+		return false, statusErr("HEAD", url, resp.StatusCode)
+	}
 }

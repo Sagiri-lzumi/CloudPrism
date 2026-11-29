@@ -15,18 +15,14 @@ import (
 //
 // 结果写入 State 并由快照帧携带，前端订阅「统计完成」无需单独事件。
 func (s *State) RequestStats(ctx context.Context) {
-	conn, err := s.requireConn()
-	if err != nil {
+	s.mu.Lock()
+	conn := s.conn
+	if conn == nil || s.statsRunning {
+		s.mu.Unlock()
 		return
 	}
 	backend := conn.backend
 	rootPath := trimSlash(conn.vaultPath)
-
-	s.mu.Lock()
-	if s.statsRunning {
-		s.mu.Unlock()
-		return
-	}
 	if s.statsCancel != nil {
 		s.statsCancel()
 	}

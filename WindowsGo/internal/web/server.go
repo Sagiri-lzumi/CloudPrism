@@ -579,12 +579,34 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("/api/settings/syncnow", s.wrapErr(func(r *http.Request) (any, error) { return s.settings.SyncNow() }))
 
-	// Lan 域（局域网访问档）
+	// Lan 域（旧版局域网访问档兼容端点）
 	//
-	// 令牌由本域返回：能调到这里说明调用方已通过访问闸门（本机或已带令牌），
-	// 因此不构成新的泄露面。lanUrls 里的链接已内嵌令牌，复制即用。
+	// 安全边界：非本机回环来源绝不返回明文 token 与 ?token= 链接，且在非全局 0.0.0.0 模式下
+	// 仅暴露活跃白名单网卡 IP，避免经此旧端点绕过 /api/net/status 的令牌脱敏与网卡隔离。
 	mux.HandleFunc("/api/lan/status", s.wrapErr(func(r *http.Request) (any, error) {
-		return s.lan.Status(s.Port(), s.LanActive()), nil
+		out := s.lan.Status(s.Port(), s.LanActive())
+		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+		if !isLocal {
+			out["token"] = ""
+			var activeIPs map[string]bool
+			if !s.LanActive() && s.netMgr != nil {
+				activeIPs = s.netMgr.activeIPSet()
+			}
+			if rawAddrs, ok := out["addrs"].([]bind.LanAddr); ok {
+				filtered := make([]bind.LanAddr, 0, len(rawAddrs))
+				for _, a := range rawAddrs {
+					if activeIPs != nil && !activeIPs[a.IP] {
+						continue
+					}
+					if idx := strings.IndexByte(a.URL, '?'); idx >= 0 {
+						a.URL = a.URL[:idx]
+					}
+					filtered = append(filtered, a)
+				}
+				out["addrs"] = filtered
+			}
+		}
+		return out, nil
 	}))
 	mux.HandleFunc("/api/lan/setenabled", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		// 用 *bool 而非 bool：body 缺 on 字段与「显式传 false」必须区分开。
@@ -1169,11 +1191,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, nil, fmt.Errorf("上传路径非法 %q: %w", rawRel, rerr))
 			return
 		}
-		if strings.HasPrefix(rel, ".cp-incoming/") || rel == ".cp-incoming" {
+		// Windows NTFS 大小写不敏感：按小写归一化拦截 .cp-incoming 保留目录，防止覆盖收件文件
+		key := strings.ToLower(rel)
+		if key == ".cp-incoming" || strings.HasPrefix(key, ".cp-incoming/") {
 			s.writeJSON(w, nil, fmt.Errorf("上传路径使用了保留目录名: %q", rel))
 			return
 		}
-		key := strings.ToLower(rel)
 		if seenRel[key] {
 			s.writeJSON(w, nil, fmt.Errorf("上传清单包含重复路径，已拒绝覆盖: %s", rel))
 			return
@@ -1221,7 +1244,7 @@ func resolveStageRel(rels []string, i int, filename string) (string, error) {
 		return rel, nil
 	}
 	base := filepath.Base(filepath.Clean(filename))
-	if base == "." || base == string(filepath.Separator) || base == "" {
+	if base == "." || base == ".." || base == string(filepath.Separator) || base == "" {
 		return "", errors.New("无法从文件名推出可用名称")
 	}
 	return base, nil

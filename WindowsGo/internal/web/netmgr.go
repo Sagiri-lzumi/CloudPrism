@@ -219,9 +219,12 @@ func (m *netManager) Stop() {
 }
 
 // ApplyRules 保存并立即热应用新的逐网卡配置（无需重启程序）。
-// 一旦用户通过网络管理保存逐网卡规则，同步清零旧版全局 0.0.0.0 局域网标志，
+// 全流程持 reconcileMu 串行，防并发写盘与内存规则倒挂；同步清零旧版 KeyLanEnabled，
 // 避免「全部网卡关掉后重启却静默回退 0.0.0.0 全网监听」的安全陷阱。
 func (m *netManager) ApplyRules(rules []bind.NicRule) error {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
 	if m.lan != nil {
 		if err := m.lan.SaveRules(rules); err != nil {
 			return err
@@ -243,16 +246,20 @@ func (m *netManager) ApplyRules(rules []bind.NicRule) error {
 	m.rules = next
 	m.mu.Unlock()
 
-	m.Reconcile()
+	m.reconcileLocked()
 	return nil
 }
 
 // RemoveRule 删除一条离线网卡的已保存规则并刷新监听状态。
+// 同样串行化并清零旧版 KeyLanEnabled，避免删掉最后一条规则后重启静默回退 0.0.0.0。
 func (m *netManager) RemoveRule(iface string) error {
 	iface = strings.TrimSpace(iface)
 	if iface == "" {
 		return nil
 	}
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
 	m.mu.Lock()
 	delete(m.rules, iface)
 	list := make([]bind.NicRule, 0, len(m.rules))
@@ -265,18 +272,37 @@ func (m *netManager) RemoveRule(iface string) error {
 		if err := m.lan.SaveRules(list); err != nil {
 			return err
 		}
+		if m.lan.Enabled() {
+			_ = m.lan.SetEnabled(false)
+		}
 	}
-	m.Reconcile()
+	m.reconcileLocked()
 	return nil
+}
+
+// activeIPSet 返回当前活跃动态网卡绑定的 IP 集合（供兼容端点过滤已禁用网卡 IP）。
+func (m *netManager) activeIPSet() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool, len(m.bindings))
+	for _, b := range m.bindings {
+		out[b.ip] = true
+	}
+	return out
 }
 
 // Reconcile 扫描当前系统网卡，按已启用规则热增删监听器，并原子同步 guard 白名单与令牌。
 func (m *netManager) Reconcile() {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+	m.reconcileLocked()
+}
+
+// reconcileLocked 是 Reconcile 的内部实现（调用方须已持有 reconcileMu）。
+func (m *netManager) reconcileLocked() {
 	if m.srv == nil || m.srv.guard == nil {
 		return
 	}
-	m.reconcileMu.Lock()
-	defer m.reconcileMu.Unlock()
 
 	ifaces := m.ifaceScan()
 	primaryPort := m.srv.Port()

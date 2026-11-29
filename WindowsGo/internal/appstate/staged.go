@@ -36,9 +36,34 @@ func reapStagedUpload(local string) {
 	}
 	_ = os.Remove(local)
 
-	dir := filepath.Dir(local)
+	tmpRoot, _ := paths.TempDir(false)
+	if tmpRoot == "" {
+		return
+	}
+	absTmp, err := filepath.Abs(filepath.Clean(tmpRoot))
+	if err != nil {
+		return
+	}
+	absLocal, err := filepath.Abs(filepath.Clean(local))
+	if err != nil {
+		return
+	}
+	rel, err := filepath.Rel(absTmp, absLocal)
+	if err != nil {
+		return
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 2 || !strings.HasPrefix(parts[0], StagedUploadDirPrefix) {
+		return
+	}
+	// 精确锚定一级暂存根目录，避免用户上传内层同名 cp-upload-* 目录提前终止回收
+	stageRoot := filepath.Join(absTmp, parts[0])
+
+	dir := filepath.Dir(absLocal)
 	for depth := 0; depth < maxStageDepth; depth++ {
-		base := filepath.Base(dir)
+		if samePath(dir, absTmp) {
+			return // 绝不删除自管临时根目录本身
+		}
 		if !isDirEmpty(dir) {
 			// 同批还有别的文件在传（或暂存里还有残留）：留给它们收尾
 			return
@@ -46,7 +71,7 @@ func reapStagedUpload(local string) {
 		if err := os.Remove(dir); err != nil {
 			return
 		}
-		if strings.HasPrefix(base, StagedUploadDirPrefix) {
+		if samePath(dir, stageRoot) {
 			return // 暂存根已回收，收工
 		}
 		parent := filepath.Dir(dir)
@@ -55,6 +80,15 @@ func reapStagedUpload(local string) {
 		}
 		dir = parent
 	}
+}
+
+// samePath 比较两个已清洗路径是否指向同一位置（Windows 大小写不敏感）。
+func samePath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 // isStagedUploadPath 严格判断路径是否位于自管 data/tmp 下的 cp-upload-* 暂存目录内。

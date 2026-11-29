@@ -364,3 +364,27 @@ func TestFetchHugeFileFallsBack(t *testing.T) {
 		t.Error("超大非渐进图头部截断应解码失败（回退占位）")
 	}
 }
+
+// TestCacheRemovePrefixEvictsNegativeCache 验证目录重命名/删除触发 RemovePrefix 时，
+// 该目录下的失败负缓存条目也会被一并清理，防止新移入/重建的同名文件继续被 5 分钟负缓存误杀。
+func TestCacheRemovePrefixEvictsNegativeCache(t *testing.T) {
+	sess := newSession(t)
+	c := NewCache(sess, t.TempDir())
+	defer c.Close()
+
+	c.markFailed("album/bad.cpenc", fmt.Errorf("decode failed"))
+	c.markFailed("other/bad.cpenc", fmt.Errorf("decode failed"))
+
+	if _, hit := c.isFailed("album/bad.cpenc"); !hit {
+		t.Fatal("前置条件：album/bad.cpenc 应命中负缓存")
+	}
+
+	c.RemovePrefix("album")
+
+	if _, hit := c.isFailed("album/bad.cpenc"); hit {
+		t.Fatal("RemovePrefix(album) 后 album/bad.cpenc 的负缓存应被清除")
+	}
+	if _, hit := c.isFailed("other/bad.cpenc"); !hit {
+		t.Fatal("RemovePrefix(album) 不应误删其它目录的负缓存")
+	}
+}

@@ -113,6 +113,23 @@ func TestReapStagedUpload(t *testing.T) {
 			t.Fatalf("外部 cp-upload-* 用户源文件被误删: %v", err)
 		}
 	})
+
+	t.Run("内层同名 cp-upload 目录不提前中止外层暂存根回收", func(t *testing.T) {
+		t.Setenv("CLOUDPRISM_DATA_DIR", t.TempDir())
+		tmp, _ := paths.TempDir(true)
+		outer := filepath.Join(tmp, StagedUploadDirPrefix+"outer")
+		target := filepath.Join(outer, StagedUploadDirPrefix+"inner", "a.txt")
+		mustWriteFile(t, target, "payload")
+
+		reapStagedUpload(target)
+
+		if _, err := os.Stat(outer); !os.IsNotExist(err) {
+			t.Fatalf("外层暂存根目录应一并被回收，实际 err=%v", err)
+		}
+		if _, err := os.Stat(tmp); err != nil {
+			t.Fatalf("自管 tmp 根目录本身绝不得被删除: %v", err)
+		}
+	})
 }
 
 // mustWriteFile 建父目录并写文件，测试用。

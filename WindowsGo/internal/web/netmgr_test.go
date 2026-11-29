@@ -399,4 +399,68 @@ func TestNetManagerHardening(t *testing.T) {
 			t.Fatalf("远端访问 %s 应返回 403，实得 %d", p, rec.Code)
 		}
 	}
+
+	// RemoveRule 同样必须清零旧版 KeyLanEnabled，防止删规则重启后意外回退 0.0.0.0
+	if err := lan.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := nm.RemoveRule("WireGuard"); err != nil {
+		t.Fatal(err)
+	}
+	if lan.Enabled() {
+		t.Fatal("RemoveRule 后应清零旧版 KeyLanEnabled")
+	}
+}
+
+// TestLanStatusRemoteMaskingAndUploadPathGuards 验证：
+//  1. 远端调用 /api/lan/status 不泄露明文 token、不返回带 ?token= 的直达链接，且按网卡模式仅暴露活跃监听 IP；
+//  2. resolveStageRel 拒绝 ".." 文件名；大小写变体 .CP-INCOMING 被归类为保留目录拦截。
+func TestLanStatusRemoteMaskingAndUploadPathGuards(t *testing.T) {
+	srv, lan, nm, _ := newTestNetEnv(t)
+	defer nm.Stop()
+	nm.ifaceScan = func() []sysIface {
+		return []sysIface{
+			{name: "WireGuard", kind: "vpn", ips: []string{"10.10.0.2"}},
+			{name: "WLAN", kind: "lan", ips: []string{"192.168.1.10"}},
+		}
+	}
+	if err := nm.ApplyRules([]bind.NicRule{
+		{Iface: "WireGuard", Enabled: true, Port: 80},
+		{Iface: "WLAN", Enabled: false, Port: 7840},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := lan.Token()
+	if err != nil || tok == "" {
+		t.Fatalf("未生成令牌: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	srv.registerAPI(mux)
+	handler := srv.guard.wrap(mux)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/lan/status", nil)
+	req.Host = "10.10.0.2"
+	req.RemoteAddr = "10.10.0.99:50000"
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("远端 /api/lan/status 期望 200，实得 %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, tok) || strings.Contains(body, "?token=") {
+		t.Fatalf("远端 /api/lan/status 不得泄露 token 或直达链接，实得: %s", body)
+	}
+	if strings.Contains(body, "192.168.1.10") {
+		t.Fatalf("远端 /api/lan/status 不得暴露未启用监听的网卡地址，实得: %s", body)
+	}
+
+	// resolveStageRel 必须拒绝 ".." 或 "." 文件名
+	if _, err := resolveStageRel(nil, 0, ".."); err == nil {
+		t.Fatal("resolveStageRel 应拒绝文件名 \"..\"")
+	}
+	if _, err := resolveStageRel(nil, 0, "."); err == nil {
+		t.Fatal("resolveStageRel 应拒绝文件名 \".\"")
+	}
 }

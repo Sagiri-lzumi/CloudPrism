@@ -191,6 +191,16 @@ func invalidateCachesPrefix(conn *connState, prefixes ...string) {
 	}
 }
 
+// invalidateCachesDir 在前缀失效之外同步清空当前密库的缩略图磁盘缓存：
+// 磁盘缩略图以 sha256(remotePath).cthumb 命名，重启后未加载到内存映射表的
+// 历史子项无法按前缀反查，目录改名或删除时整体清理可彻底杜绝陈旧缩略图复活。
+func invalidateCachesDir(conn *connState, prefixes ...string) {
+	invalidateCachesPrefix(conn, prefixes...)
+	if conn != nil && conn.cache != nil {
+		conn.cache.Clear()
+	}
+}
+
 // PurgeCache 清空本地缓存（缩略图 + 媒体分块）。
 //
 // 已连接时清当前密库作用域；未连接时清理 media/ 下所有「带占用标记的」

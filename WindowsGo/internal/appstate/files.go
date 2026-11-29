@@ -63,7 +63,7 @@ func cleanSubPath(p string) (string, error) {
 }
 
 // isReservedVaultEntry 判断路径是否命中系统内部元数据文件（密库 Marker 或同步索引），
-// 禁止经文件重命名/删除接口破坏密库完整性。
+// 禁止经文件重命名/删除接口破坏密库完整性；大小写不敏感匹配以防御 Windows/NTFS 大小写折叠绕过。
 func isReservedVaultEntry(remote string) bool {
 	if remote == "" {
 		return false
@@ -72,7 +72,7 @@ func isReservedVaultEntry(remote string) bool {
 	if i := strings.LastIndex(remote, "/"); i >= 0 {
 		base = remote[i+1:]
 	}
-	return base == protocol.VaultMarkerName || base == protocol.SyncIndexName
+	return strings.EqualFold(base, protocol.VaultMarkerName) || strings.EqualFold(base, protocol.SyncIndexName)
 }
 
 // ListDir 列出目录条目：过滤系统内部文件（密库 Marker 与同步索引），
@@ -102,8 +102,8 @@ func (s *State) ListDir(ctx context.Context, remote string) ([]FileEntry, error)
 	}
 	out := make([]FileEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.Name == protocol.VaultMarkerName || e.Name == protocol.SyncIndexName {
-			continue // 系统内部文件不上界面
+		if strings.EqualFold(e.Name, protocol.VaultMarkerName) || strings.EqualFold(e.Name, protocol.SyncIndexName) {
+			continue // 系统内部文件不上界面（兼容大小写不敏感文件系统）
 		}
 		fe := FileEntry{
 			Name:   e.Name,
@@ -199,7 +199,8 @@ func (s *State) NewFolder(ctx context.Context, parentRemote, displayName string)
 	displayName = trimSpace(displayName)
 	if displayName == "" || displayName == "." || displayName == ".." ||
 		strings.ContainsAny(displayName, "/\\") ||
-		displayName == protocol.VaultMarkerName || displayName == protocol.SyncIndexName {
+		strings.EqualFold(displayName, protocol.VaultMarkerName) ||
+		strings.EqualFold(displayName, protocol.SyncIndexName) {
 		return errors.New("文件夹名非法或包含路径分隔符")
 	}
 	enc, err := s.encryptName(conn, displayName, false)
@@ -231,7 +232,8 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	newDisplay = trimSpace(newDisplay)
 	if newDisplay == "" || newDisplay == "." || newDisplay == ".." ||
 		strings.ContainsAny(newDisplay, "/\\") ||
-		newDisplay == protocol.VaultMarkerName || newDisplay == protocol.SyncIndexName {
+		strings.EqualFold(newDisplay, protocol.VaultMarkerName) ||
+		strings.EqualFold(newDisplay, protocol.SyncIndexName) {
 		return errors.New("名称非法或包含路径分隔符")
 	}
 	isFile := strings.HasSuffix(cleanRemote, protocol.FileExtension)
@@ -254,8 +256,13 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	if err := conn.backend.Rename(opCtx, oldFull, newFull); err != nil {
 		return err
 	}
-	// 旧名已不存在、新名可能是覆盖目标；目录改名同时需要前缀级作废全部子路径缓存与流令牌
-	invalidateCachesPrefix(conn, oldFull, newFull)
+	// 旧名已不存在、新名可能是覆盖目标；目录改名需同时清空磁盘缩略图缓存，
+	// 避免重启前落盘的哈希文件名缩略图在新目录重建/改名后继续命中旧画面。
+	if isFile {
+		invalidateCachesPrefix(conn, oldFull, newFull)
+	} else {
+		invalidateCachesDir(conn, oldFull, newFull)
+	}
 	return nil
 }
 
@@ -357,7 +364,7 @@ func deleteRemoteFull(ctx context.Context, conn *connState, full string, onItem 
 	if err := conn.backend.Delete(ctx, full); err != nil {
 		return err
 	}
-	invalidateCachesPrefix(conn, full)
+	invalidateCachesDir(conn, full)
 	onItemDone(onItem)
 	return nil
 }

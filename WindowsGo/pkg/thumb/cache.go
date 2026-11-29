@@ -239,10 +239,16 @@ func (c *Cache) markFailed(remotePath string, err error) {
 	if c.failed == nil {
 		c.failed = make(map[string]negEntry)
 	}
+	if c.paths == nil {
+		c.paths = make(map[string]string, defaultMaxMem)
+	}
 	if len(c.failed) >= defaultMaxNeg {
 		for k, v := range c.failed {
 			if now.After(v.until) {
 				delete(c.failed, k)
+				if _, inMem := c.mem[k]; !inMem {
+					delete(c.paths, k)
+				}
 			}
 		}
 		if len(c.failed) >= defaultMaxNeg {
@@ -250,6 +256,8 @@ func (c *Cache) markFailed(remotePath string, err error) {
 		}
 	}
 	c.failed[key] = negEntry{err: err.Error(), until: now.Add(defaultNegTTL)}
+	// 同时记录负缓存对应远端路径，供目录删除/重命名时 RemovePrefix 一并清除
+	c.paths[key] = remotePath
 }
 
 // doSingleFlight 合并同一 remotePath 的并发缩略图生成请求，避免重复拉取与解码。

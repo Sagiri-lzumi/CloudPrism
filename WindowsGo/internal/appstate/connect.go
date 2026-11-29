@@ -64,6 +64,8 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 		}
 		defer release()
 	}
+	// 在长耗时 PBKDF2/后端往返前采样锁库代次；期间若发生 LockVault 或其它切库则中止装配
+	startLockSeq := s.currentLockSeq()
 
 	prog := func(msg string) { s.emit(EventOpProgress, msg) }
 	prog("正在连接存储位置…")
@@ -148,7 +150,7 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 		kind:      kind,
 		connected: time.Now(),
 	}
-	if err := s.applyConnection(conn); err != nil {
+	if err := s.applyConnection(conn, startLockSeq, nil); err != nil {
 		sess.Close()
 		return OpenVaultResult{}, err
 	}
@@ -157,13 +159,24 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 	return OpenVaultResult{Code: code}, nil
 }
 
-// applyConnection 装载连接上下文：在 connOpMu 保护下先锁旧连接，再装配队列/代理/缓存/
-// 同步引擎，最后探测续传记录。返回错误时连接不生效。
-func (s *State) applyConnection(conn *connState) error {
+// applyConnection 装载连接上下文：在 connOpMu 保护下先校验锁库代次与前驱连接未变化，
+// 再锁旧连接、装配队列/代理/缓存/同步引擎，最后探测续传记录。返回错误时连接不生效。
+func (s *State) applyConnection(conn *connState, expectedLockSeq int64, expectedPrev *connState) error {
 	s.connOpMu.Lock()
 	defer s.connOpMu.Unlock()
 
-	s.lockVaultLocked() // 切换连接前先彻底清场（幂等：未连接时为空操作）
+	s.mu.RLock()
+	curSeq := s.lockSeq
+	curConn := s.conn
+	s.mu.RUnlock()
+	if curSeq != expectedLockSeq {
+		return ErrLocked
+	}
+	if expectedPrev != nil && curConn != expectedPrev {
+		return ErrLocked
+	}
+
+	s.lockVaultLocked() // 切换连接前先彻底清场（并递增 lockSeq 作废其它并发解锁）
 
 	// 传输队列绑定：注入密库元信息盐，上传加密复用命中密钥缓存
 	s.cfg.Queue.Bind(conn.sess, conn.backend, conn.meta.Salt)
@@ -257,6 +270,7 @@ func (s *State) lockVaultLocked() {
 	s.mu.Lock()
 	conn := s.conn
 	s.conn = nil
+	s.lockSeq++ // 即使未连接也递增代次，使并发 PBKDF2 中的解锁请求在装配前感知锁库
 	// 统计全量复位（作废在飞结果 + 中断在飞遍历 + 清掉旧数字，切库不带上一库的占用）
 	s.statsSeq++
 	if s.statsCancel != nil {
@@ -372,6 +386,7 @@ func (s *State) ConnectOtherVault(ctx context.Context, vaultPath, masterPassword
 	if err != nil {
 		return err
 	}
+	startLockSeq := s.currentLockSeq()
 	backend := conn.backend
 	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
 	defer cancel()
@@ -393,7 +408,7 @@ func (s *State) ConnectOtherVault(ctx context.Context, vaultPath, masterPassword
 		vaultPath: trimSlash(vaultPath), label: label, addr: addr,
 		kind: kind, connected: time.Now(),
 	}
-	if err := s.applyConnection(newConn); err != nil {
+	if err := s.applyConnection(newConn, startLockSeq, conn); err != nil {
 		sess.Close()
 		return err
 	}

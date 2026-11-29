@@ -86,8 +86,9 @@ type State struct {
 	// 防止并发连接把队列 Runner 与 s.conn 错配到不同密库并泄漏代理/缓存句柄。
 	connOpMu sync.Mutex
 
-	mu   sync.RWMutex
-	conn *connState // nil = 未连接
+	mu      sync.RWMutex
+	conn    *connState // nil = 未连接
+	lockSeq int64      // 每次显式锁库或切库清场递增，防止并发 PBKDF2 解锁在锁库后把连接装回
 
 	// baiduCred 百度凭证存储（cfg.BaiduCred 拷贝，OpenVault/Bind 授权直用）
 	baiduCred *storage.BaiduCredStore
@@ -302,6 +303,13 @@ func vaultDisplayName(meta *cryptox.VaultMetadata) string {
 
 // connectedLocked 返回当前连接（锁已持有）。
 func (s *State) connectedLocked() *connState { return s.conn }
+
+// currentLockSeq 返回当前锁库/切库代次（长耗时 PBKDF2 派生前采样，装配前比对）。
+func (s *State) currentLockSeq() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lockSeq
+}
 
 // Connected 是否已连接密库。
 func (s *State) Connected() bool {
