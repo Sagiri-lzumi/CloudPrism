@@ -150,7 +150,8 @@ while ((Get-Date) -lt $deadline) {
                 $buf = New-Object byte[] ($fs.Length - $beLogLen)
                 [void]$fs.Read($buf, 0, $buf.Length)
                 $tail = [System.Text.Encoding]::UTF8.GetString($buf)
-                $m = [regex]::Matches($tail, 'addr=[^ ]+:([0-9]+)')
+                # 仅匹配主回环监听日志，防止网络管理动态开启 WireGuard:80 后被后续 addr=10.x.x.x:80 误覆盖
+                $m = [regex]::Matches($tail, 'Web 服务启动[^\r\n]*addr=(?:127\.0\.0\.1|0\.0\.0\.0):([0-9]+)')
                 if ($m.Count -gt 0) { $BACKEND_ACTUAL_PORT = [int]$m[$m.Count - 1].Groups[1].Value }
             }
         } finally { $fs.Dispose() }

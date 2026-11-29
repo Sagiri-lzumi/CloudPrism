@@ -76,29 +76,29 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 
 ---
 
-## 2. 路由总表（57 条）
+## 2. 路由总表（66 条）
 
-> 权限列：`本机` = 仅回环来源可访问（远端即使令牌正确也 403）；`默认` = 回环免令牌、非回环需令牌。
+> 权限列：`本机` = 仅回环来源可访问（远端即使令牌正确也 403，与 `internal/web/auth.go` `localOnlyPaths` 严格一致）；`默认` = 回环免令牌、非回环需令牌。
 
 ### 2.1 Vault 域（15）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
 | 1 | `POST /api/vault/state` | 全局状态快照（一次性） | 默认 |
-| 2 | `POST /api/vault/open` | 新建/连接密库（create 分支） | 默认 |
+| 2 | `POST /api/vault/open` | 新建/连接密库（远端仅允许解锁已登记本地密库） | 默认 |
 | 3 | `POST /api/vault/lock` | 锁定当前密库 | 默认 |
 | 4 | `POST /api/vault/recents` | 最近密库记录列表 | 默认 |
 | 5 | `POST /api/vault/forget` | 移除一条最近记录 | 默认 |
 | 6 | `POST /api/vault/listother` | 同后端其他密库路径 | 默认 |
-| 7 | `POST /api/vault/connectother` | 连接同后端另一密库 | 默认 |
+| 7 | `POST /api/vault/connectother` | 连接同后端另一密库（远端本地库受已登记白名单限制） | 默认 |
 | 8 | `POST /api/vault/renamevault` | 重命名当前密库展示名 | 默认 |
-| 9 | `POST /api/vault/regenrecovery` | 重新生成恢复码（旧码作废） | 默认 |
+| 9 | `POST /api/vault/regenrecovery` | 重新生成恢复码（旧码作废，接入解锁限流） | 默认 |
 | 10 | `POST /api/vault/resume` | 重建未完成任务，返回数量 | 默认 |
 | 11 | `POST /api/vault/requeststats` | 触发云端占用统计（异步） | 默认 |
 | 12 | `POST /api/vault/baidustatus` | 百度授权状态 | 默认 |
-| 13 | `POST /api/vault/baiduauthurl` | 生成百度授权地址 | 默认 |
-| 14 | `POST /api/vault/baidusaveauth` | 用 oob code 换 token 落盘 | 默认 |
-| 15 | `POST /api/vault/baiduclearauth` | 清除本地百度凭证 | 默认 |
+| 13 | `POST /api/vault/baiduauthurl` | 生成百度授权地址并唤起本机浏览器 | **本机** |
+| 14 | `POST /api/vault/baidusaveauth` | 用 oob code 换 token 落盘 | **本机** |
+| 15 | `POST /api/vault/baiduclearauth` | 清除本地百度凭证 | **本机** |
 
 ### 2.2 App 域（4）+ 认证（2）+ 事件（1）
 
@@ -112,83 +112,84 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 21 | `POST /auth/logout` | 清除远端访问 Cookie | 默认 |
 | 22 | `GET /api/events` | SSE 事件流（附 `X-Accel-Buffering: no`） | 默认 |
 
-### 2.3 Files 域（5）
+### 2.3 Files 域（6）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 20 | `POST /api/files/list` | 列目录 | 默认 |
-| 21 | `POST /api/files/newfolder` | 新建文件夹 | 默认 |
-| 22 | `POST /api/files/rename` | 重命名条目 | 默认 |
-| 23 | `POST /api/files/delete` | 批量删除（目录递归） | 默认 |
-| 24 | `POST /api/files/export` | 解密导出到指定本地目录 | 默认 |
+| 23 | `POST /api/files/list` | 列目录（刷新用户活跃时间） | 默认 |
+| 24 | `POST /api/files/listsilent` | 静默列目录（后台轮询，不续期空闲自动锁） | 默认 |
+| 25 | `POST /api/files/newfolder` | 新建文件夹 | 默认 |
+| 26 | `POST /api/files/rename` | 重命名条目 | 默认 |
+| 27 | `POST /api/files/delete` | 批量删除（目录递归） | 默认 |
+| 28 | `POST /api/files/export` | 解密导出到宿主机指定本地目录 | **本机** |
 
 ### 2.4 LocalFS 域（3，仅本机）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 25 | `POST /api/fs/drives` | 列盘符（目录选择器「此电脑」视图） | **本机** |
-| 26 | `POST /api/fs/dirs` | 列指定目录的子目录 | **本机** |
-| 27 | `POST /api/fs/mkdir` | 在指定目录下新建文件夹 | **本机** |
+| 29 | `POST /api/fs/drives` | 列盘符（目录选择器「此电脑」视图） | **本机** |
+| 30 | `POST /api/fs/dirs` | 列指定目录的子目录 | **本机** |
+| 31 | `POST /api/fs/mkdir` | 在指定目录下新建文件夹 | **本机** |
 
 ### 2.5 Settings 域（12）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 28 | `POST /api/settings/get` | 聚合返回全部设置 | 默认 |
-| 29 | `POST /api/settings/settheme` | 主题档位 | 默认 |
-| 30 | `POST /api/settings/setfontsize` | 界面字号 px | 默认 |
-| 31 | `POST /api/settings/setcache` | 缓存上限 + 缓存根目录 | 默认 |
-| 32 | `POST /api/settings/setchunksize` | 分块大小（=分块阈值） | 默认 |
-| 33 | `POST /api/settings/cacheinfo` | 缓存运行时信息 | 默认 |
-| 34 | `POST /api/settings/purgecache` | 清空缓存，返回清空后状态 | 默认 |
-| 35 | `POST /api/settings/settransfer` | 分块档位 + 并发任务数 | 默认 |
-| 36 | `POST /api/settings/setautolock` | 自动锁档位 | 默认 |
-| 37 | `POST /api/settings/setmaxcores` | 单任务加密核心数 | 默认 |
-| 38 | `POST /api/settings/setsyncdir` | 文件夹同步本地目录 | 默认 |
-| 39 | `POST /api/settings/syncnow` | 触发一轮增量同步 | 默认 |
+| 32 | `POST /api/settings/get` | 聚合返回全部设置 | 默认 |
+| 33 | `POST /api/settings/settheme` | 主题档位 | 默认 |
+| 34 | `POST /api/settings/setfontsize` | 界面字号 px | 默认 |
+| 35 | `POST /api/settings/setcache` | 缓存上限 + 缓存根目录 | **本机** |
+| 36 | `POST /api/settings/setchunksize` | 分块大小（=分块阈值） | 默认 |
+| 37 | `POST /api/settings/cacheinfo` | 缓存运行时信息 | 默认 |
+| 38 | `POST /api/settings/purgecache` | 清空缓存，返回清空后状态 | **本机** |
+| 39 | `POST /api/settings/settransfer` | 分块档位 + 并发任务数 | 默认 |
+| 40 | `POST /api/settings/setautolock` | 自动锁档位 | **本机** |
+| 41 | `POST /api/settings/setmaxcores` | 单任务加密核心数 | 默认 |
+| 42 | `POST /api/settings/setsyncdir` | 文件夹同步本地目录 | **本机** |
+| 43 | `POST /api/settings/syncnow` | 触发一轮增量同步 | **本机** |
 
 ### 2.6 Transfer 域（9）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 40 | `POST /api/transfer/upload` | multipart 拖放上传（入队异步） | 默认 |
-| 41 | `POST /api/transfer/scanpaths` | 扫描本机路径生成待上传清单 | **本机** |
-| 42 | `POST /api/transfer/uploadpaths` | 直读本机路径入队上传 | **本机** |
-| 43 | `POST /api/transfer/download` | 下载选中条目到本地目录（**api.ts 未封装**） | 默认 |
-| 44 | `POST /api/transfer/downloadurl` | 签发浏览器下载 URL（/d/） | 默认 |
-| 45 | `POST /api/transfer/tasks` | 全部任务明细 | 默认 |
-| 46 | `POST /api/transfer/retry` | 重试单个失败任务 | 默认 |
-| 47 | `POST /api/transfer/cancelall` | 取消全部在飞/等待任务 | 默认 |
-| 48 | `POST /api/transfer/clearfinished` | 清空已完成/已取消任务 | 默认 |
+| 44 | `POST /api/transfer/upload` | multipart 拖放上传（入队异步） | 默认 |
+| 45 | `POST /api/transfer/scanpaths` | 扫描本机路径生成待上传清单 | **本机** |
+| 46 | `POST /api/transfer/uploadpaths` | 直读本机路径入队上传 | **本机** |
+| 47 | `POST /api/transfer/download` | 下载选中条目到宿主机本地目录（**api.ts 未封装**） | **本机** |
+| 48 | `POST /api/transfer/downloadurl` | 签发浏览器下载 URL（/d/） | 默认 |
+| 49 | `POST /api/transfer/tasks` | 全部任务明细 | 默认 |
+| 50 | `POST /api/transfer/retry` | 重试单个失败任务 | 默认 |
+| 51 | `POST /api/transfer/cancelall` | 取消全部在飞/等待任务 | 默认 |
+| 52 | `POST /api/transfer/clearfinished` | 清空已完成/已取消任务 | 默认 |
 
 ### 2.7 Preview 域（3）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 49 | `POST /api/preview/mediaurl` | 签发媒体流 URL（/s/） | 默认 |
-| 50 | `POST /api/preview/thumburl` | 签发缩略图 URL（/t/） | 默认 |
-| 51 | `POST /api/preview/revoke` | 吊销一个代理令牌 | 默认 |
+| 53 | `POST /api/preview/mediaurl` | 签发媒体流 URL（/s/） | 默认 |
+| 54 | `POST /api/preview/thumburl` | 签发缩略图 URL（/t/） | 默认 |
+| 55 | `POST /api/preview/revoke` | 吊销一个代理令牌 | 默认 |
 
 ### 2.8 Lan 与 Network 域（8）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 52 | `POST /api/lan/status` | 旧版局域网访问档状态（兼容保留） | 默认 |
-| 53 | `POST /api/lan/setenabled` | 写入旧版局域网开关 | **本机** |
-| 54 | `POST /api/lan/rotatetoken` | 重新生成令牌并即时热生效（踢掉旧设备） | **本机** |
-| 55 | `POST /api/net/status` | 动态网络管理快照（本机 127.0.0.1 + 逐网卡状态/独立端口/令牌） | 默认 |
-| 56 | `POST /api/net/refresh` | 立即重扫网卡并对账监听器，返回最新快照 | **本机** |
-| 57 | `POST /api/net/apply` | 保存逐网卡规则 `[{iface, enabled, port}]` 并即时热重载监听 | **本机** |
-| 58 | `POST /api/net/removerule` | 删除离线网卡残留规则 | **本机** |
-| 59 | `POST /api/net/rotatetoken` | 重置访问令牌并即时刷新运行期访问闸门 | **本机** |
+| 56 | `POST /api/lan/status` | 旧版局域网访问档状态（兼容保留） | 默认 |
+| 57 | `POST /api/lan/setenabled` | 写入旧版局域网开关 | **本机** |
+| 58 | `POST /api/lan/rotatetoken` | 重新生成令牌并即时热生效（踢断旧远端 SSE） | **本机** |
+| 59 | `POST /api/net/status` | 动态网络管理快照（远端不返回明文 token 与 `?token=` 链接） | 默认 |
+| 60 | `POST /api/net/refresh` | 立即重扫网卡并对账监听器，返回最新快照 | **本机** |
+| 61 | `POST /api/net/apply` | 保存逐网卡规则 `[{iface, enabled, port}]` 并即时热重载监听 | **本机** |
+| 62 | `POST /api/net/removerule` | 删除离线网卡残留规则 | **本机** |
+| 63 | `POST /api/net/rotatetoken` | 重置访问令牌并即时刷新闸门（踢断旧远端 SSE） | **本机** |
 
 ### 2.9 媒体流路由（3）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 60 | `GET/HEAD /s/{token}/{display}` | 音视频/图片/PDF/文本流（Range 2MiB 合批 + 预读，无 Range 返回 200 全量） | 默认 |
-| 61 | `GET/HEAD /t/{token}` | 缩略图 JPEG（单次拉取 + 单飞去重 + 失败负缓存） | 默认 |
-| 62 | `GET/HEAD /d/{token}/{display}` | 文件下载（支持 HTTP Range 断点续传，读穿缓存但不回写污染配额） | 默认 |
+| 64 | `GET/HEAD /s/{token}/{display}` | 音视频/图片/PDF/文本流（Range 2MiB 合批 + 预读，无 Range 返回 200 全量） | 默认 |
+| 65 | `GET/HEAD /t/{token}` | 缩略图 JPEG（单次拉取 + 单飞去重 + 失败负缓存） | 默认 |
+| 66 | `GET/HEAD /d/{token}/{display}` | 文件下载（支持 HTTP Range 断点续传，读穿缓存但不回写污染配额） | 默认 |
 
 ---
 

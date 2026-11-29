@@ -96,7 +96,7 @@ function Resolve-PortOwner([int]$port, [string]$repoRoot) {
         try { $exePath = $proc.Path } catch { }
         $cmdLine = (Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue).CommandLine
         $ours = ($exePath -and $exePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
-                ($cmdLine -and $cmdLine.Contains($prefix))
+                ($cmdLine -and $cmdLine.IndexOf($prefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
         $state = if ($ours) { "Ours" } else { "Foreign" }
         return [pscustomobject]@{ State = $state; ProcessId = $procId; Name = $proc.ProcessName; Path = $exePath }
     }
@@ -118,7 +118,7 @@ function Stop-RepoPortListeners([int[]]$ports, [string]$repoRoot) {
         } catch { continue }
         foreach ($procId in $procIds) {
             $cmdLine = (Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue).CommandLine
-            if ($cmdLine -and $cmdLine.Contains($prefix)) {
+            if ($cmdLine -and $cmdLine.IndexOf($prefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
                 Write-Host "  freed port $port (pid $procId)" -ForegroundColor DarkGray
                 $killed++
