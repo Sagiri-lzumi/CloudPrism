@@ -370,14 +370,16 @@ function onFullscreenChange() {
   isFullscreen.value = document.fullscreenElement === container.value
 }
 
-// 键盘快捷键：仅在无输入框聚焦且无弹窗遮挡时响应
+// 键盘快捷键：仅在无输入/交互控件聚焦且无弹窗/灯箱遮挡时响应
 function onKeyDown(e: KeyboardEvent) {
   if (failed.value || !v.value) return
   if (e.ctrlKey || e.metaKey || e.altKey) return
-  const tag = (e.target as HTMLElement | null)?.tagName
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
-  if ((e.target as HTMLElement | null)?.isContentEditable) return
-  if (document.querySelector('.cp-modal-backdrop, .cp-lb')) return
+  const target = e.target as HTMLElement | null
+  const tag = target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A') return
+  if (target?.isContentEditable || target?.closest?.('[role="button"], [role="menuitem"], [role="switch"]')) return
+  // 模态遮罩使用 ModalShell 的 .ms-mask，灯箱使用 .cp-lb
+  if (document.querySelector('.ms-mask, .cp-lb')) return
 
   switch (e.code) {
     case 'Space':
@@ -419,8 +421,10 @@ function onKeyDown(e: KeyboardEvent) {
   }
 }
 
-// 续播 seek 门闩：防止 el.load() 初始 currentTime=0 覆盖已恢复的记忆进度
+// 续播 seek 门闩与切源代际：防止 el.load() 初始 currentTime=0 覆盖记忆进度，
+// 同时防快切视频 A→B→C 时旧 nextTick 异步续体误操作新视频。
 let resumeSeekPending = false
+let srcGen = 0
 
 function onMetaReady(e: Event) {
   const el = e.target as HTMLVideoElement
@@ -466,9 +470,11 @@ function onError() {
 watch(
   () => props.url,
   async (url) => {
-    // 切源前先用旧 activeRemote 保存旧源记忆，再切换到新 remote
+    const gen = ++srcGen
+    // 切源前先用旧 activeRemote 保存旧源记忆，再切换到新 remote 并复位 seek 门闩
     flushResume(activeRemote)
     activeRemote = props.remote ?? ''
+    resumeSeekPending = false
     seekCleanup?.()
     seekCleanup = null
     playing.value = false
@@ -486,6 +492,7 @@ watch(
     current.value = last?.sec ?? 0
     if (last?.dur) duration.value = last.dur
     await nextTick()
+    if (gen !== srcGen) return // 期间已再次切源，放弃本次陈旧续体
     const el = v.value
     if (!el) return
     el.load()
@@ -493,6 +500,7 @@ watch(
     if (last != null) {
       resumeSeekPending = true
       const doSeek = () => {
+        if (gen !== srcGen) return
         if (el.duration > 0) {
           el.currentTime = Math.min(last.sec, Math.max(0, el.duration - 0.5))
           current.value = el.currentTime

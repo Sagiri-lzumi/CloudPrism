@@ -92,22 +92,28 @@ const connected = computed(() => !!ui.snap?.connected)
 /* ------------------------------------------------------------ 动作 */
 
 async function onTheme(i: number) {
+  const prev = ui.settings.themeIndex
   ui.settings.themeIndex = i
   applyThemeIndex(i) // 立即生效（html[data-theme] + localStorage）
   try {
     await Settings.SetTheme(i)
   } catch (e) {
+    ui.settings.themeIndex = prev
+    applyThemeIndex(Number(prev ?? 0))
     onErr(e)
   }
 }
 
 async function onFont(i: number) {
+  const prev = ui.settings.fontSize
   const px = FONT_PX[i] ?? 14
   ui.settings.fontSize = px
   applyFontSize(px)
   try {
     await Settings.SetFontSize(px)
   } catch (e) {
+    ui.settings.fontSize = prev
+    applyFontSize(Number(prev ?? 14))
     onErr(e)
   }
 }
@@ -115,29 +121,35 @@ async function onFont(i: number) {
 /** 修改云端分卷尺寸。只影响后续新上传的大文件：已有分卷按实际列目录结果解析，
  *  改档位不会让已传的文件读不出来。 */
 async function onChunk(i: number) {
+  const prev = ui.settings.chunkIndex
   ui.settings.chunkIndex = i
   try {
     await Settings.SetTransfer(i, concurrent.value)
     showInfo(`云端分卷尺寸已设为 ${CHUNK_LABELS[i] ?? '64 MB'}（仅对之后上传的大文件生效）`)
   } catch (e) {
+    ui.settings.chunkIndex = prev
     onErr(e)
   }
 }
 
 async function onConcurrent(n: number) {
+  const prev = ui.settings.concurrent
   ui.settings.concurrent = n
   try {
     await Settings.SetTransfer(chunkIdx.value, n)
   } catch (e) {
+    ui.settings.concurrent = prev
     onErr(e)
   }
 }
 
 async function onCacheLimit(mb: number) {
+  const prev = ui.settings.cacheLimitMb
   ui.settings.cacheLimitMb = mb
   try {
     await Settings.SetCache(mb, cachePath.value)
   } catch (e) {
+    ui.settings.cacheLimitMb = prev
     onErr(e)
   }
 }
@@ -149,17 +161,20 @@ const cacheDirBusy = ref(false)
 async function browseCacheDir() {
   if (cacheDirBusy.value) return
   cacheDirBusy.value = true
+  const prev = ui.settings.cachePath
   try {
     const dir = await pickLocalDir({
       title: '选择缓存目录（建议避开系统盘的用户目录）',
       start: cachePath.value,
     })
     if (!dir) return // 用户取消
-    ui.settings.cachePath = dir
+    // 先落盘成功再写回 ui.settings，失败不残留非法目录污染后续「缓存上限」保存
     await Settings.SetCache(cacheLimit.value, dir)
-    showSuccess('缓存目录已更新')
+    ui.settings.cachePath = dir
+    showSuccess('缓存目录已更新（下次连接密库后新路径生效）')
     await refreshCacheInfo()
   } catch (e) {
+    ui.settings.cachePath = prev
     onErr(e)
   } finally {
     cacheDirBusy.value = false
@@ -170,12 +185,14 @@ async function browseCacheDir() {
 async function resetCacheDir() {
   if (cacheDirBusy.value) return
   cacheDirBusy.value = true
-  ui.settings.cachePath = ''
+  const prev = ui.settings.cachePath
   try {
     await Settings.SetCache(cacheLimit.value, '')
+    ui.settings.cachePath = ''
     showInfo('已恢复默认缓存目录（程序目录旁 data/cache）')
     await refreshCacheInfo()
   } catch (e) {
+    ui.settings.cachePath = prev
     onErr(e)
   } finally {
     cacheDirBusy.value = false
@@ -184,6 +201,7 @@ async function resetCacheDir() {
 
 /** 修改分块大小（= 分块阈值），对后续新建的缓存条目生效。 */
 async function onChunkSize(i: number) {
+  const prev = ui.settings.chunkSizeMb
   const mb = CHUNK_SIZE_MB[i] ?? 50
   ui.settings.chunkSizeMb = mb
   try {
@@ -191,6 +209,7 @@ async function onChunkSize(i: number) {
     showInfo(`分块大小已设为 ${mb} MB（${mb} MB 以上的文件将按块缓存）`)
     await refreshCacheInfo()
   } catch (e) {
+    ui.settings.chunkSizeMb = prev
     onErr(e)
   }
 }
@@ -229,20 +248,24 @@ const cacheUsageText = computed(() => {
 })
 
 async function onMaxCores(n: number) {
+  const prev = ui.settings.maxCores
   ui.settings.maxCores = n
   try {
     await Settings.SetMaxCores(n)
   } catch (e) {
+    ui.settings.maxCores = prev
     onErr(e)
   }
 }
 
 async function onAutoLock(i: number) {
+  const prev = ui.settings.autoLockIndex
   ui.settings.autoLockIndex = i
   try {
     await Settings.SetAutoLock(i)
     if (i > 0) showInfo(`将在无操作 ${AUTOLOCK_LABELS[i]} 后自动锁定`)
   } catch (e) {
+    ui.settings.autoLockIndex = prev
     onErr(e)
   }
 }
@@ -256,16 +279,18 @@ const syncBusy = ref(false)
 async function chooseSyncDir() {
   if (syncBusy.value) return
   syncBusy.value = true
+  const prev = ui.settings.syncDir
   try {
     const dir = await pickLocalDir({
       title: '选择要同步的本地目录',
       start: String(ui.settings.syncDir ?? ''),
     })
     if (!dir) return // 用户取消
-    ui.settings.syncDir = dir
     await Settings.SetSyncDir(dir)
+    ui.settings.syncDir = dir
     showSuccess('本地同步目录已更新')
   } catch (e) {
+    ui.settings.syncDir = prev
     onErr(e)
   } finally {
     syncBusy.value = false
@@ -276,11 +301,13 @@ async function chooseSyncDir() {
 async function clearSyncDir() {
   if (syncBusy.value) return
   syncBusy.value = true
+  const prev = ui.settings.syncDir
   try {
-    ui.settings.syncDir = ''
     await Settings.SetSyncDir('')
+    ui.settings.syncDir = ''
     showInfo('已清除本地同步目录设置')
   } catch (e) {
+    ui.settings.syncDir = prev
     onErr(e)
   } finally {
     syncBusy.value = false
@@ -642,6 +669,7 @@ function readBuild() {
         <!-- ===================== 安全 ===================== -->
         <div class="group-title">安全</div>
         <ComboBoxCard
+          v-if="ui.isLocal"
           icon="fingerprint"
           title="自动锁定"
           content="无操作超过设定时间后自动锁定密库（再访问需重新验证）"
@@ -649,6 +677,16 @@ function readBuild() {
           :model-value="autoLockIdx"
           @change="onAutoLock"
         />
+        <div v-else class="set-card">
+          <span class="set-icon"><Icon name="fingerprint" :size="17" /></span>
+          <div class="set-body">
+            <div class="set-title">自动锁定</div>
+            <div class="set-content">无操作超过设定时间后自动锁定密库（再访问需重新验证）</div>
+          </div>
+          <div class="set-right">
+            <span class="hint-row">{{ AUTOLOCK_LABELS[autoLockIdx] ?? '从不' }}（仅本机可改）</span>
+          </div>
+        </div>
         <div class="hint-row">连接详情与恢复码管理位于「密库」页（连接密库后可见）。</div>
 
         <!-- ===================== 网络与访问 ===================== -->

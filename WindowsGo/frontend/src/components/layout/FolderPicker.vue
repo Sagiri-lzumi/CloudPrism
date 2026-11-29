@@ -160,9 +160,10 @@ function toggleFile(f: LocalFileEntry) {
   const next = new Set(picked.value)
   const sizes = new Map(pickedSizes.value)
   if (next.has(f.path)) {
+    const prevSize = sizes.get(f.path) ?? f.size
     next.delete(f.path)
     sizes.delete(f.path)
-    pickedBytes.value -= f.size
+    pickedBytes.value = Math.max(0, pickedBytes.value - prevSize)
   } else {
     next.add(f.path)
     sizes.set(f.path, f.size)

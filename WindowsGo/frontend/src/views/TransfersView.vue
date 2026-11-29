@@ -33,6 +33,7 @@ const subTitle = computed(() => {
 })
 
 const doneStates = new Set(['done', 'failed', 'cancelled'])
+const hasFinished = computed(() => tasks.value.some((t) => doneStates.has(t.state)))
 
 /** 纯传输任务的状态文案（删除任务走 chip() 的独立分支）。 */
 const STATE_META: Record<string, {text: string; cls: string}> = {
@@ -189,7 +190,7 @@ const dlg = reactive({open: false})
         <Button
           icon="delete"
           danger
-          :disabled="!tasks.length"
+          :disabled="!hasFinished"
           title="从列表移除已结束的任务（不影响云端与本地文件）"
           @click="dlg.open = true"
         >

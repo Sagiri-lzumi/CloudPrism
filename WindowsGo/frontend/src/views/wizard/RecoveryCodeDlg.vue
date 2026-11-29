@@ -7,6 +7,7 @@
 -->
 <script setup lang="ts">
 import {ref, watch} from 'vue'
+import {copyTextCompat} from '../../lib/clipboard'
 import Button from '../../components/fluent/Button.vue'
 import PrimaryButton from '../../components/fluent/PrimaryButton.vue'
 import ModalShell from '../../components/layout/ModalShell.vue'
@@ -55,14 +56,10 @@ async function onCopy() {
   }
   copied.value = false
   copyFallback.value = false
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(props.code.trim())
-      copied.value = true
-      return
-    } catch {
-      /* 落入兜底 */
-    }
+  // 走 copyTextCompat：兼容 HTTP（WireGuard / 局域网非安全上下文）一键复制
+  if (await copyTextCompat(props.code.trim())) {
+    copied.value = true
+    return
   }
   // 兜底只是「选中文本」，没进剪贴板 —— 文案必须区分，不能说「已复制」
   selectFallback()

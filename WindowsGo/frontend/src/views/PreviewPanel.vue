@@ -360,16 +360,16 @@ const leadText = computed(() => {
           <p class="sub2" v-if="!isDir">
             {{ ui.isLocal ? '可直接下载，或解密导出后用本地应用打开。' : '可直接下载到当前设备查看。' }}
           </p>
-          <div class="actions">
+          <div v-if="!isDir" class="actions">
             <Button icon="download" @click="downloadSel">下载</Button>
             <Button v-if="ui.isLocal" icon="share" @click="exportSel">解密导出</Button>
           </div>
         </div>
       </div>
 
-      <!-- 全屏看图 Lightbox -->
+      <!-- 全屏看图 Lightbox（切图拉取新 URL 期间保持开启，避免遮罩闪退重开） -->
       <ImageLightbox
-        :open="lightboxOpen && !!url && kind === 'image'"
+        :open="lightboxOpen && kind === 'image'"
         :url="url"
         :display="title"
         :index="curImageIndex"

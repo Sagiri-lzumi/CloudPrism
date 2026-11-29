@@ -26,7 +26,8 @@ const emit = defineEmits<{
 
 const modalId = Symbol('lightbox')
 const depth = ref(0)
-const zIndex = computed(() => 1100 + depth.value * 10)
+// 与 theme.css 的 --z-modal (1500) 对齐，避免落于普通模态框之下
+const zIndex = computed(() => 1500 + depth.value * 10)
 
 const scale = ref(1)
 const rotate = ref(0)
@@ -200,6 +201,9 @@ const imgStyle = computed(() => ({
             draggable="false"
             @dblclick="toggleDoubleZoom"
           />
+          <div v-else class="lb-loading" aria-label="加载图片中">
+            <Icon name="sync" :size="28" />
+          </div>
 
           <button
             v-if="hasPrev"
@@ -365,6 +369,17 @@ const imgStyle = computed(() => ({
 
 .lb-nav.next {
   right: 18px;
+}
+
+.lb-loading {
+  color: rgba(255, 255, 255, 0.78);
+  animation: lb-spin 1s linear infinite;
+}
+
+@keyframes lb-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (max-width: 640px) {

@@ -28,6 +28,7 @@ function toggle() {
     role="switch"
     class="cp-switch"
     :class="{on: modelValue, disabled}"
+    :disabled="disabled"
     :aria-checked="modelValue"
     @click="toggle"
   >

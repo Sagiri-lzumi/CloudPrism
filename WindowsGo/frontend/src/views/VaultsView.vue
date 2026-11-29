@@ -188,9 +188,13 @@ const qcSub = computed(() => {
   return `${name} · ${where}`
 })
 
-// 自动锁文案（索引语义：0=从不 1/2/3=5/15/30 分钟）
+// 自动锁文案优先读后端权威快照 autoLockMin，未连接时回退设置索引
 const AUTOLOCK_LABELS = ['从不（不自动锁定）', '5 分钟', '15 分钟', '30 分钟']
 const autoLockText = computed(() => {
+  const min = ui.snap?.autoLockMin
+  if (typeof min === 'number') {
+    return min > 0 ? `${min} 分钟` : AUTOLOCK_LABELS[0]
+  }
   const idx = Number(ui.settings.autoLockIndex ?? 0)
   return AUTOLOCK_LABELS[idx] ?? AUTOLOCK_LABELS[0]
 })
@@ -226,14 +230,17 @@ async function requestStats() {
   }
 }
 
-// 恢复码重新生成（需当前主密码）
+// 恢复码重新生成（需当前主密码，含防连点互斥）
 const regenDlg = reactive({open: false, err: ''})
+const regenBusy = ref(false)
 const codeDlg = reactive({open: false, code: ''})
 
 async function onRegenConfirm(payload: string | boolean) {
+  if (regenBusy.value) return
   const pw = String(payload)
   regenDlg.open = false
   if (!pw) return
+  regenBusy.value = true
   try {
     const code = await Vault.RegenerateRecoveryCode(pw)
     codeDlg.code = code
@@ -249,6 +256,7 @@ async function onRegenConfirm(payload: string | boolean) {
       showError('重新生成失败：' + err.message)
     }
   } finally {
+    regenBusy.value = false
     endOp()
   }
 }
@@ -314,11 +322,22 @@ const syncText = computed(() => {
   return `上次同步：成功 ${s.synced} 项，失败 ${s.failed} 项`
 })
 
-// 同一位置其它密库（展开即拉取）
+// 同一位置其它密库（展开即拉取；锁库或切库时清空陈旧列表并刷新最近记录）
 const othersOpen = ref(false)
 const others = ref<string[]>([])
 const othersLoading = ref(false)
 const otherConnDlg = reactive({open: false, path: ''})
+
+watch(
+  () => [connected.value, ui.snap?.backendId ?? '', ui.snap?.vaultPath ?? ''] as const,
+  ([isConn], [wasConn]) => {
+    others.value = []
+    othersOpen.value = false
+    if (!isConn && wasConn) {
+      void refreshRecents()
+    }
+  },
+)
 
 async function toggleOthers() {
   othersOpen.value = !othersOpen.value
@@ -572,7 +591,13 @@ async function onOtherConfirm(payload: string | boolean) {
               <span class="ch-badge" :class="snap().hasRecovery ? 'ok' : 'warn'">
                 {{ snap().hasRecovery ? '已生成' : '未生成' }}
               </span>
-              <Button icon="update" @click="regenDlg.err = ''; regenDlg.open = true">重新生成</Button>
+              <Button
+                icon="update"
+                :disabled="regenBusy"
+                @click="regenDlg.err = ''; regenDlg.open = true"
+              >
+                {{ regenBusy ? '生成中…' : '重新生成' }}
+              </Button>
             </div>
           </div>
 

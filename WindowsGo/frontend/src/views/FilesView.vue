@@ -246,6 +246,16 @@ function onBarIndex(i: number) {
   const id = barItems.value[i]?.id
   if (!id) return
   barMenu.value = 'none'
+  // 顶栏操作始终作用于当前目录，显式清空陈旧右键目标 ctxEntry，防止上传到上一次右键的目录/文件
+  ctxEntry.value = null
+  if (id === 'uploadFiles') {
+    void pickUploadFiles(ui.remote)
+    return
+  }
+  if (id === 'uploadFolder') {
+    void pickUploadFolder(ui.remote)
+    return
+  }
   void onCtx(id)
 }
 
@@ -290,6 +300,15 @@ const ctxOpen = ref(false)
 const ctxAnchor = ref<HTMLElement | null>(null)
 const ctxPos = ref<{x: number; y: number} | null>(null)
 const ctxEntry = ref<appstate.FileEntry | null>(null)
+
+// 切换目录时关闭并清空右键上下文目标，防止陈旧条目跨目录残留
+watch(
+  () => ui.remote,
+  () => {
+    ctxOpen.value = false
+    ctxEntry.value = null
+  },
+)
 
 // 右键目标是当前多选集合成员且多选>1 → 批量菜单
 const ctxMulti = computed(
@@ -398,10 +417,10 @@ async function onCtx(action: CtxAction) {
       openMsg('newSubFolder')
       return
     case 'uploadFiles':
-      await pickUploadFiles(e?.remote ?? ui.remote)
+      await pickUploadFiles(e?.isDir ? e.remote : ui.remote)
       return
     case 'uploadFolder':
-      await pickUploadFolder(e?.remote ?? ui.remote)
+      await pickUploadFolder(e?.isDir ? e.remote : ui.remote)
       return
     case 'download':
       void downloadSel()
@@ -568,8 +587,23 @@ function confirmDlg(payload: string | boolean) {
 
           <!-- 选中态：动作随选择出现（单选与多选共用同一处，不再让单选只能右键） -->
           <template v-else>
-            <Button icon="download" :disabled="!connected" @click="downloadSel">下载</Button>
-            <Button v-if="ui.isLocal" icon="share" :disabled="!connected" @click="exportSel">导出</Button>
+            <Button
+              icon="download"
+              :disabled="!connected || multiSel.some((x) => x.isDir)"
+              :title="multiSel.some((x) => x.isDir) ? '暂不支持下载文件夹，请仅选择文件' : '下载选中文件'"
+              @click="downloadSel"
+            >
+              下载
+            </Button>
+            <Button
+              v-if="ui.isLocal"
+              icon="share"
+              :disabled="!connected || !multiSel.some((x) => !x.isDir)"
+              :title="!multiSel.some((x) => !x.isDir) ? '暂不支持导出文件夹' : '解密导出到本地'"
+              @click="exportSel"
+            >
+              导出
+            </Button>
             <Button icon="delete" danger @click="openMsg('delete')">删除</Button>
           </template>
 
@@ -782,7 +816,7 @@ function confirmDlg(payload: string | boolean) {
       :anchor="ctxAnchor"
       :items="ctxItems"
       @select="onCtxIndex"
-      @close="ctxOpen = false"
+      @close="ctxOpen = false; ctxEntry = null"
     />
 
     <!-- 页头下拉菜单（上传 / 更多）：锚在触发按钮上，条目走同一套分发 -->

@@ -60,10 +60,15 @@ function onInput(e: Event) {
   dirty.value = (e.target as HTMLInputElement).value
 }
 
-// 失焦/回车时把文本按数值解析（空串回退到 modelValue）
+// 失焦/回车时把文本按数值解析（空串或非整数回退到 modelValue，防止空串误变成 0/min）
 function normalize() {
-  const n = Number(dirty.value)
-  commit(Number.isFinite(n) ? n : props.modelValue)
+  const raw = dirty.value.trim()
+  if (!raw) {
+    dirty.value = String(props.modelValue)
+    return
+  }
+  const n = Number(raw)
+  commit(Number.isInteger(n) ? n : props.modelValue)
 }
 
 function onBlur() {

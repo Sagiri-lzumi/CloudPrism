@@ -399,7 +399,7 @@ watch(step, async () => {
                 clearable
                 placeholder="选择或输入本地文件夹路径"
               />
-              <Button icon="folder" title="浏览选择目录" @click="browseLocalDir">
+              <Button v-if="ui.isLocal" icon="folder" title="浏览选择目录" @click="browseLocalDir">
                 浏览…
               </Button>
             </div>
@@ -434,7 +434,13 @@ watch(step, async () => {
           <div v-if="form.baidu.authorized" class="ok-box">
             <Icon name="completed" :size="16" />
             <span>已授权（AppKey：{{ form.baidu.appKey || '未知' }}），凭证已加密保存</span>
-            <Button iconOnly icon="cancel" title="清除本机授权" @click="clearBaiduAuth" />
+            <Button
+              v-if="ui.isLocal"
+              iconOnly
+              icon="cancel"
+              title="清除本机授权"
+              @click="clearBaiduAuth"
+            />
           </div>
           <template v-else-if="ui.isLocal">
             <div class="fld">

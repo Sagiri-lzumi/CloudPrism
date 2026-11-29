@@ -51,7 +51,9 @@ const headerSub = computed(() =>
 
 const maskedToken = computed(() => {
   const t = snap.value.token
-  if (!t) return '（尚未启用远端网卡）'
+  if (!t) {
+    return canEdit.value ? '（尚未启用远端网卡）' : '（远端已隐藏，请在本机查看）'
+  }
   if (showToken.value || t.length <= 8) return t
   return `${t.slice(0, 4)}••••••••••••${t.slice(-4)}`
 })
@@ -158,15 +160,22 @@ function parsePortInput(iface: string): number | null {
 
 async function onToggleNic(nic: NicState, on: boolean) {
   if (!canEdit.value || busy.value) return
-  const port = parsePortInput(nic.iface)
-  if (port === null) return
+  // 关闭网卡时跳过端口草稿校验（保留已存端口），避免输入框里的非法草稿把关闭开关锁死
+  let port = nic.port
+  if (on) {
+    const parsed = parsePortInput(nic.iface)
+    if (parsed === null) return
+    port = parsed
+  }
   busy.value = true
   try {
     const raw = await Network.Apply(buildRules({iface: nic.iface, enabled: on, port}))
-    dirtyPorts[nic.iface] = false
+    if (on) dirtyPorts[nic.iface] = false
     const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
-    if (on && updated?.error) {
+    if (res.legacyLan) {
+      showInfo(`已保存 ${nic.iface} 规则；重启程序后将从旧版 0.0.0.0 切换为精准网卡白名单模式`)
+    } else if (on && updated?.error) {
       showError(`${nic.iface} 监听失败：${updated.error}`)
     } else if (on && updated?.listening) {
       showSuccess(`已开启 ${nic.iface}（端口 ${updated.activePort}）`)
@@ -253,7 +262,8 @@ function kindLabel(k: NicState['kind']): string {
 }
 
 onMounted(() => {
-  void fetchStatus(ui.isLocal, false)
+  // 挂载统一走只读 /api/net/status，避免远端设备在 App.Session() 返回前误触发本机专属 /api/net/refresh 报 403
+  void fetchStatus(false, false)
   refreshTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return
     void fetchStatus(false, true)
@@ -346,7 +356,10 @@ onBeforeUnmount(() => {
                 <div class="nic-name">
                   <span class="name-text">{{ nic.iface }}</span>
                   <span class="pill" :class="nic.kind">{{ kindLabel(nic.kind) }}</span>
-                  <span v-if="nic.listening" class="pill ok">监听中 :{{ nic.activePort }}</span>
+                  <span v-if="snap.legacyLan && nic.listening" class="pill warn">
+                    旧版全局监听 :{{ nic.activePort }}
+                  </span>
+                  <span v-else-if="nic.listening" class="pill ok">监听中 :{{ nic.activePort }}</span>
                   <span v-else-if="nic.enabled && !nic.online" class="pill warn">离线 · 上线自动监听</span>
                   <span v-else-if="nic.enabled && nic.error" class="pill danger">监听失败</span>
                   <span v-else class="pill muted">已禁止访问</span>

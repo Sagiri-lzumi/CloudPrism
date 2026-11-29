@@ -203,6 +203,18 @@ const extLabel = computed(() => {
 })
 
 const metaLabel = computed(() => (props.entry.isDir ? '文件夹' : fmtSize(props.entry.size)))
+
+// 视频封面解码失败时先释放 Blob URL 再清空，防止内存泄漏
+function onCoverErr() {
+  if (cover.value.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(cover.value)
+    } catch {
+      /* 忽略已释放的 URL */
+    }
+  }
+  cover.value = ''
+}
 </script>
 
 <template>
@@ -259,7 +271,7 @@ const metaLabel = computed(() => (props.entry.isDir ? '文件夹' : fmtSize(prop
         class="img cover in"
         alt=""
         draggable="false"
-        @error="cover = ''"
+        @error="onCoverErr"
       />
       <Icon v-else-if="!up && loading" name="sync" :size="28" class="ic spin" />
       <Icon v-else :name="placeholderIcon" :size="44" class="ic" :class="{err: fail}" />

@@ -935,15 +935,21 @@ export async function downloadSel() {
     showError('暂不支持下载文件夹，请逐个选择文件')
     return
   }
+  let okCount = 0
+  let lastName = ''
   for (const e of list) {
     try {
       const {url} = await Transfer.DownloadURL(e.remote, e.display)
       triggerDownload(url, e.display)
+      okCount++
+      lastName = e.display
     } catch (err) {
       showError('下载失败：' + unwrap(err).message)
     }
   }
-  showInfo(list.length > 1 ? `已开始下载 ${list.length} 项` : `已开始下载：${list[0].display}`)
+  if (okCount > 0) {
+    showInfo(okCount > 1 ? `已开始下载 ${okCount} 项` : `已开始下载：${lastName}`)
+  }
 }
 
 /** 触发浏览器下载（动态 <a download>）。 */
@@ -1226,25 +1232,28 @@ export async function exportSel() {
     }
     return
   }
-  // 多选批量导出（浏览器下载）
+  // 多选批量导出（浏览器下载）：仅统计真实发起成功的文件数
+  let okCount = 0
   for (const e of list) {
     if (e.isDir) continue
     try {
       const {url} = await Transfer.DownloadURL(e.remote, e.display)
       triggerDownload(url, e.display)
+      okCount++
     } catch (err) {
       showError('批量导出失败：' + unwrap(err).message)
     }
   }
-  showInfo(`已开始导出 ${list.length} 项`)
+  if (okCount > 0) {
+    showInfo(`已开始导出 ${okCount} 项`)
+  }
 }
 
-/** 复制条目明文展示名到剪贴板（右键高级项）。 */
+/** 复制条目明文展示名到剪贴板（右键高级项，兼容 HTTP / WireGuard 环境）。 */
 export async function copyEntryName(e: appstate.FileEntry) {
-  try {
-    await navigator.clipboard.writeText(e.display)
+  if (await copyTextCompat(e.display)) {
     showInfo('已复制文件名')
-  } catch {
+  } else {
     showError('复制失败')
   }
 }

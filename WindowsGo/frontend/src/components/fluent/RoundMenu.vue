@@ -48,7 +48,8 @@ watch(
   async ([open]) => {
     if (!open) return
     await nextTick()
-    const el = menu.value!
+    const el = menu.value
+    if (!el) return
     // 用 offsetWidth/offsetHeight 测量：pop 入场动画带 scale(.96)，
     // getBoundingClientRect 会测到缩放后的偏小值，导致定位偏低/溢出
     const mw = el.offsetWidth
