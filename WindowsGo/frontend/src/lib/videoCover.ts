@@ -238,14 +238,19 @@ export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
 
     // 令牌在这里签发、在 finally 里归还：封面一旦到手（或注定拿不到），
     // 就没必要再占着注册表里的一个名额。
-    const url = await mediaUrl(e)
-    try {
-      const out = await gate(() => extractFrame(url), () => cancelled)
-      cachePut(e.remote, out)
-      return out
-    } finally {
-      void revoke(url).catch(() => {})
-    }
+    const out = await gate(
+      async () => {
+        const url = await mediaUrl(e)
+        try {
+          return await extractFrame(url)
+        } finally {
+          void revoke(url).catch(() => {})
+        }
+      },
+      () => cancelled,
+    )
+    cachePut(e.remote, out)
+    return out
   })()
   return {
     promise,

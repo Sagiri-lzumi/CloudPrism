@@ -144,7 +144,9 @@ func TestParseRangeHeader(t *testing.T) {
 		{"start-after-end", "bytes=500-100", 1000, ByteRange{}, false},
 		{"zero-total", "", 0, ByteRange{0, 0}, true},
 		{"invalid-format", "items=1-5", 1000, ByteRange{0, 999}, true},
-		{"suffix-form", "bytes=-100", 1000, ByteRange{0, 100}, true}, // Python 怪癖：视作 0-100
+		{"suffix-form", "bytes=-100", 1000, ByteRange{900, 999}, true},  // RFC 9110 尾段范围：最后 100 字节
+		{"suffix-exceed", "bytes=-2000", 1000, ByteRange{0, 999}, true}, // 超过总长回退整文件
+		{"suffix-zero", "bytes=-0", 1000, ByteRange{}, false},           // 0 字节尾段按 416 拒绝
 		{"huge-start-overflow", "bytes=99999999999999999999-", 1000, ByteRange{}, false},
 	}
 	for _, c := range cases {

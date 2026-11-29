@@ -74,6 +74,7 @@ type Entry struct {
 	Payload     []byte                // 缩略图 JPEG（缩略图端点）
 	ContentType string                // 缩略图 Content-Type
 	Created     time.Time
+	LastUsed    time.Time // 最近一次命中/访问时间，用于注册表满时 LRU 淘汰
 }
 
 // URLPath 返回本端点在代理上的相对 URL（不含 host 前缀）。
@@ -128,22 +129,53 @@ func NewRegistry() *Registry {
 // Add 注册新 entry 或返回同路径既有 entry。
 //
 // 幂等命中的 entry 与传入的 e 内容无关，调用方应直接使用返回值；
-// 注册表已满时返回 ErrTooManyTokens。
+// 注册表达到上限 MaxEntries 时按 LastUsed LRU 淘汰最久未用的条目（并清零其密钥），
+// 防止长期挂机后因客户端异常断连遗留令牌而整体不可用。
 func (r *Registry) Add(e *Entry) (*Entry, error) {
 	key := tokenKey(e.Kind, e.RemotePath)
+	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if tok, ok := r.byKey[key]; ok {
-		// 幂等命中：丢弃新 entry（其 Key/Payload 已由调用方持有，
-		// 此处不再引用，不构成泄漏）
-		return r.byToken[tok], nil
+		existing := r.byToken[tok]
+		existing.LastUsed = now
+		// 丢弃新 entry 前清零其临时拷贝的派生密钥
+		e.dispose()
+		return existing, nil
 	}
 	if len(r.byToken) >= MaxEntries {
-		return nil, ErrTooManyTokens
+		r.evictOldestLocked()
 	}
+	if e.Created.IsZero() {
+		e.Created = now
+	}
+	e.LastUsed = now
 	r.byToken[e.Token] = e
 	r.byKey[key] = e.Token
 	return e, nil
+}
+
+// evictOldestLocked 淘汰最久未使用的条目并清零密钥（调用方须持 r.mu 写锁）。
+func (r *Registry) evictOldestLocked() {
+	var oldestTok string
+	var oldestAt time.Time
+	for tok, e := range r.byToken {
+		t := e.LastUsed
+		if t.IsZero() {
+			t = e.Created
+		}
+		if oldestTok == "" || t.Before(oldestAt) {
+			oldestTok = tok
+			oldestAt = t
+		}
+	}
+	if oldestTok != "" {
+		if e, ok := r.byToken[oldestTok]; ok {
+			delete(r.byToken, oldestTok)
+			delete(r.byKey, tokenKey(e.Kind, e.RemotePath))
+			e.dispose()
+		}
+	}
 }
 
 // Get 按令牌查 entry；不存在返回 nil。
@@ -151,6 +183,21 @@ func (r *Registry) Get(token string) *Entry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.byToken[token]
+}
+
+// Lookup 持锁按值拷贝 entry 并刷新 LastUsed。
+//
+// 按值拷贝 [32]byte Key 消除与并发 Revoke/RevokeAll 调用 e.dispose() 清零
+// 之间的数据竞争：调用方在构造完 CTR 密码器后应立即 Scrub 副本中的 Key。
+func (r *Registry) Lookup(token string) (Entry, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.byToken[token]
+	if !ok {
+		return Entry{}, false
+	}
+	e.LastUsed = time.Now()
+	return *e, true
 }
 
 // find 按 (kind, path) 幂等查找；不存在返回 nil。

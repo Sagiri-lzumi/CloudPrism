@@ -168,11 +168,11 @@ func (b *Baidu) refreshLocked(ctx context.Context) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.oauthTokenURL+"?"+q.Encode(), nil)
 	if err != nil {
-		return fmt.Errorf("%w: 构造刷新 token 请求失败: %v", ErrBackend, err)
+		return fmt.Errorf("%w: 构造刷新 token 请求失败: %v", ErrBackend, sanitizeHTTPErr(err))
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: 刷新 token 请求失败: %v", ErrBackend, err)
+		return fmt.Errorf("%w: 刷新 token 请求失败: %v", ErrBackend, sanitizeHTTPErr(err))
 	}
 	defer resp.Body.Close()
 
@@ -277,7 +277,7 @@ func (b *Baidu) apiOnce(ctx context.Context, p apiParams, token string) (map[str
 		}
 		resp, err := b.client.Do(req)
 		if err != nil {
-			return nil, 0, fmt.Errorf("%w: 百度接口 %s 请求失败: %v", ErrBackend, p.endpoint, err)
+			return nil, 0, fmt.Errorf("%w: 百度接口 %s 请求失败: %v", ErrBackend, p.endpoint, sanitizeHTTPErr(err))
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
@@ -609,11 +609,15 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 		return nil, err
 	}
 
-	q := url.Values{}
-	q.Set("access_token", b.currentToken())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlink+"?"+q.Encode(), nil)
+	// 真实百度 filemetas 返回的 dlink 通常已带查询串（?fid=...&sign=...），
+	// 必须经 url.Parse 合并 access_token，禁止直接拼 "?" 造成非法双问号 URL。
+	dlURL, err := appendAccessToken(dlink, b.currentToken())
 	if err != nil {
-		return nil, fmt.Errorf("%w: 构造 dlink 下载请求失败: %v", ErrBackend, err)
+		return nil, fmt.Errorf("%w: 解析 dlink 失败: %v", ErrBackend, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 构造 dlink 下载请求失败: %v", ErrBackend, sanitizeHTTPErr(err))
 	}
 	// 百度要求携带固定 User-Agent，否则拒绝下载（baidu_backend.py:330）
 	req.Header.Set("User-Agent", baiduUA)
@@ -621,7 +625,7 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: dlink 下载 %s (fsid=%d) 失败: %v", ErrBackend, path, fsid, err)
+		return nil, fmt.Errorf("%w: dlink 下载 %s (fsid=%d) 失败: %v", ErrBackend, path, fsid, sanitizeHTTPErr(err))
 	}
 	defer resp.Body.Close()
 
@@ -631,7 +635,11 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 		b.cache.remove(path)
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	case http.StatusPartialContent:
-		return io.ReadAll(resp.Body)
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("%w: 读取 %s 206 响应失败: %v", ErrBackend, path, sanitizeHTTPErr(err))
+		}
+		return data, nil
 	case http.StatusOK:
 		// 与 WebDAV 后端同款性能修正：只读 end+1 字节而非整文件
 		need := end + 1
@@ -808,4 +816,93 @@ func (b *Baidu) uploadSimple(ctx context.Context, f *os.File, abs string) error 
 		endpoint: "file", query: q, form: form, upload: data, uploadName: name,
 	})
 	return err
+}
+
+// UploadOverwrite 实现 AtomicOverwriter：跳过 GetSize 同大小短路，直接走
+// ondup=overwrite 覆盖上传（用于 Marker 与同步索引，规避先删后传的毁库窗口）。
+func (b *Baidu) UploadOverwrite(ctx context.Context, local, remote string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.Open(local)
+	if err != nil {
+		return notFoundOrBackend(err, local)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: 读取本地源文件 %s 失败: %v", ErrBackend, local, err)
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("%w: 本地源不是文件：%s", ErrNotFound, local)
+	}
+	total := fi.Size()
+	abs := baiduAbs(remote)
+
+	if total <= baiduSimpleUploadMax {
+		if err := b.uploadSimple(ctx, f, abs); err != nil {
+			return err
+		}
+	} else {
+		if err := b.uploadSuperfile(ctx, f, abs, total, nil); err != nil {
+			return err
+		}
+	}
+	b.cache.remove(remote)
+	return nil
+}
+
+// appendAccessToken 安全地向百度 dlink 合并 access_token 参数。
+// dlink 可能自带 query（?fid=...&sign=...），也可能无 query（单测 mock）。
+func appendAccessToken(rawURL, token string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("access_token", token)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// sensitiveQueryKeys 列出需要从 HTTP 错误 URL 中打码的敏感查询参数名。
+var sensitiveQueryKeys = map[string]struct{}{
+	"access_token":  {},
+	"refresh_token": {},
+	"client_secret": {},
+	"code":          {},
+	"sign":          {},
+}
+
+// sanitizeHTTPErr 清洗 *url.Error 中携带的敏感 URL 查询参数，防止
+// access_token / refresh_token / client_secret 泄漏到日志和前端报错。
+// 保留底层错误链以便 errors.Is(err, context.Canceled) 照常工作。
+func sanitizeHTTPErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) || ue.URL == "" {
+		return err
+	}
+	u, perr := url.Parse(ue.URL)
+	if perr != nil || u.RawQuery == "" {
+		return err
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if _, secret := sensitiveQueryKeys[strings.ToLower(k)]; secret {
+			q.Set(k, "****")
+			changed = true
+		}
+	}
+	if !changed {
+		return err
+	}
+	u.RawQuery = q.Encode()
+	cp := *ue
+	cp.URL = u.String()
+	return &cp
 }

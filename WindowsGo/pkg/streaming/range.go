@@ -37,6 +37,18 @@ func ParseRangeHeader(header string, total int64) (r ByteRange, ok bool) {
 		// 非法格式（如 "items=1-5"）回退整文件（Python 同）
 		return ByteRange{Start: 0, End: total - 1}, true
 	}
+	// RFC 9110 suffix-byte-range（如 bytes=-500）：取文件末尾 N 字节。
+	// MP4 播放器/Safari/ffprobe 常用尾段探测读取位于文件尾部的 moov 元数据。
+	if m[1] == "" && m[2] != "" {
+		suffix := parseDigits(m[2], -1)
+		if suffix <= 0 {
+			return ByteRange{}, false
+		}
+		if suffix >= total {
+			return ByteRange{Start: 0, End: total - 1}, true
+		}
+		return ByteRange{Start: total - suffix, End: total - 1}, true
+	}
 	start, end := int64(0), total-1
 	if m[1] != "" {
 		start = parseDigits(m[1], total) // 超长数字按越界处理

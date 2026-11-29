@@ -3,6 +3,7 @@ package appstate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,7 +90,7 @@ func (s *State) runDownloadTask(ctx context.Context, conn *connState, task *tran
 func (s *State) runUploadTask(ctx context.Context, conn *connState, task *transfer.Task, report func(float64)) error {
 	dir, ok := paths.TempDir(true)
 	if !ok {
-		dir = os.TempDir() // data/ 不可写时退回系统临时目录
+		return fmt.Errorf("无法创建自管临时目录 %s（拒绝回退系统临时目录）", dir)
 	}
 	return s.uploadFileVia(ctx, conn, task.LocalPath, task.RemotePath, dir, report)
 }
@@ -130,24 +131,26 @@ func (s *State) uploadFileVia(ctx context.Context, conn *connState, local, remot
 	return nil
 }
 
-// prepareOverwrite 处理「远端已存在同样大小的对象」这一死角。
+// prepareOverwrite 清理远端已有对象或残余分卷，杜绝新随机 IV 与旧密文拼接毁档。
 //
-// 后端的断点续传判据是「远端大小 ≥ 源大小即视为已传完」（见
-// Local.UploadChunked / WebDAV.UploadChunked 的短路），用于**中断续传**是
-// 对的；但在覆盖场景下会退化成**静默 no-op**——本地内容改了、大小恰好没变
-// （改一个字、换一张同分辨率图），重传时一个字节都不会写，界面却报「上传
-// 完成」，同步索引还会把这个文件记成已同步。
+// uploadFileVia 每次执行都用全新的随机 IV 重新加密整份容器：
+//   - 若远端已有半成品（失败重试）或变长旧文件（普通覆盖/同步覆盖），
+//     后端 UploadChunked 的按大小续传逻辑会跳过已存在前缀（或保留满尺寸的
+//     .part-1 旧 IV），再把新 IV 的后续密文拼上去，造成 100% 静默数据损坏；
+//   - 若远端大小恰好相等，UploadChunked 还会把覆盖当成已传完直接 no-op。
 //
-// 大小相同即无法证明内容相同 ⇒ 先删后传，强制完整重写；大小不同（真的
-// 续传）原样不动，断点续传能力不受影响。
-func (s *State) prepareOverwrite(ctx context.Context, conn *connState, localCipher, remote string) error {
-	st, err := os.Stat(localCipher)
+// 因此只要远端存在同路径对象（无论大小是否相等，含分卷集合），必须先彻底
+// 删除再上传本次完整新容器。
+func (s *State) prepareOverwrite(ctx context.Context, conn *connState, _ string, remote string) error {
+	exists, err := conn.backend.Exists(ctx, remote)
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil
+		}
 		return err
 	}
-	size, err := conn.backend.GetSize(ctx, remote)
-	if err != nil || size != st.Size() {
-		return nil // 远端不存在或大小不同：不是这条死角
+	if !exists {
+		return nil
 	}
 	if err := conn.backend.Delete(ctx, remote); err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return err

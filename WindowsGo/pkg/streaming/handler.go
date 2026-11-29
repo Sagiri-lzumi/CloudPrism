@@ -55,18 +55,21 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	e := s.reg.Get(token)
-	if e == nil {
+	// 使用 Lookup 按值拷贝 Entry（含 32B 密钥副本），消除与并发 Revoke 清零的竞态；
+	// 请求结束时清零本地副本里的派生密钥。
+	e, found := s.reg.Lookup(token)
+	if !found {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
+	defer Scrub(e.Key[:])
 	switch {
 	case kindStr == routeStream && e.Kind == KindStream:
-		s.serveStream(w, r, e)
+		s.serveStream(w, r, &e)
 	case kindStr == routeThumb && e.Kind == KindThumb:
-		s.serveThumb(w, r, e)
+		s.serveThumb(w, r, &e)
 	case kindStr == routeDownload && e.Kind == KindDownload:
-		s.serveDownload(w, r, e)
+		s.serveDownload(w, r, &e)
 	default:
 		// 端点与令牌类型不匹配（拿流令牌打 /t/ 等）
 		writeError(w, http.StatusNotFound, "not found")

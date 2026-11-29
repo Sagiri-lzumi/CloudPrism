@@ -143,29 +143,17 @@ func (m *Manager) downloadMarker(ctx context.Context, vaultPath string) ([]byte,
 	return m.backend.DownloadRange(ctx, p, 0, size-1)
 }
 
-// uploadMarker 经临时文件上传 Vault Marker（复用后端分块上传接口）。
+// uploadMarker 经临时文件安全覆盖上传 Vault Marker。
 //
-// Marker 为整体重写的小文件：上传前先删除旧文件，规避后端分块上传的
-// 断点续传语义（续传会把新内容追加到旧内容之后而非覆盖——Python 端同款
-// 处理，见 vault_manager.py:340-367）。临时文件落产品自管 data/tmp/。
+// 不再采用「先 Delete 再 UploadChunked」：一旦中间断网将永久丢失含 salt 的
+// Marker 导致整个密库不可解密。改由 storage.OverwriteSmall 按后端走原生覆盖
+// 或先传临时名再 Rename 覆盖，同时严格使用自管 data/tmp/ 不退回系统 %TEMP%。
 func (m *Manager) uploadMarker(ctx context.Context, data []byte, vaultPath string) error {
 	remote := markerPath(vaultPath)
 
-	exists, err := m.backend.Exists(ctx, remote)
-	if err != nil {
-		return err
-	}
-	if exists {
-		if err := m.backend.Delete(ctx, remote); err != nil {
-			return err
-		}
-	}
-
-	dir := ""
-	if d, ok := paths.TempDir(true); ok {
-		dir = d
-	} else {
-		dir = os.TempDir() // data/ 不可写时退回系统临时目录
+	dir, ok := paths.TempDir(true)
+	if !ok {
+		return fmt.Errorf("vault: 无法创建自管临时目录 %s（拒绝回退系统临时目录）", dir)
 	}
 	tmp, err := os.CreateTemp(dir, "cloudprism-*.vault")
 	if err != nil {
@@ -179,7 +167,7 @@ func (m *Manager) uploadMarker(ctx context.Context, data []byte, vaultPath strin
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return m.backend.UploadChunked(ctx, tmp.Name(), remote, 0, nil)
+	return storage.OverwriteSmall(ctx, m.backend, tmp.Name(), remote)
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +313,14 @@ func (m *Manager) Rename(ctx context.Context, masterPassword, newName, vaultPath
 		blob = tail[2:]
 	}
 
-	newMeta := *meta // 浅拷贝：改名不换 id/salt/iv
+	// 改名不换 VaultID 与 Salt（文件名加密依赖 Salt），但必须生成全新 16B 随机 IV：
+	// Marker 经 AES-256-GCM 加密，同一 (Key, IV) 加密不同明文属于严重 GCM Nonce 重用。
+	freshIV := make([]byte, protocol.IVLen)
+	if _, err := rand.Read(freshIV); err != nil {
+		return nil, fmt.Errorf("vault: 随机数源失败: %w", err)
+	}
+	newMeta := *meta
+	newMeta.IV = freshIV
 	newMeta.Name = strings.TrimSpace(newName)
 	data, err := cryptox.CreateMarker(newMeta, masterPassword, blob)
 	if err != nil {
@@ -413,15 +408,23 @@ func (m *Manager) GenerateRecoveryCode(ctx context.Context, masterPassword, vaul
 	}
 
 	report(onProgress, "加密回写密库文件…")
-	data, err := cryptox.CreateMarker(*meta, masterPassword, blob)
+	// 重写 Marker 时必须更换随机 16B IV（避免与旧 Marker 发生 GCM Nonce 重用，
+	// 特别是 v1 密库升写 v3 恢复码时明文长度变化），并将版本更新至 v3。
+	freshIV := make([]byte, protocol.IVLen)
+	if _, err := rand.Read(freshIV); err != nil {
+		return "", nil, fmt.Errorf("vault: 随机数源失败: %w", err)
+	}
+	out := *meta
+	out.IV = freshIV
+	out.Version = protocol.VaultVersion
+	out.HasRecovery = true
+	data, err := cryptox.CreateMarker(out, masterPassword, blob)
 	if err != nil {
 		return "", nil, err
 	}
 	if err := m.uploadMarker(ctx, data, vaultPath); err != nil {
 		return "", nil, err
 	}
-	out := *meta
-	out.HasRecovery = true
 	return code, &out, nil
 }
 

@@ -114,3 +114,42 @@ func ReadRangeInto(ctx context.Context, b Backend, path string, start, end int64
 	}
 	return copy(dst, data), nil
 }
+
+// AtomicOverwriter 是 Backend 的可选扩展接口：直接安全覆盖远端小文件
+// （如 .cloudprism_vault / .cloudprism_index），避免「先删后传」在网络中断时
+// 丢失密库元数据。百度等 Rename 不支持覆盖的后端通过本接口走原生覆盖上传。
+type AtomicOverwriter interface {
+	UploadOverwrite(ctx context.Context, local, remote string) error
+}
+
+// OverwriteSmall 安全覆盖上传远端小文件（密库 Marker / 同步索引等）。
+//
+// 策略：
+//  1. 后端实现 AtomicOverwriter（如百度）→ 直接走原子覆盖上传（不先删旧文件）；
+//  2. 其余后端（Local / WebDAV）→ 先传临时名 <remote>.cpnew，再 Rename 覆盖目标；
+//     这样即便上传中途断网，旧的 Marker/索引也完好无损。
+func OverwriteSmall(ctx context.Context, b Backend, local, remote string) error {
+	if ao, ok := b.(AtomicOverwriter); ok {
+		return ao.UploadOverwrite(ctx, local, remote)
+	}
+	tmpRemote := remote + ".cpnew"
+	// 清理可能残留的上次失败临时文件（不存在容忍）
+	_ = b.Delete(ctx, tmpRemote)
+	if err := b.UploadChunked(ctx, local, tmpRemote, 0, nil); err != nil {
+		_ = b.Delete(ctx, tmpRemote)
+		return err
+	}
+	if err := b.Rename(ctx, tmpRemote, remote); err != nil {
+		// 兼容不支持 Rename 覆盖目标的自定义/测试后端：回退为删后改名，仍比先删后传安全得多
+		if exists, eerr := b.Exists(ctx, remote); eerr == nil && exists {
+			if derr := b.Delete(ctx, remote); derr == nil {
+				if rerr := b.Rename(ctx, tmpRemote, remote); rerr == nil {
+					return nil
+				}
+			}
+		}
+		_ = b.Delete(ctx, tmpRemote)
+		return err
+	}
+	return nil
+}

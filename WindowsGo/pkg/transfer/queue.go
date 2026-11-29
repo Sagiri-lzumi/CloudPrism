@@ -671,7 +671,6 @@ func (q *Queue) verifyResumeSource(ctx context.Context, task *Task) {
 	if task.ExpectedMtime != nil {
 		expectedMtime = *task.ExpectedMtime
 	}
-	total := task.TotalBytes
 	task.unlock()
 
 	sourceOK := false
@@ -695,15 +694,9 @@ func (q *Queue) verifyResumeSource(ctx context.Context, task *Task) {
 	if err != nil || !exists {
 		return
 	}
-	size, err := backend.GetSize(ctx, task.RemotePath)
-	if err != nil {
-		return
-	}
-	// 仅当远端是「未完成的半成品」（比完整文件还小）才删；
-	// 完整文件说明上次传输其实成功了，删掉反而丢数据
-	if size > 0 && size <= total+HeaderEstimate+16 {
-		_ = backend.Delete(ctx, task.RemotePath)
-	}
+	// 源文件已变化（无论变大还是变小），远端旧对象/旧分卷（尤其是 .part-1）均基于
+	// 旧内容与旧 IV，必须彻底删除再完整重传，防止新旧密文拼接损坏。
+	_ = backend.Delete(ctx, task.RemotePath)
 }
 
 // report 单任务进度更新（锁外回调）。

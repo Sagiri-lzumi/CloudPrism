@@ -341,6 +341,13 @@ function onOpError(msg: unknown) {
 }
 
 function onLocked() {
+  // 锁库后后端已 RevokeAll，前端清空引用计数与敏感列表视图状态
+  mediaUrlRefs.clear()
+  ui.entries = []
+  ui.sel = null
+  ui.multi = []
+  ui.remote = ''
+  ui.crumbs = []
   ui.page = 'vaults'
   showInfo('密库已锁定')
 }
@@ -1158,9 +1165,15 @@ export async function copyEntryPath(e: appstate.FileEntry) {
   }
 }
 
+/** 播放/预览代理 URL 的前端引用计数：
+ *  后端对同路径签发幂等令牌，封面抽帧与播放器可能同时持有同一 URL；
+ *  只有最后一个持有者释放时才通知后端 Revoke，避免封面抽帧结束误断正在播放的视频。 */
+const mediaUrlRefs = new Map<string, number>()
+
 /** 播放/预览代理 URL 签发与吊销（Preview 域）。 */
 export async function mediaUrl(e: appstate.FileEntry): Promise<string> {
   const url = await Preview.MediaURL(e.remote, e.display)
+  mediaUrlRefs.set(url, (mediaUrlRefs.get(url) ?? 0) + 1)
   return url
 }
 
@@ -1169,11 +1182,19 @@ export async function thumbUrl(remote: string): Promise<string> {
 }
 
 export async function revoke(url: string): Promise<void> {
-  // 代理 URL 形如 /s/{token}/{display} 或 /t/{token}：token 恒为路径第 2 段
-  // （Go 侧 Revoke 按 token 值查注册表，传整条 URL 是空操作）
+  if (!url) return
+  const cur = mediaUrlRefs.get(url) ?? 0
+  if (cur > 1) {
+    mediaUrlRefs.set(url, cur - 1)
+    return
+  }
+  mediaUrlRefs.delete(url)
+  // 代理 URL 为同源相对路径 /s/{token}/{display} 或 /t/{token}：
+  // 必须传入 window.location.origin 作为 base，否则 new URL(url) 恒抛 TypeError。
   try {
-    const seg = new URL(url).pathname.split('/')
-    await Preview.Revoke(seg[2] ?? '')
+    const seg = new URL(url, window.location.origin).pathname.split('/')
+    const token = seg[2] ?? ''
+    if (token) await Preview.Revoke(token)
   } catch {
     /* 吊销失败静默：注册表随锁库 RevokeAll，不阻塞预览 */
   }

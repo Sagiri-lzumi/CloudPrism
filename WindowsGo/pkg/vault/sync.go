@@ -38,10 +38,13 @@ import (
 const MTIME_TOLERANCE = 1.0
 
 // IndexEntry 是索引中单个文件的记录（JSON 结构固定，见包注释）。
+// Remote 为可选字段（兼容老索引）：记录文件名加密时该逻辑路径对应的远端对象，
+// 文件变更重新同步时可清理旧密文副本，防止云端无限累积同名重复文件。
 type IndexEntry struct {
 	Size       int64   `json:"size"`
 	Mtime      float64 `json:"mtime"`
 	UploadedAt float64 `json:"uploaded_at"`
+	Remote     string  `json:"remote,omitempty"`
 }
 
 // SyncItem 是本地文件的三态计划条目。
@@ -50,6 +53,7 @@ type SyncItem struct {
 	LocalPath string  // 本地绝对路径
 	Size      int64   // stat 快照（BuildTasks 携带给传输队列）
 	Mtime     float64 // 秒级浮点（含小数，与 Python st_mtime 同精度）
+	OldRemote string  // 若上次同步已记录远端路径，供变更覆盖时清理或复用
 }
 
 // SyncPlan 是一次同步计划：本地目录与索引对比的三态结果。
@@ -261,17 +265,24 @@ func (e *SyncEngine) LoadIndex(ctx context.Context) map[string]IndexEntry {
 
 // FileState 是 UpdateIndex 入参的单文件最新状态（来自传输成功回调）。
 type FileState struct {
-	Size  int64
-	Mtime float64
+	Size   int64
+	Mtime  float64
+	Remote string // 可选：本次上传落位的远端路径
 }
 
-// UpdateIndex 合并上传成功的条目并整体重写索引（加密后先删后传）。
-// 对照 sync_engine.py:127-176。
+// UpdateIndex 合并上传成功的条目并安全覆盖重写索引。
+// 对照 sync_engine.py:127-176，改用 storage.OverwriteSmall 规避先删后传风险。
 func (e *SyncEngine) UpdateIndex(ctx context.Context, entries map[string]FileState) error {
 	index := e.LoadIndex(ctx) // 失败为空索引：本批成为唯一内容（自愈语义）
 	now := float64(time.Now().UnixNano()) / 1e9
 	for rel, st := range entries {
-		index[rel] = IndexEntry{Size: st.Size, Mtime: st.Mtime, UploadedAt: now}
+		entry := IndexEntry{Size: st.Size, Mtime: st.Mtime, UploadedAt: now, Remote: st.Remote}
+		if entry.Remote == "" {
+			if prev, ok := index[rel]; ok {
+				entry.Remote = prev.Remote
+			}
+		}
+		index[rel] = entry
 	}
 
 	// ensure_ascii=False 等价输出 + 不转义 HTML（路径可能含 < > &）
@@ -288,11 +299,9 @@ func (e *SyncEngine) UpdateIndex(ctx context.Context, entries map[string]FileSta
 		return err
 	}
 
-	dir := ""
-	if d, ok := paths.TempDir(true); ok {
-		dir = d
-	} else {
-		dir = os.TempDir()
+	dir, ok := paths.TempDir(true)
+	if !ok {
+		return fmt.Errorf("vault: 无法创建自管临时目录 %s（拒绝回退系统临时目录）", dir)
 	}
 	tmp, err := os.CreateTemp(dir, "cloudprism-*.cpenc")
 	if err != nil {
@@ -307,18 +316,7 @@ func (e *SyncEngine) UpdateIndex(ctx context.Context, entries map[string]FileSta
 		return err
 	}
 
-	remote := e.indexRemotePath()
-	exists, err := e.backend.Exists(ctx, remote)
-	if err != nil {
-		return err
-	}
-	if exists {
-		// 先删后传：续传语义会把新内容追加到旧内容后而非覆盖
-		if err := e.backend.Delete(ctx, remote); err != nil {
-			return err
-		}
-	}
-	return e.backend.UploadChunked(ctx, tmp.Name(), remote, 0, nil)
+	return storage.OverwriteSmall(ctx, e.backend, tmp.Name(), e.indexRemotePath())
 }
 
 // ---------------------------------------------------------------------------
@@ -370,8 +368,10 @@ func (e *SyncEngine) Plan(ctx context.Context, localDir string) (*SyncPlan, erro
 		case !ok:
 			plan.New = append(plan.New, item)
 		case old.Size == st.Size() && absDiff(old.Mtime, mtime) <= MTIME_TOLERANCE:
+			item.OldRemote = old.Remote
 			plan.Unchanged = append(plan.Unchanged, item)
 		default:
+			item.OldRemote = old.Remote
 			plan.Changed = append(plan.Changed, item)
 		}
 		return nil

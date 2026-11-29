@@ -71,13 +71,18 @@ watch(sel, async (e) => {
   if (pdfUrl.value) URL.revokeObjectURL(pdfUrl.value)
   pdfUrl.value = ''
   pdfErr.value = ''
-  if (!e || isDir.value) {
+  // 非预览类文件（如压缩包/exe 等）不需要签发流式代理令牌，避免白拉远端文件头
+  if (!e || isDir.value || kind.value === 'other') {
     loading.value = false
     return
   }
   try {
     const u = await mediaUrl(e)
-    if (gen !== urlGen) return // 期间又切换了条目
+    if (gen !== urlGen) {
+      // 期间又切换了条目：立刻归还刚签发的令牌，避免泄漏
+      void revoke(u).catch(() => {})
+      return
+    }
     url.value = u
     curUrl = u
     if (kind.value === 'text') void loadText(u, gen)

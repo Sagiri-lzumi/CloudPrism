@@ -332,6 +332,7 @@ async function refreshBaidu() {
 onMounted(() => {
   void refreshBaidu()
   void refreshCacheInfo()
+  void refreshLan()
   void App.Version().then((v) => (version.value = v)).catch(() => {})
   readBuild()
 })

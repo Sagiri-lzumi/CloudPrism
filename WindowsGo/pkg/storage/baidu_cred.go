@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -62,20 +63,19 @@ func NewBaiduCredStore(path string, prot BaiduProtector) *BaiduCredStore {
 	return &BaiduCredStore{path: path, prot: prot}
 }
 
-// Save 序列化并加密写入。Protect 失败（如 DPAPI 在非 Windows 不可用）时
-// 自动降级 PLAIN 明文（对齐 Python save 的 except (OSError, ...) 链）。
+// Save 序列化并加密写入。注入了加密器（非 nil）时若 Protect 失败，一律向上报错，
+// 绝不静默降级为 PLAIN 明文落盘（与 pkg/secret 红线对齐）。
+// 仅在构造时显式传 prot=nil（非 Windows/测试）时写出 PLAIN: 前缀。
 func (s *BaiduCredStore) Save(d BaiduCredData) error {
 	raw, err := json.Marshal(d)
 	if err != nil {
 		return err
 	}
-	// 优先走注入的加密器；失败时明文兜底，保证凭证仍可读写
 	payload, err := s.prot.Protect(raw)
-	scheme := s.prot.Scheme()
 	if err != nil {
-		payload = raw
-		scheme = "PLAIN"
+		return fmt.Errorf("%w: 加密百度凭证失败，已放弃写入（不降级为明文）: %v", ErrBackend, err)
 	}
+	scheme := s.prot.Scheme()
 	blob := scheme + ":" + base64.StdEncoding.EncodeToString(payload)
 
 	if dir := filepath.Dir(s.path); dir != "" {

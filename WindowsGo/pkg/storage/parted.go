@@ -579,7 +579,7 @@ func (p *Parted) sliceToTemp(local string, off, length int64) (string, error) {
 
 	dir, ok := paths.TempDir(true)
 	if !ok {
-		dir = os.TempDir() // data/ 不可写时退回系统临时目录（与传输链路同一策略）
+		return "", fmt.Errorf("%w: 无法创建自管临时目录 %s（拒绝回退系统临时目录）", ErrBackend, dir)
 	}
 	f, err := os.CreateTemp(dir, "cloudprism-part-*")
 	if err != nil {
@@ -613,6 +613,16 @@ func splitParent(path string) (dir, base string) {
 		return path[:i], path[i+1:]
 	}
 	return "", path
+}
+
+// UploadOverwrite 透传小文件原子覆盖能力（如底层为 Baidu 时走原生覆盖上传），
+// 写入成功后失效该路径的分卷布局缓存。
+func (p *Parted) UploadOverwrite(ctx context.Context, local, remote string) error {
+	if err := OverwriteSmall(ctx, p.inner, local, remote); err != nil {
+		return err
+	}
+	p.forget(remote)
+	return nil
 }
 
 // joinPath 拼远端路径（父目录为空串时不加分隔符）。

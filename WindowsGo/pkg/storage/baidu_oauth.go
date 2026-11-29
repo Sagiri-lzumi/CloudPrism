@@ -40,11 +40,11 @@ func ExchangeBaiduToken(ctx context.Context, appKey, secretKey, code string) (Ba
 	q.Set("redirect_uri", "oob")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL+"?"+q.Encode(), nil)
 	if err != nil {
-		return BaiduCredData{}, fmt.Errorf("构造授权请求失败: %w", err)
+		return BaiduCredData{}, fmt.Errorf("构造授权请求失败: %w", sanitizeHTTPErr(err))
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return BaiduCredData{}, fmt.Errorf("授权请求失败（网络/凭证无效）: %w", err)
+		return BaiduCredData{}, fmt.Errorf("授权请求失败（网络/凭证无效）: %w", sanitizeHTTPErr(err))
 	}
 	defer resp.Body.Close()
 

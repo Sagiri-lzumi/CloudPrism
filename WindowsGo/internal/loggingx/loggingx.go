@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,7 +93,10 @@ func (h *redactHandler) WithGroup(name string) slog.Handler {
 	return &redactHandler{Handler: h.Handler.WithGroup(name)}
 }
 
-// redact 判定属性是否需要打码。
+// sensitiveQueryRe 兜底匹配任意字符串值（如 *url.Error 文本）中的敏感查询参数。
+var sensitiveQueryRe = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|client_secret|token|code|password|passwd|secret)=)([^&\s"']+)`)
+
+// redact 判定属性是否需要打码（支持 KindGroup 递归与字符串值内敏感查询参数兜底清洗）。
 //
 // 键名按小写做子串匹配：调用方习惯各异（masterPassword / master_pw /
 // password 等），子串匹配最稳；误伤风险极小（日志键名都由本仓代码控制）。
@@ -101,6 +105,28 @@ func redact(a slog.Attr) slog.Attr {
 	for _, s := range sensitiveKeys {
 		if strings.Contains(k, s) {
 			return slog.Attr{Key: a.Key, Value: slog.StringValue("****")}
+		}
+	}
+	v := a.Value.Resolve()
+	switch v.Kind() {
+	case slog.KindGroup:
+		gs := v.Group()
+		clean := make([]slog.Attr, len(gs))
+		for i, g := range gs {
+			clean[i] = redact(g)
+		}
+		return slog.Attr{Key: a.Key, Value: slog.GroupValue(clean...)}
+	case slog.KindString:
+		s := v.String()
+		if replaced := sensitiveQueryRe.ReplaceAllString(s, "${1}****"); replaced != s {
+			return slog.Attr{Key: a.Key, Value: slog.StringValue(replaced)}
+		}
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok && err != nil {
+			s := err.Error()
+			if replaced := sensitiveQueryRe.ReplaceAllString(s, "${1}****"); replaced != s {
+				return slog.Attr{Key: a.Key, Value: slog.StringValue(replaced)}
+			}
 		}
 	}
 	return a
@@ -139,14 +165,40 @@ func newRotator(path string, max int64, keep int) (*rotator, error) {
 func (r *rotator) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.file == nil {
+		// 上次轮转异常曾关闭句柄：尝试重开自愈，避免后续日志永久静默丢失
+		if err := r.reopenAppend(); err != nil {
+			return 0, err
+		}
+	}
 	if r.size > 0 && r.size+int64(len(p)) > r.max {
 		if err := r.rotate(); err != nil {
-			return 0, err
+			// 轮转失败（常见于 Windows 杀毒/编辑器短暂占用）：尽力重开原文件继续记录
+			_ = r.reopenAppend()
+			if r.file == nil {
+				return 0, err
+			}
 		}
 	}
 	n, err := r.file.Write(p)
 	r.size += int64(n)
 	return n, err
+}
+
+// reopenAppend 以追加模式重开当前日志文件，恢复写入能力。
+func (r *rotator) reopenAppend() error {
+	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	r.file = f
+	r.size = st.Size()
+	return nil
 }
 
 // rotate 顺延旧文件并重开当前文件：
@@ -155,8 +207,12 @@ func (r *rotator) Write(p []byte) (int, error) {
 //
 // Windows 的 rename 不覆盖已存在目标，故每次改名先删目标（幂等无害）。
 func (r *rotator) rotate() error {
-	if err := r.file.Close(); err != nil {
-		return err
+	if r.file != nil {
+		err := r.file.Close()
+		r.file = nil
+		if err != nil {
+			return err
+		}
 	}
 	for i := r.keep - 1; i >= 1; i-- {
 		old := numberedPath(r.path, i)
@@ -191,5 +247,10 @@ func numberedPath(path string, n int) string {
 func (r *rotator) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.file.Close()
+	if r.file == nil {
+		return nil
+	}
+	err := r.file.Close()
+	r.file = nil
+	return err
 }
