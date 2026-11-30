@@ -40,7 +40,10 @@ func (s *State) bindTaskCallbacks() {
 				reapStagedUpload(t.LocalPath)
 			}
 		}
-		s.persistPending() // 终态即落续传检查点（不驱动当次会话的恢复横幅）
+		// 删除任务不进入续传记录，跳过无意义的设置文件落盘
+		if !transfer.IsDirDelete(t.Direction) {
+			s.persistPending() // 终态即落续传检查点（不驱动当次会话的恢复横幅）
+		}
 	}
 }
 

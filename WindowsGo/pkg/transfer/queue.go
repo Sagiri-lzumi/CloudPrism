@@ -598,19 +598,24 @@ func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
 	case err == nil:
 		q.finish(task, gen, true, "", false)
 	case ctx.Err() != nil:
-		// 取消（CancelAll/根 ctx 中断）：仅当代际号仍匹配时才写终态并发回调
+		// 取消（CancelAll/根 ctx 中断）：先置终态并完成终态回调，再释放 running 槽位，
+		// 确保 IsIdle() 返回 true 时所有 OnTaskFinished 副作用（暂存回收/续传落盘）已执行完毕。
 		q.mu.Lock()
 		if q.gen != gen {
 			q.mu.Unlock()
 			return
 		}
-		delete(q.running, task)
 		q.mu.Unlock()
 		task.lock()
 		task.State = StateCancelled
 		task.ErrorMsg = ""
 		task.unlock()
 		q.notifyFinished(task, gen, false)
+		q.mu.Lock()
+		if q.gen == gen {
+			delete(q.running, task)
+		}
+		q.mu.Unlock()
 		q.emitAggregate()
 		q.kick()
 	default:
@@ -625,7 +630,6 @@ func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string, retr
 		q.mu.Unlock()
 		return
 	}
-	delete(q.running, task)
 	q.mu.Unlock()
 
 	task.lock()
@@ -639,10 +643,15 @@ func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string, retr
 		task.DoneBytes = 0
 		task.ErrorMsg = errMsg
 		if retryable && task.Retries < AutoRetries {
-			// 自动重试一次（网络抖动容错）：回 waiting 等待补位
+			// 自动重试一次（网络抖动容错）：回 waiting 后释放 running 槽位等待补位
 			task.Retries++
 			task.State = StateWaiting
 			task.unlock()
+			q.mu.Lock()
+			if q.gen == gen {
+				delete(q.running, task)
+			}
+			q.mu.Unlock()
 			q.emitAggregate()
 			q.kick()
 			return
@@ -651,7 +660,13 @@ func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string, retr
 	}
 	task.unlock()
 
+	// 先完成终态回调再释放 running 槽位，确保 IsIdle()/HasActive() 与回调副作用严格同步
 	q.notifyFinished(task, gen, success)
+	q.mu.Lock()
+	if q.gen == gen {
+		delete(q.running, task)
+	}
+	q.mu.Unlock()
 	q.emitAggregate()
 	q.kick()
 }
