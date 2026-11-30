@@ -1009,9 +1009,8 @@ function readBuild() {
   color: var(--muted);
 }
 
-/* 授权 URL / 局域网分享链接兜底展示行（同一版式：等宽文本框 + 复制按钮） */
-.bf-url,
-.lan-row {
+/* 百度授权 URL 兜底展示行（等宽文本框 + 复制按钮） */
+.bf-url {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1029,39 +1028,6 @@ function readBuild() {
   border: 1px solid var(--stroke);
   border-radius: var(--radius-ctrl);
   text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 令牌值：等宽打码展示，宽度受限避免把「重新生成」按钮挤出卡片 */
-.lan-token {
-  max-width: 220px;
-  overflow: hidden;
-  font-family: Consolas, 'Cascadia Mono', monospace;
-  font-size: 0.786rem;
-  color: var(--text2);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 网卡名：窄列，避免长名（VMware Network Adapter VMnet1）挤压地址栏 */
-.lan-iface {
-  flex: none;
-  max-width: 104px;
-  overflow: hidden;
-  font-size: 0.786rem;
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 「虚拟网卡」标记：提示该地址其他设备通常连不上 */
-.lan-tag {
-  flex: none;
-  padding: 1px 6px;
-  font-size: 0.714rem;
-  color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 12%, transparent);
-  border-radius: var(--radius-round);
   white-space: nowrap;
 }
 

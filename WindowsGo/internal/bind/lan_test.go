@@ -1,91 +1,75 @@
 package bind
 
 import (
-	"net"
+	"io"
+	"log/slog"
+	"path/filepath"
 	"testing"
+
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/appstate"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/secret"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/settings"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/transfer"
 )
 
-// TestLooksVirtual 覆盖真实机器上出现过的网卡名形态，以及必须**不**误判的普通网卡。
-func TestLooksVirtual(t *testing.T) {
-	virtual := []string{
-		"Mihomo",                             // 代理隧道（Meta Tunnel / Clash 内核）
-		"Clash",                              // 代理隧道
-		"VMware Network Adapter VMnet1",      // VMware 仅主机网络
-		"VMware Network Adapter VMnet8",      // VMware NAT
-		"vEthernet (Default Switch)",         // Hyper-V 虚拟交换机
-		"VirtualBox Host-Only Network",       // VirtualBox
-		"Tailscale",                          // 组网隧道
-		"WireGuard Tunnel",                   // VPN
-		"Loopback Pseudo-Interface 1",        // 回环伪接口
-		"vEthernet (WSL (Hyper-V firewall))", // WSL
+// TestLanTokenCacheAndRotate 验证令牌生成、内存缓存幂等与 Rotate 刷新。
+func TestLanTokenCacheAndRotate(t *testing.T) {
+	dir := t.TempDir()
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, name := range virtual {
-		if !looksVirtual(&net.Interface{Name: name}) {
-			t.Errorf("%q 应判为虚拟网卡/隧道", name)
-		}
-	}
+	st := appstate.New(appstate.Config{
+		Store: store,
+		Queue: transfer.New(),
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	lan := NewLan(st, secret.NewFile(filepath.Join(dir, "lan_token"), nil))
 
-	// 这些是真实物理网卡名（含中文名）：误判会让用户看到「虚拟网卡」标记
-	// 而怀疑自己的网卡有问题，因此必须为 false。
-	real := []string{
-		"以太网",
-		"WLAN",
-		"Wi-Fi",
-		"Ethernet",
-		"Realtek PCIe GbE Family Controller",
-		"Intel(R) Wi-Fi 6 AX201 160MHz",
-		"en0",
+	t1, err := lan.Token()
+	if err != nil || t1 == "" {
+		t.Fatalf("首次生成令牌失败: %v", err)
 	}
-	for _, name := range real {
-		if looksVirtual(&net.Interface{Name: name}) {
-			t.Errorf("%q 是真实网卡，不应判为虚拟网卡", name)
-		}
+	t2, err := lan.Token()
+	if err != nil || t2 != t1 {
+		t.Fatalf("重复读取令牌应命中缓存保持幂等: got %q want %q", t2, t1)
+	}
+	t3, err := lan.Rotate()
+	if err != nil || t3 == "" || t3 == t1 {
+		t.Fatalf("轮换令牌应生成新值: got %q old %q err=%v", t3, t1, err)
+	}
+	if t4, err := lan.Token(); err != nil || t4 != t3 {
+		t.Fatalf("轮换后缓存应同步更新: got %q want %q", t4, t3)
 	}
 }
 
-// TestLanIPv4Addrs 验证枚举结果可用且排序正确。
-//
-// 排序不是装饰：UI 把第一行当作「最可能连得通」的地址推荐给用户，
-// 排错顺序就会让用户复制到一条连不上的链接（虚拟网卡地址）。
-func TestLanIPv4Addrs(t *testing.T) {
-	addrs := lanIPv4Addrs()
-	if len(addrs) == 0 {
-		t.Skip("本机没有可用的局域网 IPv4 地址，跳过")
+// TestLanRulesValidationAndDedup 验证网卡规则端口校验、空名过滤与同名去重。
+func TestLanRulesValidationAndDedup(t *testing.T) {
+	dir := t.TempDir()
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	st := appstate.New(appstate.Config{
+		Store: store,
+		Queue: transfer.New(),
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	lan := NewLan(st, nil)
 
-	dup := map[string]bool{}
-	lastReal, firstVirtual := -1, -1
-	for i, a := range addrs {
-		ip := net.ParseIP(a.IP)
-		if ip == nil {
-			t.Errorf("枚举出非法 IP: %q", a.IP)
-			continue
-		}
-		if ip.IsLoopback() {
-			t.Errorf("不应枚举回环地址: %s", a.IP)
-		}
-		if ip.IsLinkLocalUnicast() {
-			t.Errorf("不应枚举链路本地地址（169.254/16）: %s", a.IP)
-		}
-		if a.Iface == "" {
-			t.Errorf("%s 缺少网卡名（UI 要用它帮用户挑地址）", a.IP)
-		}
-		if dup[a.IP] {
-			t.Errorf("地址重复: %s", a.IP)
-		}
-		dup[a.IP] = true
-
-		if a.Virtual {
-			if firstVirtual < 0 {
-				firstVirtual = i
-			}
-		} else {
-			lastReal = i
-		}
+	if err := lan.SaveRules([]NicRule{{Iface: "wg0", Enabled: true, Port: 70000}}); err == nil {
+		t.Fatal("超范围端口应报错")
 	}
-	// 真实网卡必须整体排在虚拟网卡之前。
-	if firstVirtual >= 0 && lastReal > firstVirtual {
-		t.Errorf("真实网卡地址应排在虚拟网卡之前：最后一个真实地址在下标 %d，第一个虚拟地址在下标 %d",
-			lastReal, firstVirtual)
+	if err := lan.SaveRules([]NicRule{
+		{Iface: "  ", Enabled: true, Port: 80},
+		{Iface: "WireGuard", Enabled: false, Port: 8080},
+		{Iface: " WireGuard ", Enabled: true, Port: 80},
+		{Iface: "WLAN", Enabled: false, Port: 0},
+	}); err != nil {
+		t.Fatalf("保存合法规则失败: %v", err)
+	}
+	got := lan.Rules()
+	if len(got) != 2 || got[0].Iface != "WireGuard" || !got[0].Enabled || got[0].Port != 80 || got[1].Iface != "WLAN" {
+		t.Fatalf("规则清洗/去重结果不符预期: %+v", got)
 	}
 }

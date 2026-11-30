@@ -5,9 +5,9 @@
 // 前端 Vue 组件逻辑复用，数据层改 fetch/SSE（不依赖 wailsjs runtime）。
 //
 // 启动顺序：依赖图 → 读 data/config.json（起始端口/地址/顺延范围）→
-// 内嵌前端 dist → 按「局域网访问档」设置决定监听地址
-// （关闭=127.0.0.1；开启=0.0.0.0 + 访问令牌闸门，令牌不可用则回退本机）→
-// 端口顺延 + 单实例探测 → 开浏览器 → Serve（goroutine）→ 托盘消息循环（主线程）。
+// 内嵌前端 dist → 主监听恒绑 127.0.0.1 + 端口顺延 + 单实例探测 →
+// 启动动态多网卡/多端口管理（按白名单规则热启停如 WireGuard:80 等监听器）→
+// 开浏览器 → Serve（goroutine）→ 托盘消息循环（主线程）。
 // 退出：托盘「退出」/ NavRail「退出」/ SIGINT → 统一收尾（停帧循环→
 // Shutdown→ 锁库 → 关日志 → 移除托盘）。
 package main
@@ -21,7 +21,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -100,29 +99,14 @@ func main() {
 	srv.SetVersionFn(app.Version)
 	srv.ConfigureProxy(launchCfg.AllowedHosts, launchCfg.TrustProxyHeaders, launchCfg.RequireAuthForProxy)
 
-	// 主监听策略：
-	//   - 若用户已配置逐网卡规则（网络管理单列页）或未开启旧版全局局域网档：
-	//     主监听器恒绑 127.0.0.1（保证本机永不被锁在门外），其余允许访问的网卡
-	//     （如 WireGuard 绑 80 端口）由 netManager 独立绑定并动态热刷新；
-	//   - 若历史升级用户曾开启旧版 listen/lan 且尚未配置逐网卡规则：兼容旧版 0.0.0.0。
-	host, token := config.DefaultHost, ""
-	if len(app.lan.Rules()) == 0 && app.lan.Enabled() {
-		tok, err := app.lan.Token()
-		if err != nil {
-			app.log.Error("已开启局域网访问，但访问令牌不可用，本次回退为仅本机监听", "err", err)
-		} else {
-			host, token = "0.0.0.0", tok
-		}
+	// 主监听器恒绑 127.0.0.1（保证本机永不被锁在门外）；其余允许访问的网卡
+	// （如 WireGuard 绑 80 端口）由 netManager 按白名单规则独立绑定并动态热刷新。
+	if app.st.Store().Int("listen/lan", 0) == 1 && len(app.lan.Rules()) == 0 {
+		app.log.Warn("旧版全局局域网档（listen/lan）已退役，请在「网络管理」页为需要放行的网卡开启监听")
 	}
 
 	// 端口从配置的起始端口起顺延，直到找到一个可绑端口。
-	port, err := listenOn(srv, host, token, ports)
-	if err != nil && host != config.DefaultHost {
-		// 局域网档绑失败（例如被安全软件拦截）：退一步保证程序仍可用。
-		app.log.Error("局域网监听失败，回退为仅本机监听", "err", err)
-		host, token = config.DefaultHost, ""
-		port, err = listenOn(srv, host, token, ports)
-	}
+	port, err := listenOn(srv, config.DefaultHost, "", ports)
 	if err != nil {
 		fatal("CloudPrism Web 服务启动失败", err.Error())
 	}
@@ -130,13 +114,8 @@ func main() {
 	srv.StartNetworkManager()
 
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
-	app.log.Info("CloudPrism Web 就绪", "url", url, "lan", srv.LanActive(),
+	app.log.Info("CloudPrism Web 就绪", "url", url,
 		"netBindings", srv.NetworkActiveCount(), "frontend", frontendFingerprint())
-	if srv.LanActive() {
-		for _, u := range app.lan.ShareURLs(port) {
-			app.log.Info("局域网访问地址（带令牌的完整链接见网络管理页）", "url", sanitizeShareURL(u))
-		}
-	}
 
 	// 打开默认浏览器到 Web 界面（支持 config.json open_browser:false 后台静默挂机）。
 	if os.Getenv("CP_NO_BROWSER") == "1" || !launchCfg.OpenBrowser {
@@ -251,9 +230,8 @@ func detectRunningInstance(ports []int) string {
 	return ""
 }
 
-// listenOn 按 ports 顺序尝试绑 host（"127.0.0.1" 或 "0.0.0.0"），
-// 范围与单实例探测一致；token 透传给访问闸门（空串 = 纯本机 fail-closed
-// 模式）。返回实际监听端口。所有端口均不可绑时返回 error。
+// listenOn 按 ports 顺序尝试绑 host（恒为 127.0.0.1），范围与单实例探测一致；
+// token 透传给访问闸门（空串 = 纯本机 fail-closed 模式）。返回实际监听端口。
 func listenOn(srv *web.Server, host string, token string, ports []int) (int, error) {
 	for _, p := range ports {
 		addr, err := srv.Listen(host, p, token)
@@ -273,20 +251,6 @@ func listenOn(srv *web.Server, host string, token string, ports []int) (int, err
 	}
 	return 0, fmt.Errorf("无可绑端口（尝试 %v 均失败），可在 %s 里改 port / port_range",
 		ports, paths.LaunchConfigFile())
-}
-
-// sanitizeShareURL 去掉分享链接里的查询串（即访问令牌）后再写日志。
-//
-// 令牌是局域网访问的唯一凭据，拿到即等于拿到全部界面能力；而日志文件是
-// 明文落盘、还会轮转保留三份 —— 把带 token 的链接写进去等于把凭据持久化
-// 到磁盘。界面里本来就有可一键复制的完整链接，日志留地址即可。
-func sanitizeShareURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	u.RawQuery, u.Fragment = "", ""
-	return u.String()
 }
 
 // fatal 报告致命错误并终止进程。

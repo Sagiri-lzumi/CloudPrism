@@ -10,9 +10,9 @@ import (
 )
 
 // newTestGuard 构造一个带令牌的闸门（日志丢弃，避免污染测试输出）。
-// 端口基准固定 7840；lan=false 对应纯本机档（Host 白名单只认回环/localhost）。
+// 端口基准固定 7840（Host 白名单只认回环/localhost 与动态网卡绑定）。
 func newTestGuard(token string) *guard {
-	return newGuard(token, 7840, false, slog.New(slog.NewTextHandler(discard{}, nil)))
+	return newGuard(token, 7840, slog.New(slog.NewTextHandler(discard{}, nil)))
 }
 
 // discard 是丢弃写入的 io.Writer（测试里不需要看闸门日志）。

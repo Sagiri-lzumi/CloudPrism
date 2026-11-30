@@ -53,9 +53,6 @@ const (
 
 	// 监听 / 访问
 	//
-	// KeyLanEnabled 控制旧版全局局域网档（0.0.0.0）兼容开关。
-	KeyLanEnabled = "listen/lan"
-
 	// KeyNetRules 逐网卡访问与独立端口绑定规则（JSON 数组，元素为 {iface, enabled, port}）。
 	// 本机回环 127.0.0.1 始终可用且不在规则表内；其余网卡默认禁止（白名单制）。
 	KeyNetRules = "network/nic_rules"

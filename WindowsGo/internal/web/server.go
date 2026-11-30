@@ -75,9 +75,6 @@ type Server struct {
 	ln   net.Listener
 	srv  *http.Server
 
-	// lanActive 表示当前进程是否真的对局域网监听（旧版 0.0.0.0 兼容模式）。
-	lanActive bool
-
 	// netMgr 管理逐网卡/逐端口动态热重载监听（与主 127.0.0.1 监听器并行）。
 	netMgr *netManager
 
@@ -161,12 +158,9 @@ func (s *Server) Listen(host string, port int, token string) (string, error) {
 	}
 	s.ln = ln
 	s.addr = ln.Addr().String()
-	s.lanActive = !isLoopbackAddr(s.addr)
 	// 访问闸门始终启用（token 为空即 fail-closed 的纯本机模式）：
-	// 即使外部把监听地址误配成 0.0.0.0，也不会出现无鉴权对外服务。
-	// Host/Origin 白名单需要实际端口（端口顺延后可能与配置不同）与是否
-	// 局域网档，故在监听成功后构造。
-	s.guard = newGuard(token, s.Port(), s.lanActive, s.log)
+	// 动态网卡白名单与远端令牌由 netManager 实时维护。
+	s.guard = newGuard(token, s.Port(), s.log)
 	if len(s.allowedHosts) > 0 || s.trustProxyHeaders || s.proxyAuthEnabled {
 		s.guard.configureProxy(s.allowedHosts, s.trustProxyHeaders, s.proxyAuthEnabled)
 	}
@@ -176,7 +170,7 @@ func (s *Server) Listen(host string, port int, token string) (string, error) {
 	}
 	s.srv = &http.Server{Handler: s.guard.wrap(mux), ReadHeaderTimeout: 10 * time.Second}
 	s.netMgr = newNetManager(s, s.lan, s.log)
-	s.log.Info("Web 服务启动", "addr", s.addr, "lan", s.lanActive)
+	s.log.Info("Web 服务启动", "addr", s.addr)
 	// 监听成功后启动 10Hz 状态帧合帧循环（Serve 阻塞前就绪，首帧即可达 SSE）。
 	s.startFrameLoop()
 	return s.addr, nil
@@ -226,10 +220,6 @@ func (s *Server) Port() int {
 	}
 	return p
 }
-
-// LanActive 报告当前进程是否对局域网监听（与设置里的开关可能不一致，
-// 因为切换开关需要重启进程）。
-func (s *Server) LanActive() bool { return s.lanActive }
 
 // Serve 开始服务（阻塞直到 Shutdown）。Listen 后调用。
 func (s *Server) Serve() error {
@@ -324,7 +314,7 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	// 前端据此自动切换上传方式（本机直读 vs 浏览器选文件）与隐藏宿主机专用操作。
 	mux.HandleFunc("/api/app/session", s.wrapErr(func(r *http.Request) (any, error) {
 		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
-		hasRemote := s.lanActive || s.NetworkActiveCount() > 0 || s.proxyAuthEnabled
+		hasRemote := s.NetworkActiveCount() > 0 || s.proxyAuthEnabled
 		return map[string]any{
 			"isLocal":   isLocal,
 			"hasRemote": hasRemote,
@@ -579,58 +569,6 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("/api/settings/syncnow", s.wrapErr(func(r *http.Request) (any, error) { return s.settings.SyncNow() }))
 
-	// Lan 域（旧版局域网访问档兼容端点）
-	//
-	// 安全边界：非本机回环来源绝不返回明文 token 与 ?token= 链接，且在非全局 0.0.0.0 模式下
-	// 仅暴露活跃白名单网卡 IP，避免经此旧端点绕过 /api/net/status 的令牌脱敏与网卡隔离。
-	mux.HandleFunc("/api/lan/status", s.wrapErr(func(r *http.Request) (any, error) {
-		out := s.lan.Status(s.Port(), s.LanActive())
-		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
-		if !isLocal {
-			out["token"] = ""
-			out["localUrl"] = ""
-			out["port"] = 0
-			var activeIPs map[string]bool
-			if !s.LanActive() && s.netMgr != nil {
-				activeIPs = s.netMgr.activeIPSet()
-			}
-			if rawAddrs, ok := out["addrs"].([]bind.LanAddr); ok {
-				filtered := make([]bind.LanAddr, 0, len(rawAddrs))
-				for _, a := range rawAddrs {
-					if activeIPs != nil && !activeIPs[a.IP] {
-						continue
-					}
-					if idx := strings.IndexByte(a.URL, '?'); idx >= 0 {
-						a.URL = a.URL[:idx]
-					}
-					filtered = append(filtered, a)
-				}
-				out["addrs"] = filtered
-			}
-		}
-		return out, nil
-	}))
-	mux.HandleFunc("/api/lan/setenabled", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
-		// 用 *bool 而非 bool：body 缺 on 字段与「显式传 false」必须区分开。
-		// 若用 bool 且忽略解析错误，一个坏 body 会被当成 false 静默写入 ——
-		// 等于「用户点开、开关自己弹回去」，正是要杜绝的展示缺口。
-		var req struct{ On *bool }
-		if err := json.Unmarshal(body, &req); err != nil {
-			return nil, fmt.Errorf("请求体解析失败: %w", err)
-		}
-		if req.On == nil {
-			return nil, errors.New("缺少 on 字段")
-		}
-		return nil, s.lan.SetEnabled(*req.On)
-	}))
-	mux.HandleFunc("/api/lan/rotatetoken", s.wrapErr(func(r *http.Request) (any, error) {
-		tok, err := s.rotateAccessToken()
-		if err != nil {
-			return nil, err
-		}
-		return map[string]string{"token": tok}, nil
-	}))
-
 	// Network 域（单列「网络管理」：逐网卡开关 + 独立端口绑定 + 动态热重载）
 	mux.HandleFunc("/api/net/status", s.wrapErr(func(r *http.Request) (any, error) {
 		if s.netMgr == nil {
@@ -810,7 +748,7 @@ func (s *Server) rotateAccessToken() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.guard != nil && (s.lanActive || s.NetworkActiveCount() > 0 || s.proxyAuthEnabled) {
+	if s.guard != nil && (s.NetworkActiveCount() > 0 || s.proxyAuthEnabled) {
 		s.guard.setToken(tok)
 	}
 	s.kickRemoteSSE()

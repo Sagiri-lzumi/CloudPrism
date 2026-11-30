@@ -36,7 +36,6 @@ type NetworkSnapshot struct {
 	LocalPort    int        `json:"localPort"`    // 主回环端口
 	Token        string     `json:"token"`        // 当前远端访问令牌
 	ActiveCount  int        `json:"activeCount"`  // 当前活跃的远端监听地址数量
-	LegacyLan    bool       `json:"legacyLan"`    // 是否处于旧版全局 0.0.0.0 兼容模式
 	AllowedHosts []string   `json:"allowedHosts"` // config.json 配置的额外放行域名
 	IsLocal      bool       `json:"isLocal"`      // 当前请求是否来自本机回环
 	Interfaces   []NicState `json:"interfaces"`   // 全部网卡（在线 + 离线已保存规则）
@@ -219,8 +218,7 @@ func (m *netManager) Stop() {
 }
 
 // ApplyRules 保存并立即热应用新的逐网卡配置（无需重启程序）。
-// 全流程持 reconcileMu 串行，防并发写盘与内存规则倒挂；同步清零旧版 KeyLanEnabled，
-// 避免「全部网卡关掉后重启却静默回退 0.0.0.0 全网监听」的安全陷阱。
+// 先持久化成功再更新内存规则，全流程持 reconcileMu 串行，防并发写盘与内存规则倒挂。
 func (m *netManager) ApplyRules(rules []bind.NicRule) error {
 	m.reconcileMu.Lock()
 	defer m.reconcileMu.Unlock()
@@ -228,9 +226,6 @@ func (m *netManager) ApplyRules(rules []bind.NicRule) error {
 	if m.lan != nil {
 		if err := m.lan.SaveRules(rules); err != nil {
 			return err
-		}
-		if m.lan.Enabled() {
-			_ = m.lan.SetEnabled(false)
 		}
 	}
 	m.mu.Lock()
@@ -251,7 +246,7 @@ func (m *netManager) ApplyRules(rules []bind.NicRule) error {
 }
 
 // RemoveRule 删除一条离线网卡的已保存规则并刷新监听状态。
-// 同样串行化并清零旧版 KeyLanEnabled，避免删掉最后一条规则后重启静默回退 0.0.0.0。
+// 先构造确定性有序列表并写盘成功，再修改内存 m.rules，防止写盘失败导致内存与磁盘分裂。
 func (m *netManager) RemoveRule(iface string) error {
 	iface = strings.TrimSpace(iface)
 	if iface == "" {
@@ -261,34 +256,30 @@ func (m *netManager) RemoveRule(iface string) error {
 	defer m.reconcileMu.Unlock()
 
 	m.mu.Lock()
-	delete(m.rules, iface)
-	list := make([]bind.NicRule, 0, len(m.rules))
-	for _, r := range m.rules {
-		list = append(list, r)
+	if _, exists := m.rules[iface]; !exists {
+		m.mu.Unlock()
+		return nil
+	}
+	list := make([]bind.NicRule, 0, len(m.rules)-1)
+	for k, r := range m.rules {
+		if k != iface {
+			list = append(list, r)
+		}
 	}
 	m.mu.Unlock()
 
+	sort.Slice(list, func(i, j int) bool { return list[i].Iface < list[j].Iface })
 	if m.lan != nil {
 		if err := m.lan.SaveRules(list); err != nil {
 			return err
 		}
-		if m.lan.Enabled() {
-			_ = m.lan.SetEnabled(false)
-		}
 	}
+	m.mu.Lock()
+	delete(m.rules, iface)
+	m.mu.Unlock()
+
 	m.reconcileLocked()
 	return nil
-}
-
-// activeIPSet 返回当前活跃动态网卡绑定的 IP 集合（供兼容端点过滤已禁用网卡 IP）。
-func (m *netManager) activeIPSet() map[string]bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make(map[string]bool, len(m.bindings))
-	for _, b := range m.bindings {
-		out[b.ip] = true
-	}
-	return out
 }
 
 // Reconcile 扫描当前系统网卡，按已启用规则热增删监听器，并原子同步 guard 白名单与令牌。
@@ -328,10 +319,10 @@ func (m *netManager) reconcileLocked() {
 		}
 	}
 
-	// 只要启用了任意一张非回环网卡，就必须先拿到有效访问令牌（fail-closed）
+	// 只要启用了任意一张非回环网卡或开启了反代鉴权，就必须先拿到有效访问令牌（fail-closed）
 	var activeTok string
 	var tokErr error
-	if enabledAny || m.srv.LanActive() || m.srv.proxyAuthEnabled {
+	if enabledAny || m.srv.proxyAuthEnabled {
 		if m.lan != nil {
 			activeTok, tokErr = m.lan.Token()
 		}
@@ -348,8 +339,8 @@ func (m *netManager) reconcileLocked() {
 				m.lastErr[r.Iface] = errMsg
 			}
 		}
-	} else if !m.srv.LanActive() {
-		// 非旧版 0.0.0.0 模式下，为每张已启用且在线的网卡绑定精确的 (ip, port)
+	} else {
+		// 为每张已启用且在线的网卡绑定精确的 (ip, port)
 		for _, ifc := range ifaces {
 			r, ok := m.rules[ifc.name]
 			if !ok || !r.Enabled {
@@ -447,28 +438,18 @@ func (m *netManager) reconcileLocked() {
 	for _, b := range m.bindings {
 		activeHP = append(activeHP, hostPort{host: b.ip, port: b.port})
 	}
-	hasRemote := len(activeHP) > 0 || m.srv.LanActive() || m.srv.proxyAuthEnabled
+	hasRemote := len(activeHP) > 0 || m.srv.proxyAuthEnabled
 	m.mu.Unlock()
 
 	for _, b := range staleOpened {
 		_ = b.ln.Close()
 	}
 
-	// 3) 原子刷新访问闸门的活跃网卡白名单与令牌（在 reconcileMu 保护下重读权威最新令牌，
-	// 防止覆盖并发轮换后的新令牌；无远端监听时令牌置空保持 fail-closed）
+	// 3) 原子刷新访问闸门的活跃网卡白名单与令牌（reconcileMu 已与令牌轮换串行，
+	// 无远端监听时令牌置空保持 fail-closed）
 	m.srv.guard.setDynamicBindings(activeHP)
-	if hasRemote {
-		latestTok := activeTok
-		if m.lan != nil {
-			if t, err := m.lan.Token(); err == nil && t != "" {
-				latestTok = t
-			}
-		}
-		if latestTok != "" {
-			m.srv.guard.setToken(latestTok)
-		} else {
-			m.srv.guard.setToken("")
-		}
+	if hasRemote && activeTok != "" {
+		m.srv.guard.setToken(activeTok)
 	} else {
 		m.srv.guard.setToken("")
 	}
@@ -489,7 +470,6 @@ func (m *netManager) ActiveCount() int {
 func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapshot {
 	ifaces := m.ifaceScan()
 	port := m.srv.Port()
-	legacyLan := m.srv.LanActive()
 	localURL := ""
 	localPort := port
 	if isLocal && port > 0 {
@@ -525,7 +505,6 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 
 	seenIface := map[string]bool{}
 	list := make([]NicState, 0, len(ifaces)+len(rulesCopy))
-	legacyCount := 0
 	for _, ifc := range ifaces {
 		seenIface[ifc.name] = true
 		r := rulesCopy[ifc.name]
@@ -551,18 +530,6 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 					st.URLs = append(st.URLs, base+"/?token="+tok)
 				}
 			}
-		} else if legacyLan && port > 0 {
-			// 旧版全局 0.0.0.0 兼容展示：同步计入 activeCount，消除抬头「仅本机」与卡片「监听中」矛盾
-			st.Listening = true
-			st.ActivePort = port
-			for _, ip := range ifc.ips {
-				legacyCount++
-				base := formatOriginURL(ip, port)
-				st.BaseURLs = append(st.BaseURLs, base)
-				if tok != "" {
-					st.URLs = append(st.URLs, base+"/?token="+tok)
-				}
-			}
 		}
 		if !isLocal {
 			// 远端最小暴露：隐藏已禁用网卡与本机诊断错误，仅展示当前实际开放的活跃入口
@@ -572,9 +539,6 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 			st.Error = ""
 		}
 		list = append(list, st)
-	}
-	if legacyLan && activeCount == 0 {
-		activeCount = legacyCount
 	}
 
 	// 已保存但当前离线（例如 WireGuard 暂未连接）的网卡规则仅对本机展示，避免向远端泄露宿主机拓扑
@@ -627,7 +591,6 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 		LocalPort:    localPort,
 		Token:        tok,
 		ActiveCount:  activeCount,
-		LegacyLan:    legacyLan,
 		AllowedHosts: nonNilStrings(allowedHosts),
 		IsLocal:      isLocal,
 		Interfaces:   list,

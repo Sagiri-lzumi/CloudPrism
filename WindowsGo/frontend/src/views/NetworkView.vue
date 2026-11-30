@@ -22,10 +22,9 @@ import Icon from '../components/fluent/Icon.vue'
 
 const snap = ref<NetworkSnapshot>({
   localUrl: '',
-  localPort: 7840,
+  localPort: 0,
   token: '',
   activeCount: 0,
-  legacyLan: false,
   allowedHosts: [],
   isLocal: true,
   interfaces: [],
@@ -66,10 +65,9 @@ function normalizeSnapshot(raw?: Partial<NetworkSnapshot> | null): NetworkSnapsh
   const list = Array.isArray(src.interfaces) ? src.interfaces : []
   return {
     localUrl: typeof src.localUrl === 'string' ? src.localUrl : '',
-    localPort: typeof src.localPort === 'number' && src.localPort > 0 ? src.localPort : 7840,
+    localPort: typeof src.localPort === 'number' && src.localPort > 0 ? src.localPort : 0,
     token: typeof src.token === 'string' ? src.token : '',
     activeCount: typeof src.activeCount === 'number' ? src.activeCount : 0,
-    legacyLan: !!src.legacyLan,
     allowedHosts: Array.isArray(src.allowedHosts) ? src.allowedHosts : [],
     isLocal: src.isLocal !== false,
     interfaces: list.map((nic) => ({
@@ -127,7 +125,7 @@ async function fetchStatus(forceReconcile = false, silent = false) {
       showError('刷新网络状态失败：' + msg)
     }
   } finally {
-    if (!silent) loading.value = false
+    if (!silent && seq === snapSeq) loading.value = false
   }
 }
 
@@ -180,9 +178,7 @@ async function onToggleNic(nic: NicState, on: boolean) {
     ++snapSeq
     const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
-    if (res.legacyLan) {
-      showInfo(`已保存 ${nic.iface} 规则；重启程序后将从旧版 0.0.0.0 切换为精准网卡白名单模式`)
-    } else if (on && updated?.error) {
+    if (on && updated?.error) {
       showError(`${nic.iface} 监听失败：${updated.error}`)
     } else if (on && updated?.listening) {
       showSuccess(`已开启 ${nic.iface}（端口 ${updated.activePort}）`)
@@ -214,9 +210,7 @@ async function onApplyPort(nic: NicState, presetPort?: number) {
     ++snapSeq
     const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
-    if (res.legacyLan) {
-      showInfo(`已保存 ${nic.iface} 端口配置；重启程序后将从旧版 0.0.0.0 切换为精准网卡白名单模式`)
-    } else if (updated?.error) {
+    if (updated?.error) {
       showError(`${nic.iface} 端口绑定失败：${updated.error}`)
     } else if (updated?.listening) {
       showSuccess(`${nic.iface} 已热切换到端口 ${updated.activePort}`)
@@ -336,11 +330,6 @@ onBeforeUnmount(() => {
           <span>当前为远端访问，出于安全考虑仅可查看状态；请在本机 127.0.0.1 页面修改网卡开关与端口。</span>
         </div>
 
-        <div v-if="snap.legacyLan" class="notice-bar">
-          <Icon name="info" :size="15" />
-          <span>当前进程处于旧版全局局域网（0.0.0.0）兼容模式；配置下方逐网卡规则并重启后将切换为精准网卡白名单模式。</span>
-        </div>
-
         <!-- 网卡白名单列表 -->
         <div class="group-title">
           网卡访问与端口释放（共 {{ snap.interfaces.length }} 项 · 活跃监听 {{ snap.activeCount }}）
@@ -369,10 +358,7 @@ onBeforeUnmount(() => {
                 <div class="nic-name">
                   <span class="name-text">{{ nic.iface }}</span>
                   <span class="pill" :class="nic.kind">{{ kindLabel(nic.kind) }}</span>
-                  <span v-if="snap.legacyLan && nic.listening" class="pill warn">
-                    旧版全局监听 :{{ nic.activePort }}
-                  </span>
-                  <span v-else-if="nic.listening" class="pill ok">监听中 :{{ nic.activePort }}</span>
+                  <span v-if="nic.listening" class="pill ok">监听中 :{{ nic.activePort }}</span>
                   <span v-else-if="nic.enabled && !nic.online" class="pill warn">离线 · 上线自动监听</span>
                   <span v-else-if="nic.enabled && nic.error" class="pill danger">监听失败</span>
                   <span v-else class="pill muted">已禁止访问</span>
@@ -411,7 +397,7 @@ onBeforeUnmount(() => {
               inputmode="numeric"
               autocomplete="off"
               class="port-input"
-              :placeholder="`默认 ${snap.localPort}`"
+              :placeholder="snap.localPort > 0 ? `默认 ${snap.localPort}` : '跟随本机主端口'"
               :disabled="!canEdit || busy"
               @input="dirtyPorts[nic.iface] = true"
               @keydown.enter="onApplyPort(nic)"

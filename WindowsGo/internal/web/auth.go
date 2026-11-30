@@ -49,8 +49,6 @@ var localOnlyPaths = map[string]string{
 	"/api/vault/baiduauthurl":   "在本机打开百度授权页",
 	"/api/vault/baidusaveauth":  "修改本机百度授权",
 	"/api/vault/baiduclearauth": "清除本机百度授权",
-	"/api/lan/setenabled":       "修改本机网络监听策略",
-	"/api/lan/rotatetoken":      "重置远端访问令牌",
 	"/api/net/refresh":          "刷新本机网卡监听",
 	"/api/net/apply":            "修改本机网络监听策略",
 	"/api/net/removerule":       "修改本机网络监听策略",
@@ -69,8 +67,7 @@ type guard struct {
 	token string // 访问令牌；空串 = 纯本机 fail-closed 模式（支持运行期原子热刷新）
 
 	log  *slog.Logger
-	port int  // 主回环监听端口
-	lan  bool // 旧版全局 0.0.0.0 局域网档兼容标志
+	port int // 主回环监听端口
 
 	// devOrigin 是开发模式额外放行的回环前端源（CP_DEV_ORIGIN）。
 	devOrigin string
@@ -84,11 +81,6 @@ type guard struct {
 
 	mu    sync.Mutex
 	fails map[string]*failRecord // key = 客户端 IP
-
-	// 本机接口地址缓存（仅旧版 g.lan==true 时使用）。
-	ifMu     sync.Mutex
-	ifAddrs  map[string]struct{}
-	ifCached time.Time
 }
 
 type failRecord struct {
@@ -105,14 +97,13 @@ const (
 )
 
 // newGuard 构造访问闸门。token 为空串时进入 fail-closed 的纯本机模式。
-func newGuard(token string, port int, lan bool, log *slog.Logger) *guard {
+func newGuard(token string, port int, log *slog.Logger) *guard {
 	if log == nil {
 		log = slog.Default()
 	}
 	return &guard{
 		token: token,
 		port:  port,
-		lan:   lan,
 		log:   log,
 		fails: map[string]*failRecord{},
 	}
@@ -339,7 +330,8 @@ func (g *guard) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// isHTTPS 判断当前请求是否经由 HTTPS 到达（含可信反代 X-Forwarded-Proto）。
+// isHTTPS 判断当前请求是否经由 HTTPS 到达（仅在可信本机反代回环来源下采信 X-Forwarded-Proto，
+// 防止明文局域网客户端伪造该头导致种下 Secure Cookie 后在 HTTP 下失效）。
 func (g *guard) isHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
@@ -347,7 +339,7 @@ func (g *guard) isHTTPS(r *http.Request) bool {
 	g.bindMu.RLock()
 	trust := g.trustProxyHeaders
 	g.bindMu.RUnlock()
-	return trust && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	return trust && isLoopback(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 // setCookie 种下访问 Cookie；HTTPS 场景自动附带 Secure 属性。
@@ -449,15 +441,12 @@ func (g *guard) pruneLocked() {
 
 /* ----------------------------------------------------------- Host/Origin 白名单 */
 
-const ifaceCacheTTL = 30 * time.Second
-
 // hostAllowed 判断 Host 头是否指向本服务允许的监听目标。
 //
-// 兼容四类合法来源：
+// 兼容三类合法来源：
 //  1. 本机回环（127.0.0.1 / localhost / ::1）+ 主端口（若主端口为 80/443 允许省略端口）；
 //  2. 动态网络管理已启用的活跃网卡绑定 (ip, port)（绑定 80/443 端口时允许无端口 Host，如 "10.0.0.2"）；
-//  3. config.json 显式配置的 allowed_hosts（如自定义域名/MagicDNS）；
-//  4. 旧版全局局域网档（g.lan == true）的本机非回环接口 + 主端口。
+//  3. config.json 显式配置的 allowed_hosts（如自定义域名/MagicDNS）。
 func (g *guard) hostAllowed(hostport string) bool {
 	if hostport == "" {
 		return false
@@ -505,19 +494,7 @@ func (g *guard) hostAllowed(hostport string) bool {
 			return true
 		}
 	}
-	if len(allowed) > 0 && matchesAllowedHost(hostport, allowed) {
-		return true
-	}
-
-	// 4) 旧版全局局域网档兼容
-	if !g.lan {
-		return false
-	}
-	if port != strconv.Itoa(g.port) && !(port == "" && (g.port == 80 || g.port == 443)) {
-		return false
-	}
-	_, ok := g.interfaceAddrs()[host]
-	return ok
+	return len(allowed) > 0 && matchesAllowedHost(hostport, allowed)
 }
 
 func matchesAllowedHost(hostport string, allowed map[string]struct{}) bool {
@@ -557,26 +534,6 @@ func (g *guard) originAllowed(r *http.Request) bool {
 		}
 	}
 	return g.hostAllowed(u.Host)
-}
-
-func (g *guard) interfaceAddrs() map[string]struct{} {
-	g.ifMu.Lock()
-	defer g.ifMu.Unlock()
-	now := time.Now()
-	if g.ifAddrs != nil && now.Sub(g.ifCached) < ifaceCacheTTL {
-		return g.ifAddrs
-	}
-	set := make(map[string]struct{})
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range addrs {
-			if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
-				set[ipnet.IP.String()] = struct{}{}
-			}
-		}
-	}
-	g.ifAddrs = set
-	g.ifCached = now
-	return set
 }
 
 /* ----------------------------------------------------------- 辅助函数 */
