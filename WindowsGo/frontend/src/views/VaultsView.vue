@@ -648,10 +648,10 @@ async function onOtherConfirm(payload: string | boolean) {
       :sub="qcSub"
       icon="connect"
       :width="440"
-      closable
+      :closable="!qc.busy"
       :esc="!qc.busy"
       autofocus=".cp-line-edit input"
-      @close="qc.open = false"
+      @close="!qc.busy && (qc.open = false)"
     >
       <div v-if="String(qc.record?.backend_type ?? '') === 'webdav'" class="qc-fld">
         <label>WebDAV 服务器密码（{{ qc.record?.webdav_user || '账号' }}，不落盘）</label>

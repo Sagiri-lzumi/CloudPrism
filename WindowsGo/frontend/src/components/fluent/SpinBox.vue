@@ -29,18 +29,20 @@ const emit = defineEmits<{
 
 const dirty = ref(String(props.modelValue))
 const focused = ref(false)
+// 仅在用户尚未提交的键入过程中暂停外部 modelValue 同步，避免 Enter 提交后后端回滚时 dirty 永久脱节
+const editing = ref(false)
 
-// 外部（父级重置/配置重载）改值时同步进输入框；正在输入时不抢，
-// 失焦 normalize 会自行收敛
+// 外部（父级重置/配置重载/保存失败回滚）改值时同步进输入框；正在键入时不抢
 watch(
   () => props.modelValue,
   (v) => {
-    if (!focused.value) dirty.value = String(v)
+    if (!editing.value) dirty.value = String(v)
   },
 )
 
 // clamp 后上抛；返回值供 change 用
 function commit(raw: number): number {
+  editing.value = false
   const v = Math.min(props.max, Math.max(props.min, raw))
   dirty.value = String(v)
   // 值没变就不发事件：change 的语义是「值稳定且变了」，调用方按它落盘，
@@ -53,15 +55,21 @@ function commit(raw: number): number {
 
 function stepBy(delta: number) {
   if (props.disabled) return
-  commit((props.modelValue ?? 0) + delta * props.step)
+  // 若用户刚手输完新值就点 ▲/▼，直接以当前合法输入为基准一步提交，避免 blur+click 双写盘
+  const raw = dirty.value.trim()
+  const parsed = raw ? Number(raw) : NaN
+  const base = Number.isInteger(parsed) ? parsed : (props.modelValue ?? 0)
+  commit(base + delta * props.step)
 }
 
 function onInput(e: Event) {
+  editing.value = true
   dirty.value = (e.target as HTMLInputElement).value
 }
 
 // 失焦/回车时把文本按数值解析（空串或非整数回退到 modelValue，防止空串误变成 0/min）
 function normalize() {
+  editing.value = false
   const raw = dirty.value.trim()
   if (!raw) {
     dirty.value = String(props.modelValue)
@@ -77,8 +85,9 @@ function onBlur() {
 }
 
 function onWheel(e: WheelEvent) {
-  if (props.disabled) return
-  e.preventDefault() // 防页面滚动（设置页滚动容器）
+  // 仅聚焦时响应滚轮，防止浏览设置页滚动时误改缓存上限或并发数并连发写盘请求
+  if (props.disabled || !focused.value) return
+  e.preventDefault()
   stepBy(e.deltaY < 0 ? 1 : -1)
 }
 </script>
@@ -97,12 +106,12 @@ function onWheel(e: WheelEvent) {
     />
     <span v-if="suffix" class="suffix">{{ suffix }}</span>
     <span class="steppers">
-      <button type="button" tabindex="-1" :disabled="disabled" @click="stepBy(1)">
+      <button type="button" tabindex="-1" :disabled="disabled" @mousedown.prevent @click="stepBy(1)">
         <svg class="step-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <path d="m18 15-6-6-6 6" />
         </svg>
       </button>
-      <button type="button" tabindex="-1" :disabled="disabled" @click="stepBy(-1)">
+      <button type="button" tabindex="-1" :disabled="disabled" @mousedown.prevent @click="stepBy(-1)">
         <svg class="step-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <path d="m6 9 6 6 6-6" />
         </svg>

@@ -86,8 +86,13 @@ function pick(i: number) {
 }
 
 function onDocDown(e: PointerEvent) {
-  // 点击菜单内部不关（条目点击走 pick）；点外部关闭
-  if (!menu.value?.contains(e.target as Node)) emit('close')
+  const target = e.target as Node | null
+  if (!target) return
+  // 点击菜单内部不关（条目点击走 pick）；下拉锚点模式点击锚点按钮自身交给按钮 click 切换，
+  // 避免 capture 阶段先关、随后 click 又重开导致按钮永远收不起菜单
+  if (menu.value?.contains(target)) return
+  if (!props.position && props.anchor?.contains(target)) return
+  emit('close')
 }
 
 function onKey(e: KeyboardEvent) {
@@ -106,15 +111,15 @@ watch(
       window.addEventListener('pointerdown', onDocDown, true)
       window.addEventListener('keydown', onKey, true)
       window.addEventListener('blur', onDocBlur)
-      // 滚动/缩放时收起：菜单为 fixed 定位，容器滚动后继续悬浮会脱离锚点
+      // 滚动/缩放时收起：菜单为 fixed 定位，外部容器滚动后继续悬浮会脱离锚点
       window.addEventListener('scroll', onDocScroll, true)
-      window.addEventListener('resize', onDocScroll)
+      window.addEventListener('resize', onDocResize)
     } else {
       window.removeEventListener('pointerdown', onDocDown, true)
       window.removeEventListener('keydown', onKey, true)
       window.removeEventListener('blur', onDocBlur)
       window.removeEventListener('scroll', onDocScroll, true)
-      window.removeEventListener('resize', onDocScroll)
+      window.removeEventListener('resize', onDocResize)
     }
   },
 )
@@ -123,8 +128,13 @@ function onDocBlur() {
   emit('close') // 窗口失焦（如切系统任务）即收起菜单
 }
 
-// 滚动/窗口尺寸变化：fixed 菜单不跟随滚动容器，直接收起避免错位悬浮
-function onDocScroll() {
+// 外部滚动时收起（菜单内容自身内部滚动除外，避免长菜单一滚就关）
+function onDocScroll(e: Event) {
+  if (e.target instanceof Node && menu.value?.contains(e.target)) return
+  emit('close')
+}
+
+function onDocResize() {
   emit('close')
 }
 
@@ -133,7 +143,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('blur', onDocBlur)
   window.removeEventListener('scroll', onDocScroll, true)
-  window.removeEventListener('resize', onDocScroll)
+  window.removeEventListener('resize', onDocResize)
 })
 
 const menuStyle = computed(() => ({left: pos.value.left + 'px', top: pos.value.top + 'px'}))
@@ -176,6 +186,8 @@ const menuStyle = computed(() => ({left: pos.value.left + 'px', top: pos.value.t
   position: fixed;
   z-index: var(--z-menu);
   min-width: 140px;
+  max-height: min(320px, calc(100vh - 24px));
+  overflow-y: auto;
   padding: 4px;
   /* view 档玻璃：菜单压在文件网格/列表之上，毛玻璃在这里最直观。
      菜单是 Teleport 到 body 的，backdrop-filter 建的 containing block 不会劫持定位。

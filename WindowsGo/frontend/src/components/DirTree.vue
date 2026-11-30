@@ -76,13 +76,15 @@ async function loadChildren(node: TreeNode, force = false) {
     showError('加载目录失败：' + unwrap(e).message)
     node.children = []
   } finally {
-    node.loading = false
+    // 仅在代际未过期时复位 loading，防止旧请求晚归覆盖新一次加载的忙碌态
+    if (gen === treeGen) node.loading = false
   }
 }
 
 /** 根据已展开路径同步刷新根节点（避免目录增删/改名/切库后树永久停留在旧缓存）。 */
 function resetTreeAndReload() {
   treeGen++
+  root.value.loading = false
   root.value.children = null
   root.value.expanded = true
   if (!ui.snap?.connected) return

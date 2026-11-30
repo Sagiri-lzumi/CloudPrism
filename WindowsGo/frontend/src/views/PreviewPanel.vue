@@ -222,8 +222,21 @@ function onImgErr() {
 async function openPdfTab() {
   const e = sel.value
   if (!e || !url.value) return
-  const tabUrl = await mediaUrl(e).catch(() => url.value)
-  window.open(tabUrl, '_blank', 'noopener')
+  // 在用户点击同步栈内先打开空白标签并切断 opener，避免 await 之后调用 window.open 被浏览器弹窗策略拦截
+  const w = window.open('', '_blank')
+  if (w) w.opener = null
+  const fallback = url.value
+  try {
+    const tabUrl = await mediaUrl(e).catch(() => fallback)
+    if (!tabUrl) {
+      w?.close()
+      return
+    }
+    if (w && !w.closed) w.location.replace(tabUrl)
+    else window.open(tabUrl, '_blank', 'noopener')
+  } catch {
+    w?.close()
+  }
 }
 
 // 超大文本只保留首尾各若干行，避免长文档拖垮渲染

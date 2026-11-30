@@ -115,6 +115,8 @@ const iconOf = {info: 'info', success: 'completed', warning: 'feedback', error: 
 }
 
 .toast-leave-active {
+  position: absolute;
+  right: 0;
   transition: opacity calc(var(--dur) / 2) var(--ease);
 }
 

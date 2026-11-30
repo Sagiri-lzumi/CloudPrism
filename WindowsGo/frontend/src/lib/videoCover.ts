@@ -100,8 +100,8 @@ function gate<T>(fn: () => Promise<T>, stale: () => boolean): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     waiting.push(() => {
       if (stale()) {
+        // pump() 的 while 循环会紧接着派发下一项，此处不需递归 pump()
         running--
-        pump()
         reject(new Error('cover task cancelled'))
         return
       }
@@ -234,8 +234,10 @@ function extractFrame(url: string): Promise<VideoCover> {
 export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
   let cancelled = false
   const gen = coverGen
+  // 纳入 size：同名覆盖上传后 remote 不变但内容已换，尺寸变化时必须重新抽帧
+  const key = `${e.remote}:${e.size}`
   const promise = (async (): Promise<VideoCover> => {
-    const hit = cacheGet(e.remote)
+    const hit = cacheGet(key)
     if (hit) return hit
     if (e.size > MAX_SOURCE_BYTES) throw new Error('文件过大，跳过封面抽帧')
 
@@ -253,7 +255,7 @@ export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
       () => cancelled || gen !== coverGen,
     )
     if (gen === coverGen) {
-      cachePut(e.remote, out)
+      cachePut(key, out)
     }
     return out
   })()

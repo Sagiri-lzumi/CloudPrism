@@ -297,11 +297,12 @@ async function browseLocalDir() {
 
 /* 未连接时整个向导页可见；向导内回车在凭据步直接提交 */
 function enterAt(e: KeyboardEvent) {
-  if (e.key === 'Enter') {
-    e.preventDefault()
-    if (step.value === 3 && canNext.value) void finish()
-    else next()
-  }
+  if (e.key !== 'Enter' || e.isComposing) return
+  // 焦点在按钮上（如「浏览…」「打开授权页面」）时放行按钮自身 click，避免误触发下一步
+  if ((e.target as HTMLElement | null)?.tagName === 'BUTTON') return
+  e.preventDefault()
+  if (step.value === 3 && canNext.value) void finish()
+  else next()
 }
 
 const bodyEl = ref<HTMLElement>()

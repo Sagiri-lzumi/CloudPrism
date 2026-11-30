@@ -115,6 +115,8 @@ const emit = defineEmits<{click: [e: MouseEvent]}>()
    深浅两主题 --err 均可白字可读，无需变体。 */
 .cp-btn-primary.danger {
   background: var(--err);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2px color-mix(in srgb, var(--err) 35%, transparent);
 }
 
 .icon-only {

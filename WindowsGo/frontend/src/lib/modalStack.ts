@@ -19,17 +19,25 @@
 // 只有「本实例自己的状态」才是安全的。
 
 const stack: symbol[] = []
+// 单调递增层级序号：非 LIFO 关闭底层浮层时，后续新开的浮层仍严格压在现存顶层之上
+let zSeq = 0
 
-/** 入栈并返回本次入栈后的深度（1 起）。深度决定 z-index，必须来自同一个栈。 */
+/** 入栈并返回本次入栈分配的层级序号（1 起）。序号决定 z-index，必须来自同一个栈。 */
 export function pushModal(id: symbol): number {
   stack.push(id)
-  return stack.length
+  return ++zSeq
 }
 
-/** 出栈（重复出栈/未入栈都是安全的空操作）。 */
+/** 出栈（重复出栈/未入栈都是安全的空操作）；栈清空时复位序号防无限增长。 */
 export function popModal(id: symbol): void {
   const i = stack.indexOf(id)
   if (i >= 0) stack.splice(i, 1)
+  if (stack.length === 0) zSeq = 0
+}
+
+/** 是否存在任一打开中的模态/全屏浮层 —— 供 App 全局快捷键判断是否让位。 */
+export function hasOpenModal(): boolean {
+  return stack.length > 0
 }
 
 /** 是否当前最上层 —— 只有它该响应 Esc。 */

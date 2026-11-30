@@ -5,7 +5,7 @@
   Enter 上抛 enter 事件供表单提交。
 -->
 <script setup lang="ts">
-import {computed, ref} from 'vue'
+import {computed, onMounted, ref} from 'vue'
 import Icon from './Icon.vue'
 
 const props = withDefaults(
@@ -32,17 +32,24 @@ const input = ref<HTMLInputElement>()
 const reveal = ref(false) // 密码可见态
 const type = computed(() => (props.password && !reveal.value ? 'password' : 'text'))
 
+// SPA 动态挂载（如 v-if 展开新建文件夹行）时原生 autofocus 属性不生效，挂载后显式聚焦
+onMounted(() => {
+  if (props.autofocus && !props.disabled) input.value?.focus()
+})
+
 function onInput(e: Event) {
   emit('update:modelValue', (e.target as HTMLInputElement).value)
 }
 
 function clear() {
+  if (props.disabled) return
   emit('update:modelValue', '')
   input.value?.focus()
 }
 
 function onKey(e: KeyboardEvent) {
-  if (e.key === 'Enter') emit('enter')
+  // 排除输入法选词回车，避免中文拼写确认误提交表单
+  if (e.key === 'Enter' && !e.isComposing) emit('enter')
 }
 
 defineExpose({focus: () => input.value?.focus(), select: () => input.value?.select()})
@@ -67,9 +74,10 @@ defineExpose({focus: () => input.value?.focus(), select: () => input.value?.sele
       v-if="password"
       type="button"
       class="suffix-btn"
+      :disabled="disabled"
       :title="reveal ? '隐藏密码' : '显示密码'"
       tabindex="-1"
-      @click="reveal = !reveal"
+      @click="!disabled && (reveal = !reveal)"
     >
       <Icon :name="reveal ? 'hide' : 'eye'" :size="14" />
     </button>
@@ -77,6 +85,7 @@ defineExpose({focus: () => input.value?.focus(), select: () => input.value?.sele
       v-else-if="clearable && modelValue"
       type="button"
       class="suffix-btn"
+      :disabled="disabled"
       title="清除"
       tabindex="-1"
       @click="clear"
@@ -139,7 +148,7 @@ defineExpose({focus: () => input.value?.focus(), select: () => input.value?.sele
   transition: background var(--dur-fast) var(--ease);
 }
 
-.suffix-btn:hover {
+.suffix-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
 </style>

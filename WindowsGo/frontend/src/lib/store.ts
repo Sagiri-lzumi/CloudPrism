@@ -61,7 +61,7 @@ export interface UploadPlaceholder {
   at: number
   /** 已匹配到的任务 id（0 = 未匹配） */
   taskId: number
-  /** 任务进度 0~100；null = 未知（未匹配） */
+  /** 任务进度 0~1；null = 未知（未匹配） */
   progress: number | null
   /** 任务状态；'' = 未匹配 */
   state: string
@@ -184,12 +184,13 @@ function onFrame(payload: unknown) {
   const tasks = f.tasks ?? []
   // 快照权威：连接建立瞬间自动收尾 op 忙碌态（防终态事件缺失卡死）
   if (!wasConnected && f.snap.connected && ui.opBusy) endOp()
-  // 锁库/连接态变化时清理遗留的浏览态
-  if (!f.snap.connected) {
+  // 锁库/连接态变化时清理遗留的浏览态（仅在断连下降沿或存在残留态时执行，避免未连接态 10Hz 空转分配与递增 coverGen）
+  if (!f.snap.connected && (wasConnected || ui.uploads.length > 0 || ui.entries !== null || ui.remote !== '')) {
     ui.uploads = [] // 断开后任务没了对账依据，占位一并清掉
-    if (ui.remote !== '') resetBrowse()
+    resetBrowse()
     // 视频封面缓存是解密流抽出的明文帧，锁库语义下属于敏感态，一并清
     clearCoverCache()
+    closeUploadPlan()
   }
 
   // —— 上传 / 删除完成就刷新（用户 2026-09-21：不要等 5s 空闲轮询）——
@@ -347,13 +348,11 @@ function onOpProgress(msg: unknown) {
 }
 
 function onLocked() {
-  // 锁库后后端已 RevokeAll，前端清空明文视频封面缓存与敏感列表视图状态
+  // 锁库后后端已 RevokeAll，前端清空明文视频封面缓存、上传占位、清单弹窗与浏览状态
   clearCoverCache()
-  ui.entries = []
-  ui.sel = null
-  ui.multi = []
-  ui.remote = ''
-  ui.crumbs = []
+  ui.uploads = []
+  resetBrowse()
+  closeUploadPlan()
   ui.page = 'vaults'
   showInfo('密库已锁定')
 }
@@ -422,6 +421,16 @@ export function stop() {
     clearInterval(pollTimer)
     pollTimer = null
   }
+  if (upTimer) {
+    clearTimeout(upTimer)
+    upTimer = null
+  }
+  upWanted = []
+  if (delTimer) {
+    clearTimeout(delTimer)
+    delTimer = null
+  }
+  delWanted = []
 }
 
 /** 远端退出登录（清除 HttpOnly Cookie 并刷新回到令牌输入页）。 */
@@ -481,6 +490,9 @@ export async function listDir(
   remote: string,
   opts: {silent?: boolean} = {},
 ): Promise<appstate.FileEntry[] | null> {
+  // 前台列目录加载中时，静默刷新直接让位不抢 ui.seq：
+  // 否则前台请求因 seq 过期无法复位 ui.loading，静默请求又不改 loading，导致永久卡死并阻断 5s 轮询
+  if (opts.silent && ui.loading) return null
   ui.seq++
   const seq = ui.seq
   ui.remote = remote
@@ -519,7 +531,8 @@ export async function listDir(
     if (err.code !== ApiCode.Locked) showError('读取目录失败：' + err.message)
     return null
   } finally {
-    if (seq === ui.seq && !opts.silent) ui.loading = false
+    // 兜底复位：只要本请求仍是当前代际，无论静默或前台均复位 loading 防永久锁死
+    if (seq === ui.seq) ui.loading = false
   }
 }
 
@@ -684,12 +697,20 @@ export async function uploadFiles(items: UploadItem[], remoteDir: string = ui.re
   }
 }
 
-/** 全窗口拖放入口：DataTransfer → 条目列表（文件夹递归展开）→ 上传。 */
-export async function onDropFiles(dt: DataTransfer) {
-  const {items, truncated} = await collectDropped(dt)
+/** 全窗口拖放入口：锁定放下瞬间的目标目录 → 展开条目列表（通知 UI 释遮罩）→ 上传。 */
+export async function onDropFiles(dt: DataTransfer, onEnumerated?: () => void) {
+  // 入口立即锁定目标目录，防止枚举大目录期间用户切目录导致文件传错位置
+  const targetDir = ui.remote
+  let res: {items: UploadItem[]; truncated: boolean}
+  try {
+    res = await collectDropped(dt)
+  } finally {
+    // 枚举结束即释放全屏「正在读取」遮罩，不让随后的 HTTP 上传锁住整屏
+    onEnumerated?.()
+  }
   // 触顶截断必须显式告知：静默丢文件在用户视角是「传了但少了」的数据事故
-  if (truncated) showWarning(`单次最多上传 ${MAX_ITEMS} 个条目，超出的部分未被加入队列`)
-  await uploadFiles(items)
+  if (res.truncated) showWarning(`单次最多上传 ${MAX_ITEMS} 个条目，超出的部分未被加入队列`)
+  await uploadFiles(res.items, targetDir)
 }
 
 /** 文件 / 文件夹选择器入口：`<input type=file>` 的结果收集后上传。
@@ -748,6 +769,9 @@ function formatUploadDestLabel(remoteDir: string): string {
   return ui.snap?.filenameEnc ? '当前选定目录' : remoteDir
 }
 
+// 扫描本机路径请求代际：关闭或重新发起扫描时递增，防止旧扫描晚归覆写当前弹窗状态
+let uploadScanSeq = 0
+
 /**
  * 扫描本机路径并弹出「待上传清单」。
  *
@@ -763,6 +787,7 @@ export async function requestUploadByPaths(
     showInfo('没有选择任何文件或文件夹')
     return
   }
+  const seq = ++uploadScanSeq
   uploadPlan.open = true
   uploadPlan.scanning = true
   uploadPlan.uploading = false
@@ -772,11 +797,14 @@ export async function requestUploadByPaths(
   uploadPlan.remoteDir = remoteDir
   uploadPlan.destLabel = formatUploadDestLabel(remoteDir)
   try {
-    uploadPlan.plan = await Transfer.ScanPaths(paths)
+    const plan = await Transfer.ScanPaths(paths)
+    if (seq !== uploadScanSeq) return
+    uploadPlan.plan = plan
   } catch (e) {
+    if (seq !== uploadScanSeq) return
     uploadPlan.error = unwrap(e).message
   } finally {
-    uploadPlan.scanning = false
+    if (seq === uploadScanSeq) uploadPlan.scanning = false
   }
 }
 
@@ -832,6 +860,7 @@ export function cancelUploadPlan(): void {
 }
 
 function closeUploadPlan() {
+  uploadScanSeq++
   uploadPlan.open = false
   uploadPlan.scanning = false
   uploadPlan.uploading = false
@@ -914,12 +943,7 @@ function opEntries(): appstate.FileEntry[] {
 export async function downloadSel() {
   const list = opEntries()
   if (!list.length) return
-  if (list.length > 1 && list.some((e) => e.isDir)) {
-    showError('暂不支持下载文件夹，请逐个选择文件')
-    return
-  }
-  const firstDir = list.find((e) => e.isDir)
-  if (firstDir) {
+  if (list.some((e) => e.isDir)) {
     showError('暂不支持下载文件夹，请逐个选择文件')
     return
   }
@@ -1024,9 +1048,9 @@ export async function newFolder(display: string, parentRemote: string = ui.remot
   }
 }
 
-/** 重命名条目。 */
-export async function renameSel(newDisplay: string) {
-  const e = ui.sel
+/** 重命名条目（支持调用方传入弹窗打开时冻结的目标，避免静默刷新改写 ui.sel）。 */
+export async function renameSel(newDisplay: string, target?: appstate.FileEntry | null) {
+  const e = target ?? ui.sel
   if (!e || !newDisplay || newDisplay === e.display) return
   try {
     await Files.Rename(e.remote, newDisplay)
@@ -1037,7 +1061,7 @@ export async function renameSel(newDisplay: string) {
   }
 }
 
-/** 删除条目（目录递归）。多选时批量删除全部选中项。
+/** 删除条目（目录递归）。支持传入弹窗打开时冻结的目标集合，多选时批量删除全部选中项。
  *
  *  **入队执行**：删除与上传/下载共用同一条任务队列，所以删完没有、删到第几项、
  *  失败原因，全都在「传输」页看得见（用户 2026-09-27：「我删东西，不知道删除
@@ -1048,8 +1072,8 @@ export async function renameSel(newDisplay: string) {
  *  「没生效」—— 那正是这次要消除的体验。摘除是**乐观**的：真失败时 onFrame
  *  的终态刷新会把条目带回来，同时传输页留着一条失败任务写明原因。
  */
-export async function deleteSel() {
-  const list = opEntries()
+export async function deleteSel(targets?: appstate.FileEntry[]) {
+  const list = targets?.length ? targets : opEntries()
   if (!list.length) return
   try {
     const {enqueued} = await Files.Delete(list.map((e) => e.remote))
@@ -1057,8 +1081,8 @@ export async function deleteSel() {
     // 只摘远端路径命中的那些，不整表清空（后台刷新可能已经换了目录）
     const gone = new Set(list.map((e) => e.remote))
     if (ui.entries) ui.entries = ui.entries.filter((e) => !gone.has(e.remote))
-    ui.sel = null
-    ui.multi = []
+    if (ui.sel && gone.has(ui.sel.remote)) ui.sel = null
+    ui.multi = ui.multi.filter((m) => !gone.has(m.remote))
     const n = enqueued || list.length
     showInfo(`已开始删除 ${n} 项，可在「传输」页查看进度`)
   } catch (err) {

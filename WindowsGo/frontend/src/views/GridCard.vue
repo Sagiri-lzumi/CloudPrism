@@ -21,7 +21,7 @@
   视频帧 cover（帧本身就是满幅画面，contain 会留出难看的黑边）。
 -->
 <script setup lang="ts">
-import {computed, onBeforeUnmount, onMounted, ref} from 'vue'
+import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import type {appstate} from '../types/appstate'
 import {thumbUrl, revoke, ui, multiRemotes} from '../lib/store'
 import {kindOf, KIND_ICON} from '../lib/media'
@@ -77,9 +77,29 @@ const imgLoaded = ref(false)
 const cardEl = ref<HTMLElement | null>(null)
 let disposed = false
 let mediaTriggered = false
+let mediaGen = 0
 let observer: IntersectionObserver | null = null
-/** 抽帧任务句柄：卸载时 cancel，避免排队中的任务白跑一趟 */
+/** 抽帧任务句柄：卸载或条目内容变化时 cancel，避免排队中的任务白跑一趟 */
 let coverTask: CoverHandle | null = null
+
+/** 释放当前卡片持有的缩略图令牌与视频封面 Blob URL。 */
+function releaseMedia() {
+  mediaGen++
+  coverTask?.cancel()
+  coverTask = null
+  if (thumb.value) {
+    void revoke(thumb.value).catch(() => {})
+    thumb.value = ''
+  }
+  if (cover.value) {
+    URL.revokeObjectURL(cover.value)
+    cover.value = ''
+  }
+  coverDur.value = 0
+  imgLoaded.value = false
+  fail.value = false
+  loading.value = false
+}
 
 function triggerMediaLoad() {
   if (disposed || mediaTriggered || up.value) return
@@ -87,6 +107,19 @@ function triggerMediaLoad() {
   if (isImg.value) void loadThumb()
   else if (isVideo.value) void loadCover()
 }
+
+// 同名文件覆盖上传后 remote 不变但 size 变化（FilesView 的 v-for key 为 remote，组件会复用），
+// 此时必须吊销旧令牌/旧封面并重拉，否则卡片永久停留在旧缩略图。
+watch(
+  () => [props.entry.remote, props.entry.size] as const,
+  ([nextRemote, nextSize], [prevRemote, prevSize]) => {
+    if (nextRemote === prevRemote && nextSize === prevSize) return
+    if (up.value || !mediaTriggered) return
+    releaseMedia()
+    if (isImg.value) void loadThumb()
+    else if (isVideo.value) void loadCover()
+  },
+)
 
 onMounted(() => {
   if (up.value || (!isImg.value && !isVideo.value)) return
@@ -110,18 +143,19 @@ onMounted(() => {
 })
 
 async function loadThumb() {
+  const gen = mediaGen
   loading.value = true
   try {
     const u = await thumbUrl(props.entry.remote)
-    if (disposed) {
-      void revoke(u).catch(() => {}) // 卸载后才返回的令牌直接吊销
+    if (disposed || gen !== mediaGen) {
+      void revoke(u).catch(() => {}) // 卸载或已刷新后才返回的令牌直接吊销
       return
     }
     thumb.value = u
   } catch {
-    if (!disposed) fail.value = true
+    if (!disposed && gen === mediaGen) fail.value = true
   } finally {
-    if (!disposed) loading.value = false
+    if (!disposed && gen === mediaGen) loading.value = false
   }
 }
 
@@ -131,17 +165,19 @@ async function loadThumb() {
  * 图标即可 —— 显示成错误态会把「浏览器解不了这个容器」误报成「文件坏了」。
  */
 async function loadCover() {
+  const gen = mediaGen
   loading.value = true
-  coverTask = requestVideoCover(props.entry)
+  const task = requestVideoCover(props.entry)
+  coverTask = task
   try {
-    const out = await coverTask.promise
-    if (disposed) return
+    const out = await task.promise
+    if (disposed || gen !== mediaGen) return
     cover.value = URL.createObjectURL(out.blob)
     coverDur.value = out.duration
   } catch {
     /* 见上方注释：保持类别图标 */
   } finally {
-    if (!disposed) loading.value = false
+    if (!disposed && gen === mediaGen) loading.value = false
   }
 }
 
@@ -157,12 +193,7 @@ onBeforeUnmount(() => {
   disposed = true
   observer?.disconnect()
   observer = null
-  coverTask?.cancel()
-  coverTask = null
-  if (thumb.value) void revoke(thumb.value).catch(() => {})
-  // 封面是本地 blob URL，走 URL.revokeObjectURL；不要用 store 的 revoke
-  // （它是给 /s/ /t/ 令牌用的，作用对象是服务端注册表）
-  if (cover.value) URL.revokeObjectURL(cover.value)
+  releaseMedia()
 })
 
 // 图标位内容：目录=folder；图片=缩略图/加载中/占位；其它=类别图标
@@ -342,7 +373,7 @@ function onCoverErr() {
    「transform 不重排」和「改变尺寸」混为一谈了）。
    z-index 抬到 --z-raise：否则抬升后会被后序兄弟盖住半张。
    v1.01 幅度加深一档（-2px/1.012 → -3px/1.015，hover 底色混在玻璃卡面上）。 */
-.gc:hover {
+.gc:hover:not(.up) {
   background: color-mix(in srgb, var(--text) 6%, var(--glass-card));
   box-shadow: var(--shadow-card), inset 0 1px 0 var(--glass-edge);
   transform: translateY(-3px) scale(1.015);
@@ -350,7 +381,7 @@ function onCoverErr() {
 }
 
 /* 按压：收回去一点点，给"点到了"的触感 */
-.gc:active {
+.gc:active:not(.up) {
   transform: translateY(0) scale(.985);
 }
 
@@ -598,7 +629,16 @@ function onCoverErr() {
    .gc-more 原为 hover/sel 才显形，触摸下会永久隐形（手机上拿不到改名/删除
    入口）→ 常显；18px 命中区远小于手指，放大到 28px。 */
 @media (hover: none) and (pointer: coarse) {
+  .gc-head {
+    height: 32px;
+  }
+
+  .gc-check {
+    top: 8px;
+  }
+
   .gc-more {
+    top: 2px;
     opacity: 1;
     width: 28px;
     height: 28px;
@@ -607,7 +647,16 @@ function onCoverErr() {
 
 /* ---- 手机：列宽由 .grid 放大，缩略图面同步加高更好认图 ---- */
 @media (max-width: 640px) {
+  .gc-head {
+    height: 32px;
+  }
+
+  .gc-check {
+    top: 8px;
+  }
+
   .gc-more {
+    top: 2px;
     width: 28px;
     height: 28px;
   }

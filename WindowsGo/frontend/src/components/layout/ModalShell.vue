@@ -99,15 +99,21 @@ function onWindowKey(e: KeyboardEvent) {
 function onPanelKey(e: KeyboardEvent) {
   if (e.key !== 'Tab' || !panel.value) return
   const sel =
-    'button:not([disabled]),[href],input:not([disabled]),select,textarea,[tabindex]:not([tabindex="-1"])'
+    'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
   const list = Array.from(panel.value.querySelectorAll<HTMLElement>(sel)).filter(
     (el) => el.offsetParent !== null || el === document.activeElement,
   )
-  if (list.length === 0) return
+  // 全部控件临时禁用时（如提交忙碌态）仍须拦住 Tab，防止焦点逃逸到遮罩底层页面
+  if (list.length === 0) {
+    e.preventDefault()
+    panel.value.focus()
+    return
+  }
   const first = list[0]
   const last = list[list.length - 1]
   const cur = document.activeElement as HTMLElement | null
-  const inside = !!cur && panel.value.contains(cur)
+  // 焦点落在面板容器自身（刚打开无 autofocus 时）视为尚未进入子控件，首按 Tab/Shift+Tab 落首/尾
+  const inside = !!cur && cur !== panel.value && panel.value.contains(cur)
   if (e.shiftKey && (!inside || cur === first)) {
     e.preventDefault()
     last.focus()
@@ -124,11 +130,13 @@ function enter() {
   depth.value = pushModal(id)
   window.addEventListener('keydown', onWindowKey)
   void nextTick(() => {
+    // 同一 tick 内快速打开又关闭时放弃抢焦点，避免把已归还的焦点再抢走
+    if (!active.value || !panel.value) return
     const cur = document.activeElement as HTMLElement | null
     // 面板内已有元素接管了焦点（如 LineEdit autofocus）就不要再抢
-    if (cur && panel.value?.contains(cur)) return
+    if (cur && panel.value.contains(cur)) return
     const target = props.autofocus
-      ? panel.value?.querySelector<HTMLElement>(props.autofocus)
+      ? panel.value.querySelector<HTMLElement>(props.autofocus)
       : null
     ;(target ?? panel.value)?.focus()
   })

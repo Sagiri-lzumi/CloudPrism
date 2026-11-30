@@ -57,7 +57,7 @@ const showNum = computed(() => props.size >= 36)
       <!-- 不定态：固定 1/4 弧 + 整体旋转，与「进度未知」语义一致 -->
       <circle v-else class="bar" cx="18" cy="18" :r="R" :stroke-dasharray="`${C / 4} ${C}`" />
     </svg>
-    <span v-if="showNum" class="num">{{ Math.round(pct) }}%</span>
+    <span v-if="showNum && ratio != null" class="num">{{ Math.round(pct) }}%</span>
   </span>
 </template>
 

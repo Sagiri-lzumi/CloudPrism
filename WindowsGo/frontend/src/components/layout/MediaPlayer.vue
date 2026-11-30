@@ -7,6 +7,8 @@
 <script setup lang="ts">
 import {computed, nextTick, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import {fmtDur} from '../../lib/format'
+import {hasOpenModal} from '../../lib/modalStack'
+import {ui} from '../../lib/store'
 import Icon from '../fluent/Icon.vue'
 
 export interface SubtitleSource {
@@ -228,6 +230,8 @@ function updateBuffered() {
 /* ----------------------------------------------- 记忆续播（localStorage） */
 
 const RESUME_PREFIX = 'cp.video.resume.'
+/** 续播记录条数上限（按写入时间淘汰最旧条目，防长期使用塞满 localStorage） */
+const RESUME_MAX = 50
 /** 仅播放到 ≥2s 才落盘（避免初始化阶段覆盖） */
 const RESUME_MIN = 2
 /** 进度写盘节流 5s */
@@ -238,10 +242,34 @@ interface ResumePoint {
   dur: number
 }
 
+/** 按当前密库作用域隔离续播键，防止不同密库同相对路径（如 movie.mp4）串用进度。 */
+function resumeKey(remote: string): string {
+  const scope = [ui.snap?.backendId ?? '', ui.snap?.vaultPath ?? ''].join('|')
+  return `${RESUME_PREFIX}${scope}::${remote}`
+}
+
+/** 写入前裁剪超限的旧续播条目（按第三段时间戳升序淘汰最旧记录）。 */
+function pruneResumeStore(keepKey: string) {
+  const entries: Array<{key: string; ts: number}> = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)
+    if (!k || !k.startsWith(RESUME_PREFIX) || k === keepKey) continue
+    const raw = localStorage.getItem(k) ?? ''
+    const ts = Number(raw.split('|')[2] ?? 0)
+    entries.push({key: k, ts: Number.isFinite(ts) ? ts : 0})
+  }
+  if (entries.length < RESUME_MAX) return
+  entries.sort((a, b) => a.ts - b.ts)
+  const drop = entries.length - (RESUME_MAX - 1)
+  for (let i = 0; i < drop; i++) {
+    localStorage.removeItem(entries[i].key)
+  }
+}
+
 function loadResume(remote: string): ResumePoint | null {
   if (!remote) return null
   try {
-    const raw = localStorage.getItem(RESUME_PREFIX + remote)
+    const raw = localStorage.getItem(resumeKey(remote))
     if (!raw) return null
     const [s, d] = raw.split('|')
     const sec = Number(s)
@@ -260,7 +288,9 @@ function saveResume(remote: string, sec: number, dur: number) {
   if (!Number.isFinite(sec) || !Number.isFinite(dur) || dur <= 0) return
   if (sec < RESUME_MIN || sec >= dur - 1) return
   try {
-    localStorage.setItem(RESUME_PREFIX + remote, sec + '|' + dur)
+    const key = resumeKey(remote)
+    pruneResumeStore(key)
+    localStorage.setItem(key, `${sec}|${dur}|${Date.now()}`)
   } catch {
     /* 隐私模式/已满：忽略 */
   }
@@ -269,7 +299,7 @@ function saveResume(remote: string, sec: number, dur: number) {
 function clearResume(remote: string) {
   if (!remote) return
   try {
-    localStorage.removeItem(RESUME_PREFIX + remote)
+    localStorage.removeItem(resumeKey(remote))
   } catch {
     /* ignore */
   }
@@ -319,6 +349,7 @@ function seekBy(delta: number) {
   const target = Math.min(el.duration, Math.max(0, el.currentTime + delta))
   el.currentTime = target
   current.value = target
+  flushResume()
   showHud(delta > 0 ? `快进 ${delta} 秒` : `快退 ${Math.abs(delta)} 秒`)
 }
 
@@ -378,8 +409,8 @@ function onKeyDown(e: KeyboardEvent) {
   const tag = target?.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A') return
   if (target?.isContentEditable || target?.closest?.('[role="button"], [role="menuitem"], [role="switch"]')) return
-  // 模态遮罩使用 ModalShell 的 .ms-mask，灯箱使用 .cp-lb
-  if (document.querySelector('.ms-mask, .cp-lb')) return
+  // 任一模态或全屏看图灯箱打开时让出键盘，避免空格/方向键误控底层播放器
+  if (hasOpenModal()) return
 
   switch (e.code) {
     case 'Space':

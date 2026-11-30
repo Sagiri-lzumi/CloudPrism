@@ -3,7 +3,7 @@
   接入 lib/modalStack 全局模态栈：Esc 仅关闭最顶层浮层，不与向导/确认框冲突。
 -->
 <script setup lang="ts">
-import {computed, onBeforeUnmount, ref, watch} from 'vue'
+import {computed, nextTick, onBeforeUnmount, ref, watch} from 'vue'
 import {isTopModal, popModal, pushModal} from '../lib/modalStack'
 import Icon from './fluent/Icon.vue'
 
@@ -27,8 +27,10 @@ const emit = defineEmits<{
 
 const modalId = Symbol('lightbox')
 const depth = ref(0)
-// 与 theme.css 的 --z-modal (1500) 对齐，避免落于普通模态框之下
-const zIndex = computed(() => 1500 + depth.value * 10)
+const rootEl = ref<HTMLElement>()
+let opener: HTMLElement | null = null
+// 与 ModalShell 共用 --z-modal + 栈层级口径，避免硬编码 1500 与 CSS token 脱节
+const zIndex = computed(() => `calc(var(--z-modal) + ${depth.value * 10})`)
 
 const scale = ref(1)
 const rotate = ref(0)
@@ -101,7 +103,11 @@ function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     e.preventDefault()
     emit('close')
-  } else if (e.key === 'ArrowLeft' && props.hasPrev) {
+    return
+  }
+  // 放行系统/浏览器组合快捷键（如 Ctrl+R 刷新、Ctrl+0/± 页面缩放）
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.key === 'ArrowLeft' && props.hasPrev) {
     e.preventDefault()
     emit('prev')
   } else if (e.key === 'ArrowRight' && props.hasNext) {
@@ -135,13 +141,21 @@ watch(
   (open) => {
     if (open) {
       imgErr.value = false
+      panning.value = false
       resetTransform()
+      opener = (document.activeElement as HTMLElement | null) ?? null
       depth.value = pushModal(modalId)
       window.addEventListener('keydown', onKey)
+      void nextTick(() => {
+        if (props.open) rootEl.value?.focus()
+      })
     } else {
+      panning.value = false
       window.removeEventListener('keydown', onKey)
       popModal(modalId)
-      depth.value = 0
+      // depth 故意不复位：离场淡出期间保持原层级，与 ModalShell 一致
+      if (opener && document.contains(opener)) opener.focus()
+      opener = null
     }
   },
   {immediate: true},
@@ -150,6 +164,8 @@ watch(
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   popModal(modalId)
+  if (opener && document.contains(opener)) opener.focus()
+  opener = null
 })
 
 const imgStyle = computed(() => ({
@@ -160,7 +176,16 @@ const imgStyle = computed(() => ({
 <template>
   <Teleport to="body">
     <Transition name="fade">
-      <div v-if="open" class="cp-lb" :style="{zIndex}" role="dialog" aria-modal="true" :aria-label="display">
+      <div
+        v-if="open"
+        ref="rootEl"
+        class="cp-lb"
+        :style="{zIndex}"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="display"
+        tabindex="-1"
+      >
         <!-- 顶部悬浮工具栏 -->
         <header class="lb-head">
           <div class="lb-title">
@@ -252,6 +277,7 @@ const imgStyle = computed(() => ({
   inset: 0;
   display: flex;
   flex-direction: column;
+  outline: none;
   background: rgba(0, 0, 0, 0.92);
   color: #fff;
   user-select: none;

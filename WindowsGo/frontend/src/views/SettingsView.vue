@@ -585,7 +585,7 @@ function readBuild() {
                 :max="4096"
                 :step="16"
                 suffix=" MB"
-                :width="96"
+                :width="112"
                 @change="onCacheLimit"
               />
               <Button icon="delete" :disabled="cacheBusy" @click="purgeCache">清空缓存</Button>
@@ -763,7 +763,6 @@ function readBuild() {
               <LineEdit
                 v-model="bf.signKey"
                 password
-                clearable
                 placeholder="签名校验密钥（可选，可留空）"
                 :disabled="baiduBusy"
               />

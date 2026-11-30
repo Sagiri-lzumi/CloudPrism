@@ -148,13 +148,29 @@ function onCardCtx(p: {ev: MouseEvent; entry: appstate.FileEntry}) {
 const INSP_KEY = 'cp-inspector'
 const INSP_W_KEY = 'cp-insp-w'
 
+function readLS(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeLS(key: string, val: string) {
+  try {
+    localStorage.setItem(key, val)
+  } catch {
+    /* 隐私模式/配额满时静默忽略 */
+  }
+}
+
 /** 用户偏好：检查器是否可用（false = 用户显式收起了） */
-const inspectorOn = ref(localStorage.getItem(INSP_KEY) !== '0')
+const inspectorOn = ref(readLS(INSP_KEY) !== '0')
 /** 检查器宽度（px），拖动左缘调整。
  *  注意它**不是**最终宽度：CSS 的 minmax(60%, …) 会给它一个 60% 硬下限、
  *  并以「容器宽 −244px」封顶（预览是主区，见 .files-shell.insp 注释）。
  *  缺省 380 只是「没拖过」时的占位值 —— 会被下限顶到 60%。 */
-const inspW = ref(Number(localStorage.getItem(INSP_W_KEY)) || 380)
+const inspW = ref(Number(readLS(INSP_W_KEY)) || 380)
 
 const viewEl = ref<HTMLElement>()
 const dragging = ref(false)
@@ -164,7 +180,7 @@ const showInspector = computed(() => inspectorOn.value && !!ui.sel)
 
 function toggleInspector() {
   inspectorOn.value = !inspectorOn.value
-  localStorage.setItem(INSP_KEY, inspectorOn.value ? '1' : '0')
+  writeLS(INSP_KEY, inspectorOn.value ? '1' : '0')
 }
 
 // 拖柄：拖动调的是「检查器宽度」（列表恒占剩余宽度）
@@ -194,7 +210,7 @@ function splitMove(e: PointerEvent) {
 function splitEnd() {
   dragging.value = false
   window.removeEventListener('pointermove', splitMove)
-  localStorage.setItem(INSP_W_KEY, String(inspW.value))
+  writeLS(INSP_W_KEY, String(inspW.value))
 }
 
 // 卸载兜底：拖动途中视图被卸载（锁库/切页）时，pointerup 可能永远不来
@@ -240,11 +256,14 @@ const barItems = computed<CtxItem[]>(() => {
   return []
 })
 
-/** 打开顶栏菜单：用触发按钮自身作锚点（按钮在顶栏里，位置天然正确）。 */
+/** 打开顶栏菜单：用触发按钮自身作锚点（再次点击同一按钮时收起，与 RoundMenu 锚点放行配合）。 */
 function openBar(which: Exclude<BarMenu, 'none'>, ev: MouseEvent) {
+  if (barMenu.value === which) {
+    barMenu.value = 'none'
+    return
+  }
   barAnchor.value = (ev.currentTarget ?? ev.target) as HTMLElement | null
   // RoundMenu 已盯 open+anchor 变化自动重定位，无需 false→true 连写
-  // （同步连写在同一 tick 内不触发 watcher，本来就是死代码）
   barMenu.value = which
 }
 
@@ -416,7 +435,14 @@ async function onCtx(action: CtxAction) {
       if (e) enterDir(e)
       return
     case 'preview':
-      if (e) selectEntry(e) // 已在集合/主条目，预览即打开
+      if (e) {
+        selectEntry(e) // 已在集合/主条目，预览即打开
+        // 若用户先前收起了预览检查器，显式点右键「打开预览」应同步展开
+        if (!inspectorOn.value) {
+          inspectorOn.value = true
+          writeLS(INSP_KEY, '1')
+        }
+      }
       return
     case 'newFolder':
       openMsg('newFolder')
@@ -477,16 +503,21 @@ const dlg = reactive({
   inputLabel: '',
   initial: '',
   danger: false,
-  // 弹窗打开时冻结「新建子文件夹」目标父目录，防 5s 静默刷新清掉 ui.sel 后误建到当前目录
+  // 弹窗打开时冻结目标，防 5s 静默刷新改变 ui.sel / ui.multi 导致误改名或误删其他条目
   subParent: '',
+  renameTarget: null as appstate.FileEntry | null,
+  deleteTargets: [] as appstate.FileEntry[],
 })
 
 function openMsg(kind: DlgKind) {
   const e = ui.sel
-  const n = ui.multi.length
+  const targets = ui.multi.length > 1 ? [...ui.multi] : e ? [e] : []
+  const n = targets.length
   dlg.kind = kind
   dlg.danger = false
   dlg.subParent = ''
+  dlg.renameTarget = null
+  dlg.deleteTargets = []
   if (kind === 'newFolder') {
     dlg.title = '新建文件夹'
     dlg.inputLabel = '文件夹名称'
@@ -500,11 +531,16 @@ function openMsg(kind: DlgKind) {
     dlg.initial = ''
     dlg.content = `将创建在「${e.display}」内`
   } else if (kind === 'rename') {
+    if (!e) return
+    dlg.renameTarget = e
     dlg.title = '重命名'
     dlg.inputLabel = '新名称'
-    dlg.initial = e?.display ?? ''
+    dlg.initial = e.display
     dlg.content = ''
   } else {
+    if (!n) return
+    const sole = targets[0]
+    dlg.deleteTargets = targets
     dlg.title = n > 1 ? `删除所选 ${n} 项？` : '删除确认'
     dlg.inputLabel = ''
     dlg.initial = ''
@@ -512,9 +548,9 @@ function openMsg(kind: DlgKind) {
     dlg.content =
       n > 1
         ? `将删除所选 ${n} 项（含目录则递归其全部内容），此操作不可撤销。`
-        : e?.isDir
-          ? `将删除文件夹「${e?.display ?? ''}」及其全部内容，此操作不可撤销。`
-          : `将删除文件「${e?.display ?? ''}」，此操作不可撤销。`
+        : sole.isDir
+          ? `将删除文件夹「${sole.display}」及其全部内容，此操作不可撤销。`
+          : `将删除文件「${sole.display}」，此操作不可撤销。`
   }
   dlg.open = true
 }
@@ -524,8 +560,11 @@ function onDlgConfirm(payload: string | boolean) {
   if (dlg.kind === 'newFolder') void newFolder(value)
   else if (dlg.kind === 'newSubFolder') {
     if (dlg.subParent) void newFolder(value, dlg.subParent)
-  } else if (dlg.kind === 'rename') void renameSel(value)
-  else if (dlg.kind === 'delete') void deleteSel()
+  } else if (dlg.kind === 'rename') {
+    if (dlg.renameTarget) void renameSel(value, dlg.renameTarget)
+  } else if (dlg.kind === 'delete') {
+    if (dlg.deleteTargets.length) void deleteSel(dlg.deleteTargets)
+  }
 }
 
 /** 对话框确认事件（模板绑定：先关框再执行，防双弹） */

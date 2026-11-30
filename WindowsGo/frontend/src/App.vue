@@ -33,6 +33,7 @@ import {
   settleLocalPick,
   type PageId,
 } from './lib/store'
+import {hasOpenModal} from './lib/modalStack'
 import {showWarning} from './lib/toast'
 import FilesView from './views/FilesView.vue'
 import TransfersView from './views/TransfersView.vue'
@@ -92,10 +93,21 @@ function badgeOf(page: PageId): string {
 /* ------------------------------------------------------ 侧栏折叠 */
 
 const NAV_KEY = 'cp-nav-collapsed'
-const navCollapsed = ref(localStorage.getItem(NAV_KEY) === '1')
+function readNavCollapsed(): boolean {
+  try {
+    return localStorage.getItem(NAV_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+const navCollapsed = ref(readNavCollapsed())
 function toggleNav() {
   navCollapsed.value = !navCollapsed.value
-  localStorage.setItem(NAV_KEY, navCollapsed.value ? '1' : '0')
+  try {
+    localStorage.setItem(NAV_KEY, navCollapsed.value ? '1' : '0')
+  } catch {
+    /* 隐私模式下忽略持久化失败 */
+  }
 }
 
 const connected = computed(() => !!ui.snap?.connected)
@@ -113,20 +125,33 @@ const isFilePage = computed(() => ui.page === 'files')
 /** 目录树只在文件页出现：它表达的是「当前浏览位置」，不是全局导航。 */
 const showTree = computed(() => isFilePage.value && connected.value)
 
+/** 全窗口拖放提示里的可读目标目录（避免文件名加密库直接暴露密文路径 ui.remote）。 */
+const dropDestLabel = computed(() => {
+  const plain = ui.crumbs.map((c) => c.label).filter(Boolean).join('/')
+  if (plain) return plain
+  return ui.remote && !ui.snap?.filenameEnc ? ui.remote : '密库根目录'
+})
+
 /* ------------------------------------------------------ 全局快捷键 */
 
 function onGlobalKey(e: KeyboardEvent) {
+  // 任一模态或全屏看图灯箱打开时禁用全局快捷键，防止误锁库/误触发上传下载
+  if (hasOpenModal()) return
   const t = e.target as HTMLElement | null
   // 输入态（文本框/菜单项等）不抢快捷键
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
   const mod = e.ctrlKey || e.metaKey
 
   if (e.key === 'F5') {
-    e.preventDefault()
-    if (connected.value && isFilePage.value) reloadDir()
+    // 仅在文件页已连接且无修饰键（不拦截 Ctrl+F5 强刷）时接管刷新目录
+    if (!mod && !e.shiftKey && !e.altKey && connected.value && isFilePage.value) {
+      e.preventDefault()
+      reloadDir()
+    }
     return
   }
-  if (!mod) return
+  // 排除 Shift/Alt 组合（如 Ctrl+Shift+L 不应误锁库）
+  if (!mod || e.shiftKey || e.altKey) return
   const k = e.key.toLowerCase()
   // 命中应用动作时才 preventDefault：Web 服务模式下浏览器原生快捷键
   // （Ctrl+D 收藏、Ctrl+U 查看源码）只在「应用此刻不会响应」时放行
@@ -194,21 +219,23 @@ function onDragLeave(e: DragEvent) {
 
 async function onDrop(e: DragEvent) {
   if (!isFileDrag(e)) return
+  // 必须先 preventDefault 并清理拖拽态，再判忙碌重入，避免浏览器把二次拖入文件直接导航打开
   e.preventDefault()
   dragDepth = 0
   dropActive.value = false
+  if (dropBusy.value) return
   if (!connected.value) {
     showWarning('密库尚未解锁，请先连接密库后再拖入上传')
     return
   }
   const dt = e.dataTransfer
   if (!dt) return
-  // 读取文件夹可能耗时（大目录要逐层枚举）：先亮「正在读取」态，避免像没反应。
-  // 注意 collectDropped 会在首个 await 之前同步取完所有 entry，因此 dt 在
-  // 事件返回后失效也不影响后续读取。
+  // dropBusy 仅覆盖「浏览器递归枚举目录」阶段，枚举完即经回调释放遮罩，绝不包住耗时的 HTTP 上传
   dropBusy.value = true
   try {
-    await onDropFiles(dt)
+    await onDropFiles(dt, () => {
+      dropBusy.value = false
+    })
   } finally {
     dropBusy.value = false
   }
@@ -367,9 +394,9 @@ async function onDrop(e: DragEvent) {
     <!-- 直读本机路径上传的确认清单（只对「按钮」通路生效；拖放保持选完即传）。 -->
     <UploadPlan />
 
-    <!-- 全窗口拖放遮罩：拖入文件时铺满视口，明确告知「松开即加密上传」。
+    <!-- 全窗口拖放遮罩：拖入文件或正在枚举文件夹时铺满视口，明确告知「松开即加密上传」。
          pointer-events: none 保证它不抢 drop 目标（否则遮罩自己成为落点）。 -->
-    <div v-if="dropActive" class="drop-veil" :class="{busy: dropBusy}">
+    <div v-if="dropActive || dropBusy" class="drop-veil" :class="{busy: dropBusy}">
       <div class="drop-card">
         <Icon :name="dropBusy ? 'update' : 'folder-up'" :size="34" />
         <p class="drop-title">{{ dropBusy ? '正在读取…' : '松开即加密上传' }}</p>
@@ -380,7 +407,7 @@ async function onDrop(e: DragEvent) {
               : '文件与文件夹均可；文件夹会保留目录结构，上传前在本地加密'
           }}
         </p>
-        <p v-if="!dropBusy" class="drop-dest">目标位置：{{ ui.remote || '密库根目录' }}</p>
+        <p v-if="!dropBusy" class="drop-dest">目标位置：{{ dropDestLabel }}</p>
         <p v-if="!dropBusy" class="drop-hint">
           拖放需先经浏览器读取内容；文件夹较大时，用工具栏的「上传文件夹…」
           更快，它由本程序直接读本地文件，不占用浏览器缓存。
@@ -693,24 +720,24 @@ async function onDrop(e: DragEvent) {
   visibility: hidden;
 }
 
-/* 角标在折叠态改为吸附在图标右上角，避免把 34px 的行撑破 */
-.app-shell.collapsed .nav-badge {
-  position: absolute;
-  top: 1px;
-  right: 6px;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 3px;
-  font-size: 0.643rem;
-  line-height: 15px;
-}
-
-/* ---- 折叠态居中与页脚收没（仅桌面；移动端底栏有自己的排版） ----
+/* ---- 折叠态居中、角标与页脚收没（仅桌面；移动端底栏有自己的排版） ----
    原则：只动**可过渡**属性（padding / max-width / opacity），
    不碰 display / flex-direction / justify-content 这类瞬切属性。
    栏中心 = 28px；logo 30px ⇒ padding 13+15=28；导航图标 19px ⇒
-   padding 19+9.5=28.5 ≈ 28，全程随栏宽动画滑入中心。 */
+   padding 9+9.5+10=28.5 ≈ 28，全程随栏宽动画滑入中心。 */
 @media (min-width: 641px) {
+  /* 角标在桌面折叠态改为吸附在图标右上角，避免把 34px 的行撑破（不影响移动端底栏） */
+  .app-shell.collapsed .nav-badge {
+    position: absolute;
+    top: 1px;
+    right: 6px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 3px;
+    font-size: 0.643rem;
+    line-height: 15px;
+  }
+
   .app-shell.collapsed .brand {
     padding: 0 13px;
   }
@@ -721,7 +748,7 @@ async function onDrop(e: DragEvent) {
     padding: 0 9px;
   }
 
-  /* 页脚：锁定/退出两钮横向收没（max-width 200→0 + 淡出），
+  /* 页脚：锁定/退出两钮横向收没（max-width 200→0 + 淡出 + 禁止 Tab 聚焦），
      只留收起钮 —— 页脚高度全程不变，上方不会产生空白带，
      也没有 flex-direction 瞬切的重排跳变。 */
   .app-shell.collapsed .nav-foot {
@@ -733,6 +760,7 @@ async function onDrop(e: DragEvent) {
     max-width: 0;
     padding: 0;
     opacity: 0;
+    visibility: hidden;
     pointer-events: none;
   }
 }
@@ -859,6 +887,11 @@ async function onDrop(e: DragEvent) {
   }
 
   .brand {
+    display: none;
+  }
+
+  /* 移动端底部 TabBar 无折叠语义，隐藏折叠钮防占位与误触 */
+  .collapse-btn {
     display: none;
   }
 
