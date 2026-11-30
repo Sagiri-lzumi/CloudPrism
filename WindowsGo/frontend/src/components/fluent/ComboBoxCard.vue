@@ -94,9 +94,35 @@ function onBtnClick() {
 </template>
 
 <style scoped>
-/* 下拉钮：line-height:1 防行高影响子元素基线 */
+/* 下拉钮（原挂在全局 components.css，全仓仅此一处使用故收归单文件） */
 .set-combo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 12px;
+  font-family: inherit;
+  font-size: 0.857rem;
   line-height: 1;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-ctrl);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.set-combo:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.set-combo:active {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+@media (max-width: 640px) {
+  .set-combo {
+    height: 38px;
+  }
 }
 
 /* 倒三角容器：固定 16px flex 容器，强制 svg 几何居中。

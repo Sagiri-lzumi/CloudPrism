@@ -181,10 +181,4 @@ const canUpload = computed(
 .up-warn {
   color: var(--warn);
 }
-
-.up-err svg,
-.up-warn svg {
-  flex: none;
-  margin-top: 2px;
-}
 </style>

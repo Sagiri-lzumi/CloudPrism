@@ -46,56 +46,13 @@ body {
     color: inherit;
 }
 
-/* ---- 文本层级（Title 28 / Subtitle 20 / Body 14 / Caption 12） ---- */
-.title {
-    font-size: 2rem;    /* 28px @14 */
-    font-weight: 600;
-    letter-spacing: -.01em; /* 大字号收紧字距，避免松散感 */
-    color: var(--heading);
-}
-
-.subtitle {
-    font-size: 1.43rem; /* 20px @14 */
-    font-weight: 600;
-    letter-spacing: -.005em;
-    color: var(--heading);
-}
-
-.body-strong {
-    font-weight: 600;
-}
-
-.caption {
-    font-size: 0.857rem; /* 12px @14 */
-    color: var(--muted);
-}
-
-/* 语义色文本（状态行等；对照 theme.py semantic_color） */
-.text-ok {
-    color: var(--ok);
-}
-.text-err {
-    color: var(--err);
-}
-.text-warn {
-    color: var(--warn);
-}
-.text-muted {
-    color: var(--muted);
-}
-.text-accent {
-    color: var(--accent);
-}
-
-a,
-.link {
+a {
     color: var(--link);
     text-decoration: none;
     cursor: pointer;
 }
 
-a:hover,
-.link:hover {
+a:hover {
     text-decoration: underline;
 }
 
@@ -225,15 +182,4 @@ a:hover,
 
 .swap-leave-to {
     opacity: 0;
-}
-
-/* 键盘快捷键提示的 kbd 样式 */
-kbd {
-    font-family: var(--font-family);
-    font-size: .857rem;
-    padding: 1px 6px;
-    border-radius: var(--radius-ctrl);
-    border: 1px solid var(--stroke);
-    background: var(--surface-hover);
-    color: var(--text2);
 }

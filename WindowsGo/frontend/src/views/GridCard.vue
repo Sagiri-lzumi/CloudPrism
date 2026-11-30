@@ -25,7 +25,7 @@ import {computed, onBeforeUnmount, onMounted, ref} from 'vue'
 import type {appstate} from '../types/appstate'
 import {thumbUrl, revoke, ui, multiRemotes} from '../lib/store'
 import {kindOf, KIND_ICON} from '../lib/media'
-import {fmtSize} from '../lib/format'
+import {fmtSize, fmtDur} from '../lib/format'
 import {requestVideoCover, type CoverHandle} from '../lib/videoCover'
 import Icon from '../components/fluent/Icon.vue'
 import ProgressRing from '../components/fluent/ProgressRing.vue'
@@ -164,16 +164,6 @@ onBeforeUnmount(() => {
   // （它是给 /s/ /t/ 令牌用的，作用对象是服务端注册表）
   if (cover.value) URL.revokeObjectURL(cover.value)
 })
-
-/** 秒 → 视频时长胶囊文案：`m:ss`，满一小时才带小时段。 */
-function fmtDur(sec: number): string {
-  const s = Math.max(0, Math.round(sec))
-  const h = Math.floor(s / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  const r = s % 60
-  const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
-  return `${h > 0 ? `${h}:` : ''}${mm}:${String(r).padStart(2, '0')}`
-}
 
 // 图标位内容：目录=folder；图片=缩略图/加载中/占位；其它=类别图标
 const placeholderIcon = computed(() =>
@@ -630,11 +620,6 @@ function onCoverErr() {
   .img {
     max-width: 100%;
     max-height: 124px;
-  }
-
-  .ic.dir {
-    width: 64px;
-    height: 64px;
   }
 }
 

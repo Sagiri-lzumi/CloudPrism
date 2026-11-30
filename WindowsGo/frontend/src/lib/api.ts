@@ -58,14 +58,27 @@ export function unwrap(err: unknown): ApiError {
   return new ApiError(ApiCode.Internal, String(err))
 }
 
-/** 分类错误快速判断。 */
-export function isApiCode(err: unknown, code: ApiCodeValue | string): boolean {
-  return unwrap(err).code === code
-}
-
 /* ------------------------------------------------------------- HTTP 层 */
 
 const BASE = '/api'
+
+/** 统一解析非 2xx HTTP 响应错误并处理 401 远端失效跳转。 */
+async function throwHttpError(resp: Response): Promise<never> {
+  if (resp.status === 401 && typeof window !== 'undefined') {
+    // 通知全局 store 立刻停止 SSE/轮询并回到登录页，防反复重连触发限流
+    window.dispatchEvent(new CustomEvent('cp:unauthorized'))
+  }
+  let err: unknown
+  try {
+    err = await resp.json()
+  } catch {
+    err = {
+      code: resp.status === 401 ? ApiCode.Unauthorized : ApiCode.Internal,
+      message: `HTTP ${resp.status}`,
+    }
+  }
+  throw unwrap(err)
+}
 
 async function call<T>(path: string, body?: unknown): Promise<T> {
   const resp = await fetch(`${BASE}${path}`, {
@@ -73,22 +86,7 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
     headers: {'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body),
   })
-  if (!resp.ok) {
-    if (resp.status === 401 && typeof window !== 'undefined') {
-      // 通知全局 store 立刻停止 SSE/轮询并回到登录页，防反复重连触发限流
-      window.dispatchEvent(new CustomEvent('cp:unauthorized'))
-    }
-    let err: unknown
-    try {
-      err = await resp.json()
-    } catch {
-      err = {
-        code: resp.status === 401 ? ApiCode.Unauthorized : ApiCode.Internal,
-        message: `HTTP ${resp.status}`,
-      }
-    }
-    throw unwrap(err)
-  }
+  if (!resp.ok) await throwHttpError(resp)
   const text = await resp.text()
   if (!text) return undefined as T
   try {
@@ -252,21 +250,7 @@ export const Transfer = {
     fd.append('paths', JSON.stringify(items.map((it) => it.rel)))
     for (const it of items) fd.append('files', it.file, it.file.name)
     const resp = await fetch('/api/transfer/upload', {method: 'POST', body: fd})
-    if (!resp.ok) {
-      if (resp.status === 401 && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('cp:unauthorized'))
-      }
-      let err: unknown
-      try {
-        err = await resp.json()
-      } catch {
-        err = {
-          code: resp.status === 401 ? ApiCode.Unauthorized : ApiCode.Internal,
-          message: `HTTP ${resp.status}`,
-        }
-      }
-      throw unwrap(err)
-    }
+    if (!resp.ok) await throwHttpError(resp)
   },
   // 直读本机路径：后端自己打开这些文件，内容**完全不经过浏览器**，
   // 因此不在 C 盘留一份等大的暂存副本（用户 2026-09-27 的诉求）。
@@ -279,7 +263,6 @@ export const Transfer = {
   // 下载端点 URL：浏览器 <a download> 触发保存（后端 /d/ 流式解密）。
   DownloadURL: (remote: string, display: string) =>
     call<{url: string}>('/transfer/downloadurl', {remote, display}),
-  Tasks: () => call<appstate.TaskView[]>('/transfer/tasks'),
   Retry: (id: number) => call<void>('/transfer/retry', {id}),
   CancelAll: () => call<void>('/transfer/cancelall'),
   ClearFinished: () => call<void>('/transfer/clearfinished'),
@@ -344,7 +327,6 @@ export interface SessionInfo {
 /** App 域：全局操作。 */
 export const App = {
   Quit: () => call<void>('/app/quit'),
-  Ping: (token: string) => call<string>('/app/ping', {token}),
   Version: () => call<string>('/app/version'),
   Session: () => call<SessionInfo>('/app/session'),
   Logout: async () => {

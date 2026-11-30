@@ -81,8 +81,6 @@ function onWheel(e: WheelEvent) {
   e.preventDefault() // 防页面滚动（设置页滚动容器）
   stepBy(e.deltaY < 0 ? 1 : -1)
 }
-
-defineExpose({commit})
 </script>
 
 <template>

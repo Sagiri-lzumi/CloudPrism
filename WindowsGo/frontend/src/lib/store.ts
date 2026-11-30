@@ -346,20 +346,6 @@ function onOpProgress(msg: unknown) {
   ui.opBusy = true
 }
 
-// onOpDone/onOpError：事件名保留定义但后端当前不发射（防御性处理器，语义同 endOp）
-
-function onOpDone(msg: unknown) {
-  ui.opBusy = false
-  ui.opText = ''
-  if (msg) showSuccess(String(msg))
-}
-
-function onOpError(msg: unknown) {
-  ui.opBusy = false
-  ui.opText = ''
-  showError(unwrap(msg).message || '操作失败')
-}
-
 function onLocked() {
   // 锁库后后端已 RevokeAll，前端清空明文视频封面缓存与敏感列表视图状态
   clearCoverCache()
@@ -407,24 +393,6 @@ export function start() {
     if (!raw) return
     try {
       onOpProgress(JSON.parse(raw))
-    } catch {
-      /* 坏帧丢弃 */
-    }
-  })
-  eventSource.addEventListener(evt.EvtOpDone, (ev) => {
-    const raw = ev.data as string
-    if (!raw) return
-    try {
-      onOpDone(JSON.parse(raw))
-    } catch {
-      /* 坏帧丢弃 */
-    }
-  })
-  eventSource.addEventListener(evt.EvtOpError, (ev) => {
-    const raw = ev.data as string
-    if (!raw) return
-    try {
-      onOpError(JSON.parse(raw))
     } catch {
       /* 坏帧丢弃 */
     }
@@ -647,11 +615,6 @@ export function clearMulti() {
   ui.multi = []
 }
 
-/** 当前批量选择集（multi；空时为空数组）。 */
-export function selEntries(): appstate.FileEntry[] {
-  return ui.multi
-}
-
 /** 进入目录（双击网格/列表中的目录行）。 */
 export function enterDir(e: appstate.FileEntry) {
   if (!ui.snap?.connected || !e.isDir) return
@@ -663,14 +626,6 @@ export function enterDir(e: appstate.FileEntry) {
 /** 面包屑跳转到第 i 级目录并截断其后链（i = 0 表示根）。 */
 export function crumbTo(i: number) {
   ui.crumbs = ui.crumbs.slice(0, i + 1)
-  const last = ui.crumbs[ui.crumbs.length - 1]
-  void listDir(last ? last.remote : '')
-}
-
-/** 返回上级目录（面包屑回退一级；根时无操作）。 */
-export function goUp() {
-  if (!ui.crumbs.length) return
-  ui.crumbs.pop()
   const last = ui.crumbs[ui.crumbs.length - 1]
   void listDir(last ? last.remote : '')
 }
@@ -1338,11 +1293,6 @@ export async function revoke(url: string): Promise<void> {
 export function endOp() {
   ui.opBusy = false
   ui.opText = ''
-}
-
-/** 主密码类长操作（向导/恢复码）在 op 事件窗口内的忙碌态。 */
-export function isBusy(): boolean {
-  return ui.opBusy
 }
 
 // 供视图取用（显式导出类型更直观）

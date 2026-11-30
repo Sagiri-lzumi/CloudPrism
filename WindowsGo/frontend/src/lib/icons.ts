@@ -19,4 +19,3 @@
 // （package.json 的 prebuild 也会在每次 build 前自动执行，正常无需手动跑。）
 
 export {ICONS, STROKE_NAMES} from './icons.gen'
-export type {IconName} from './icons.gen'

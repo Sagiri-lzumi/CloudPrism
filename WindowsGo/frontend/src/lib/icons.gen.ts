@@ -1,29 +1,24 @@
 // 本文件由 scripts/gen-icons.mjs 自动生成，请勿手工编辑。
 //
-// 图标来源：fluent 176 个 / lucide 60 个；
-// 按源码实际引用裁剪后仅打包 fluent 16 个 / lucide 57 个。
+// 图标来源：fluent 11 个 / lucide 56 个；
+// 按源码实际引用裁剪后仅打包 fluent 11 个 / lucide 56 个。
 //
 // 重新生成：npm --prefix WindowsGo/frontend run gen:icons
 // 新增图标后若忘记重新生成，运行期会回退成 question 并在 dev 控制台告警。
 
 /* eslint-disable */
 
-import f0 from '../assets/fluent-icons/checkbox.svg?raw'
-import f1 from '../assets/fluent-icons/close.svg?raw'
-import f2 from '../assets/fluent-icons/full_screen.svg?raw'
-import f3 from '../assets/fluent-icons/label.svg?raw'
-import f4 from '../assets/fluent-icons/left_arrow.svg?raw'
-import f5 from '../assets/fluent-icons/link.svg?raw'
-import f6 from '../assets/fluent-icons/menu.svg?raw'
-import f7 from '../assets/fluent-icons/minimize.svg?raw'
-import f8 from '../assets/fluent-icons/question.svg?raw'
-import f9 from '../assets/fluent-icons/right_arrow.svg?raw'
-import f10 from '../assets/fluent-icons/rotate.svg?raw'
-import f11 from '../assets/fluent-icons/scroll.svg?raw'
-import f12 from '../assets/fluent-icons/vpn.svg?raw'
-import f13 from '../assets/fluent-icons/wifi.svg?raw'
-import f14 from '../assets/fluent-icons/zoom_in.svg?raw'
-import f15 from '../assets/fluent-icons/zoom_out.svg?raw'
+import f0 from '../assets/fluent-icons/close.svg?raw'
+import f1 from '../assets/fluent-icons/full_screen.svg?raw'
+import f2 from '../assets/fluent-icons/left_arrow.svg?raw'
+import f3 from '../assets/fluent-icons/link.svg?raw'
+import f4 from '../assets/fluent-icons/minimize.svg?raw'
+import f5 from '../assets/fluent-icons/question.svg?raw'
+import f6 from '../assets/fluent-icons/right_arrow.svg?raw'
+import f7 from '../assets/fluent-icons/rotate.svg?raw'
+import f8 from '../assets/fluent-icons/wifi.svg?raw'
+import f9 from '../assets/fluent-icons/zoom_in.svg?raw'
+import f10 from '../assets/fluent-icons/zoom_out.svg?raw'
 
 import l0 from '../assets/lucide/add.svg?raw'
 import l1 from '../assets/lucide/cancel.svg?raw'
@@ -72,16 +67,15 @@ import l43 from '../assets/lucide/qrcode.svg?raw'
 import l44 from '../assets/lucide/save.svg?raw'
 import l45 from '../assets/lucide/send.svg?raw'
 import l46 from '../assets/lucide/setting.svg?raw'
-import l47 from '../assets/lucide/settings.svg?raw'
-import l48 from '../assets/lucide/share.svg?raw'
-import l49 from '../assets/lucide/speed_high.svg?raw'
-import l50 from '../assets/lucide/stop_watch.svg?raw'
-import l51 from '../assets/lucide/sync.svg?raw'
-import l52 from '../assets/lucide/tiles.svg?raw'
-import l53 from '../assets/lucide/update.svg?raw'
-import l54 from '../assets/lucide/video.svg?raw'
-import l55 from '../assets/lucide/view.svg?raw'
-import l56 from '../assets/lucide/volume.svg?raw'
+import l47 from '../assets/lucide/share.svg?raw'
+import l48 from '../assets/lucide/speed_high.svg?raw'
+import l49 from '../assets/lucide/stop_watch.svg?raw'
+import l50 from '../assets/lucide/sync.svg?raw'
+import l51 from '../assets/lucide/tiles.svg?raw'
+import l52 from '../assets/lucide/update.svg?raw'
+import l53 from '../assets/lucide/video.svg?raw'
+import l54 from '../assets/lucide/view.svg?raw'
+import l55 from '../assets/lucide/volume.svg?raw'
 
 /** 线性图标名集合（Lucide 源，Icon.vue 据此自动切 stroke 渲染）。 */
 export const STROKE_NAMES: ReadonlySet<string> = Object.freeze(
@@ -133,7 +127,6 @@ export const STROKE_NAMES: ReadonlySet<string> = Object.freeze(
     "save",
     "send",
     "setting",
-    "settings",
     "share",
     "speed_high",
     "stop_watch",
@@ -148,22 +141,17 @@ export const STROKE_NAMES: ReadonlySet<string> = Object.freeze(
 
 /** 图标表：Lucide 同名覆盖 Fluent（构建期已去重，无重叠键）。 */
 export const ICONS: Readonly<Record<string, string>> = Object.freeze({
-  "checkbox": f0,
-  "close": f1,
-  "full_screen": f2,
-  "label": f3,
-  "left_arrow": f4,
-  "link": f5,
-  "menu": f6,
-  "minimize": f7,
-  "question": f8,
-  "right_arrow": f9,
-  "rotate": f10,
-  "scroll": f11,
-  "vpn": f12,
-  "wifi": f13,
-  "zoom_in": f14,
-  "zoom_out": f15,
+  "close": f0,
+  "full_screen": f1,
+  "left_arrow": f2,
+  "link": f3,
+  "minimize": f4,
+  "question": f5,
+  "right_arrow": f6,
+  "rotate": f7,
+  "wifi": f8,
+  "zoom_in": f9,
+  "zoom_out": f10,
   "add": l0,
   "cancel": l1,
   "care_down_solid": l2,
@@ -211,17 +199,13 @@ export const ICONS: Readonly<Record<string, string>> = Object.freeze({
   "save": l44,
   "send": l45,
   "setting": l46,
-  "settings": l47,
-  "share": l48,
-  "speed_high": l49,
-  "stop_watch": l50,
-  "sync": l51,
-  "tiles": l52,
-  "update": l53,
-  "video": l54,
-  "view": l55,
-  "volume": l56,
+  "share": l47,
+  "speed_high": l48,
+  "stop_watch": l49,
+  "sync": l50,
+  "tiles": l51,
+  "update": l52,
+  "video": l53,
+  "view": l54,
+  "volume": l55,
 })
-
-/** 图标名（供 Icon.vue 的 name prop 静态校验）。 */
-export type IconName = keyof typeof ICONS

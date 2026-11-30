@@ -22,14 +22,8 @@ function validMode(s: string | null | undefined): s is ThemeMode {
   return s === 'light' || s === 'dark' || s === 'auto'
 }
 
-/** 当前生效的具体模式（auto 未解析：由 CSS 媒体查询决定实际明暗）。 */
-export function currentMode(): ThemeMode {
-  const s = document.documentElement.dataset.theme
-  return validMode(s) ? s : 'light'
-}
-
 /** 应用模式：写 html[data-theme] + 缓存到 localStorage。 */
-export function setMode(mode: ThemeMode) {
+function setMode(mode: ThemeMode) {
   document.documentElement.dataset.theme = mode
   try {
     localStorage.setItem(THEME_KEY, mode)

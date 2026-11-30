@@ -442,11 +442,6 @@ function confirm() {
   overflow-wrap: anywhere;
 }
 
-.lp-err svg {
-  flex: none;
-  margin-top: 2px;
-}
-
 /* 目录列表：行式按钮，单击即进入 */
 .lp-list {
   display: flex;

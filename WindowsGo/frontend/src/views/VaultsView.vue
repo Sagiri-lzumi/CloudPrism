@@ -19,7 +19,6 @@ import Button from '../components/fluent/Button.vue'
 import PrimaryButton from '../components/fluent/PrimaryButton.vue'
 import Checkbox from '../components/fluent/Checkbox.vue'
 import Icon from '../components/fluent/Icon.vue'
-import Card from '../components/fluent/Card.vue'
 import LineEdit from '../components/fluent/LineEdit.vue'
 import MessageBox from '../components/fluent/MessageBox.vue'
 import ProgressBar from '../components/fluent/ProgressBar.vue'
@@ -407,8 +406,13 @@ async function onOtherConfirm(payload: string | boolean) {
             <span class="sec-sub">点击卡片快速连接（仅需密码）</span>
           </div>
           <div class="recent-list">
-            <Card v-for="(r, i) in recents" :key="r.key || i" clickable padding="none">
-              <div class="recent-row" @click="openQuickConnect(r)">
+            <div
+              v-for="(r, i) in recents"
+              :key="r.key || i"
+              class="recent-card"
+              @click="openQuickConnect(r)"
+            >
+              <div class="recent-row">
                 <span class="rec-ic">
                   <Icon :name="kindIcon(r.backend_type)" :size="18" />
                 </span>
@@ -429,7 +433,7 @@ async function onOtherConfirm(payload: string | boolean) {
                   <Icon name="cancel" :size="12" />
                 </button>
               </div>
-            </Card>
+            </div>
           </div>
         </div>
       </div>
@@ -838,16 +842,30 @@ async function onOtherConfirm(payload: string | boolean) {
   gap: 8px;
 }
 
+/* 最近密库卡片（原单点壳组件 Card.vue 内联收口） */
+.recent-card {
+  background: var(--glass-card);
+  border: 1px solid var(--stroke-card);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.recent-card:hover {
+  background: color-mix(in srgb, var(--text) 5%, var(--glass-card));
+}
+
+.recent-card:active {
+  background: color-mix(in srgb, var(--text) 10%, var(--glass-card));
+  transform: scale(0.99);
+}
+
 .recent-row {
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 12px 14px;
-  cursor: pointer;
-}
-
-.recent-row:hover {
-  background: color-mix(in srgb, var(--text) 3%, transparent);
 }
 
 .rec-ic {

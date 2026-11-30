@@ -183,9 +183,6 @@ keepFluent.forEach((n, i) => L.push(`  ${JSON.stringify(n)}: f${i},`))
 keepLucide.forEach((n, i) => L.push(`  ${JSON.stringify(n)}: l${i},`))
 L.push('})')
 L.push('')
-L.push('/** 图标名（供 Icon.vue 的 name prop 静态校验）。 */')
-L.push('export type IconName = keyof typeof ICONS')
-L.push('')
 
 const next = L.join('\n')
 const prev = fs.existsSync(OUT_ABS) ? fs.readFileSync(OUT_ABS, 'utf8') : ''

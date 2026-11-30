@@ -55,10 +55,6 @@ function toggle() {
   background: var(--accent);
 }
 
-.cp-switch:active .knob {
-  width: 16px; /* 按压时圆钮略拉长（qfw 按压动效的近似） */
-}
-
 .knob {
   position: absolute;
   top: 2px;
@@ -69,7 +65,7 @@ function toggle() {
   background: var(--text-on-accent);
   border-radius: var(--radius-round);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-  transition: left var(--dur-fast) var(--ease), width var(--dur-fast) var(--ease);
+  transition: left var(--dur-fast) var(--ease);
 }
 
 .cp-switch.on .knob {

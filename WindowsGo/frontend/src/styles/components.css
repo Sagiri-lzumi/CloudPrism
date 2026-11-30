@@ -1,17 +1,11 @@
 /*
  * components.css —— 组件库跨组件共享结构（scoped 无法继承的骨架类）。
  *
- * 主要是 SettingCard 系列五件套的布局：qfw 的视觉约定是
- * 「图标块(32) + 标题/说明两行文本 + 右侧操作区」，五个变体共用同一
- * 骨架，只有右侧操作不同 —— 骨架提为全局类，变体组件只写自己的壳。
+ * 主要是设置卡/信息卡的统一骨架：「图标块(34) + 标题/说明两行文本 + 右侧操作区」，
+ * 以及跨页面共用的分组标题 .group-title。
  */
 
-/* ---- 设置卡骨架 ----
-   美学约定（跨页面复用）：左侧图标块 + 标题/说明两行 + 右侧操作区。
-   v1.01 起卡面为半透玻璃底（--glass-card，无 backdrop-filter —— 成片卡面
-   逐个模糊的滚动代价不可接受，环境光透过微微上色即是玻璃片观感）+ 柔描边
-   （不用重阴影，避免设置页出现"层层浮起"的杂乱感），
-   仅可点击卡在 hover 时浮一点点。 */
+/* ---- 设置卡骨架 ---- */
 .set-card {
   display: flex;
   align-items: center;
@@ -23,21 +17,7 @@
   border-radius: var(--radius-card);
 }
 
-.set-card.clickable {
-  cursor: default;
-  transition: background var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
-}
-
-.set-card.clickable:hover {
-  /* hover 混在玻璃卡面上加深一档（不用不透明 surface-hover —— 那会把
-     玻璃感在 hover 瞬间整个抹掉） */
-  background: color-mix(in srgb, var(--text) 5%, var(--glass-card));
-  border-color: var(--stroke);
-  box-shadow: var(--shadow-1);
-}
-
-/* 图标块：安静底；卡 hover 时染上品牌色，给"这一行可点"一个细微提示 */
+/* 图标块：安静底 */
 .set-icon {
   display: inline-flex;
   align-items: center;
@@ -48,12 +28,6 @@
   color: var(--text);
   background: var(--fill-quiet);
   border-radius: var(--radius-ctrl);
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-
-.set-card.clickable:hover .set-icon {
-  color: var(--accent);
-  background: var(--accent-softer);
 }
 
 .set-body {
@@ -85,88 +59,9 @@
   flex: none;
 }
 
-/* 下拉卡当前值（描边小圆角按钮，hover 有底、按压更深） */
-.set-combo {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 8px 0 12px;
-  font-family: inherit;
-  font-size: 0.857rem;
-  color: var(--text);
-  background: transparent;
-  border: 1px solid var(--stroke);
-  border-radius: var(--radius-ctrl);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
-}
-
-.set-combo:hover {
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-}
-
-.set-combo:active {
-  background: color-mix(in srgb, var(--text) 10%, transparent);
-}
-
-/* 展开组：卡片头部 + 下方独立卡片列表 */
-.expand-group {
-  position: relative;
-}
-
-.expand-items {
-  margin-top: 6px;
-  padding: 0 6px;
-  overflow: hidden;
-  background: var(--surface-2);
-  border: 1px solid var(--stroke-card);
-  border-radius: var(--radius-card);
-  box-shadow: inset 0 1px 2px rgba(16, 24, 40, .03);
-}
-
-/* 组内子设置行：铺满卡宽、去卡描边、底部分隔（嵌套面用透明底，
-   让 .expand-items 的浅色凹面透出来，形成"组"的视觉归属） */
-.expand-items .set-card {
-  min-height: 56px;
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  border-bottom: 1px solid var(--divider);
-  box-shadow: none;
-}
-
-.expand-items .set-card.clickable:hover {
-  background: var(--surface-hover);
-}
-
-.expand-items .set-card:last-child {
-  border-bottom: none;
-}
-
-/* 展开箭头旋转（qfw ExpandGroupSettingCard 同款反馈） */
-.expand-arrow {
-  display: inline-flex;
-  color: var(--muted);
-  transition: transform var(--dur) var(--ease);
-}
-
-.expand-group.open .expand-arrow {
-  transform: rotate(180deg);
-}
-
-/* ============================================================ 页头与分组
-
-   ---- 页头（四页共用）----
-   v1.3 起页头是 `components/layout/PageHeader.vue` 这一根 56px 顶栏：
-   左区「我在哪」（标题 / 面包屑）+ 右区「能做什么」（页面级动作）。
-   此处原有的 .page-head / .page-h1 / .page-sub / .count「内容区大标题」
-   模式已随三页迁移而废弃并删除 —— 它曾让页题与动作分居两层，也是
-   .page-title/.count 被复制两份的根源。
-   ============================================================ */
-
-/* ---- 分组标题（设置 / 密库两页共用；此前各写一份且上下间距不一致）---- */
+/* ---- 分组标题（设置 / 密库 / 网络页共用）---- */
 .group-title {
-  margin: 16px 4px 6px; /* 组间距较旧值（4px / 2px）加大，让分组边界更清楚 */
+  margin: 16px 4px 6px;
   font-size: 0.857rem;
   font-weight: 600;
   color: var(--muted);
@@ -176,7 +71,7 @@
   margin-top: 0;
 }
 
-/* ---- 设置卡的图标块变体（骨架见文件开头）---- */
+/* ---- 设置卡的图标块变体 ---- */
 
 /* ① 成功态：图标染语义绿 */
 .set-card.ok .set-icon {
@@ -184,20 +79,14 @@
   background: color-mix(in srgb, var(--ok) 14%, transparent);
 }
 
-/* ② 品牌色常态：密库管理页的信息卡用（默认骨架是中性底、仅「可点卡」hover
-   才染色）。权重 (0,3,0) 低于可点卡的 hover 规则 (0,4,0)，故二者可叠加；
-   当前密库页没有既 accent 又可点的卡，无需为这种组合额外定义。 */
+/* ② 品牌色常态：密库管理页信息卡 */
 .set-card.accent-icon .set-icon {
   color: var(--accent);
   background: var(--accent-soft);
 }
 
 /* ============================================================ 响应式
- * 手机（≤640px）：设置卡骨架「图标 + 文本 + 右侧操作」横排在 375px 下会崩。
- * 根因：.set-body 是 flex:1 且 min-width:0，允许一直收缩到 0，而 .set-right
- * 是 flex:none 不参与收缩 —— 右侧一旦是「数值框 + 单位 + 按钮」这类组合
- * （如缓存上限），文本列会被压成一行一个字。
- * 解法：控件换行到第二行并右对齐，文本与图标独占第一行。
+ * 手机（≤640px）：控件换行到第二行并右对齐，文本与图标独占第一行。
  * ============================================================ */
 
 @media (max-width: 640px) {
@@ -208,20 +97,13 @@
     padding: 10px 12px;
   }
 
-  /* min-width 兜底：即使同行还有图标，也给文本留出可读宽度 */
   .set-body {
     min-width: 120px;
   }
 
-  /* 强制换到第二行（flex-basis 100%），并保持右对齐承接原视觉层级 */
   .set-right {
     flex: 1 1 100%;
     flex-wrap: wrap;
     justify-content: flex-end;
-  }
-
-  /* 触摸目标：下拉桩加高到 38px */
-  .set-combo {
-    height: 38px;
   }
 }

@@ -9,23 +9,8 @@ export const EvtFrame = 'st:frame'
 /** EvtOpProgress 长操作阶段文案：载荷 string（向导/恢复码等，低频直发）。 */
 export const EvtOpProgress = 'st:op-progress'
 
-/** EvtOpDone 长操作结束：载荷 string。 */
-export const EvtOpDone = 'st:op-done'
-
-/** EvtOpError 长操作失败：载荷 string。 */
-export const EvtOpError = 'st:op-error'
-
 /** EvtLocked 自动/手动锁库广播：载荷 null，前端立即回引导态。 */
 export const EvtLocked = 'st:locked'
-
-/** 全部事件名集合（用于事件订阅去重等场景）。 */
-export const ALL_EVENTS = [
-  EvtFrame,
-  EvtOpProgress,
-  EvtOpDone,
-  EvtOpError,
-  EvtLocked,
-] as const
 
 // 帧载荷与 types/appstate.ts 的 appstate 模型对应；此处只用类型断言。
 import type {appstate} from '../types/appstate'

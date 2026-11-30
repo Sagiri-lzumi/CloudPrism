@@ -476,10 +476,6 @@ async function onDrop(e: DragEvent) {
   transform: rotate(180deg);
 }
 
-.collapse-btn:active svg {
-  transform: scale(.85);
-}
-
 /* ---- 导航主体（可滚动：目录树长起来时导航项不被顶出视野） ---- */
 .nav-body {
   flex: 1;
@@ -683,12 +679,6 @@ async function onDrop(e: DragEvent) {
    唯一的例外是「目录树 + 分区标题」：窄栏里它们只剩图标碎片，留着像
    显示错误 —— 用 opacity 渐隐（150ms，可过渡）替代 display:none 瞬消，
    与宽度动画同向叠加，整栏看起来是一个连续动作。 */
-
-/* 折叠态保留品牌图标：56px 栏里它是唯一的身份标识，
-   藏掉之后顶部只剩一片空白（且用户会以为「收起把 logo 弄丢了」）。 */
-.app-shell.collapsed .brand-mark {
-  flex: none;
-}
 
 /* 树与分区标题：渐隐而非瞬消（visibility 跟随 opacity 结束时离散步进，
    不占可点击区域）；展开时反向淡入。 */
@@ -920,11 +910,6 @@ async function onDrop(e: DragEvent) {
   /* 横排下只留图标：文字会把这 42px 的格子挤爆 */
   .foot-btn .lbl {
     display: none;
-  }
-
-  /* 触摸目标：文字标签在横排下必须常显（图标 + 文字才够明确） */
-  .app-shell.collapsed .nav-item .lbl {
-    display: block;
   }
 }
 </style>
