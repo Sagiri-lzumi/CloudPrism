@@ -112,30 +112,39 @@ const pickedList = computed(() => Array.from(picked.value))
 
 /* ------------------------------------------------------------- 加载 */
 
+// 加载请求代际：关闭后立刻以新 start 重开时，新请求抢占旧请求，不再因 busy 吞掉加载
+let loadSeq = 0
+
 async function load(path: string) {
-  if (busy.value) return
+  const seq = ++loadSeq
   busy.value = true
   err.value = ''
   try {
-    listing.value = path
+    const res = path
       ? await LocalFS.ListDir(path, filesMode.value)
       : await LocalFS.Drives()
-    cur.value = listing.value.path
+    if (seq !== loadSeq) return
+    listing.value = res
+    cur.value = res.path
   } catch (e) {
+    if (seq !== loadSeq) return
     const msg = unwrap(e).message
     // 起始目录可能已失效（上次记住的导出目录被删、网络盘断开）——
     // 退回「此电脑」并把原因如实说出，而不是静默跳走让用户以为点错了。
     if (path) {
       try {
-        listing.value = await LocalFS.Drives()
+        const drives = await LocalFS.Drives()
+        if (seq !== loadSeq) return
+        listing.value = drives
         cur.value = ''
       } catch {
+        if (seq !== loadSeq) return
         listing.value = null
       }
     }
     err.value = msg
   } finally {
-    busy.value = false
+    if (seq === loadSeq) busy.value = false
   }
 }
 

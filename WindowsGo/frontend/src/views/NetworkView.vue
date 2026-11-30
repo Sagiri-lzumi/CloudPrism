@@ -42,6 +42,8 @@ const dirtyPorts = reactive<Record<string, boolean>>({})
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 const AUTO_REFRESH_MS = 5000
+// 快照请求序号：防止 5 秒自动轮询的慢响应覆写刚刚提交成功的开关/端口变更
+let snapSeq = 0
 
 const canEdit = computed(() => snap.value.isLocal && ui.isLocal)
 
@@ -111,11 +113,14 @@ function markSyncNow() {
 
 async function fetchStatus(forceReconcile = false, silent = false) {
   if (loading.value && silent) return
+  const seq = ++snapSeq
   if (!silent) loading.value = true
   try {
     const res = forceReconcile ? await Network.Refresh() : await Network.Status()
+    if (seq !== snapSeq) return
     applySnapshot(res)
   } catch (e) {
+    if (seq !== snapSeq) return
     const msg = unwrap(e).message
     if (!silent) {
       loadErr.value = msg
@@ -168,9 +173,11 @@ async function onToggleNic(nic: NicState, on: boolean) {
     port = parsed
   }
   busy.value = true
+  ++snapSeq
   try {
     const raw = await Network.Apply(buildRules({iface: nic.iface, enabled: on, port}))
     if (on) dirtyPorts[nic.iface] = false
+    ++snapSeq
     const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
     if (res.legacyLan) {
@@ -200,9 +207,11 @@ async function onApplyPort(nic: NicState, presetPort?: number) {
   const port = parsePortInput(nic.iface)
   if (port === null) return
   busy.value = true
+  ++snapSeq
   try {
     const raw = await Network.Apply(buildRules({iface: nic.iface, port}))
     dirtyPorts[nic.iface] = false
+    ++snapSeq
     const res = applySnapshot(raw)
     const updated = res.interfaces.find((i) => i.iface === nic.iface)
     if (res.legacyLan) {
@@ -224,10 +233,12 @@ async function onApplyPort(nic: NicState, presetPort?: number) {
 async function onRemoveOffline(nic: NicState) {
   if (!canEdit.value || busy.value) return
   busy.value = true
+  ++snapSeq
   try {
     const raw = await Network.RemoveRule(nic.iface)
     delete dirtyPorts[nic.iface]
     delete portDrafts[nic.iface]
+    ++snapSeq
     applySnapshot(raw)
     showInfo(`已移除离线规则：${nic.iface}`)
   } catch (e) {
@@ -315,7 +326,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="head-right">
               <code class="addr-pill" dir="ltr">{{ snap.localUrl || '127.0.0.1' }}</code>
-              <Button icon="copy" @click="copyText(snap.localUrl, '本机地址已复制')">复制</Button>
+              <Button v-if="snap.localUrl" icon="copy" @click="copyText(snap.localUrl, '本机地址已复制')">复制</Button>
             </div>
           </div>
         </div>

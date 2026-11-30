@@ -54,11 +54,13 @@ const JPEG_QUALITY = 0.72
 const CACHE_MAX = 80
 
 const cache = new Map<string, VideoCover>()
+// 缓存清场代际：锁库或切库调用 clearCoverCache() 时递增，阻止在途抽帧结果回写污染新密库
+let coverGen = 0
 
-/** 清空封面缓存。缓存内容是从解密流里抽出的明文帧 —— 锁库/断开连接时
- *  必须随其它敏感态一起清（store 的 onFrame 断连分支调用），否则锁库后
- *  内存里仍残留可还原成画面的 JPEG。 */
+/** 清空封面缓存。缓存内容是从解密流里抽出的明文帧 —— 锁库/断开连接/切换密库时
+ *  必须随其它敏感态一起清，否则内存里仍残留可还原成画面的 JPEG 或跨库串台。 */
 export function clearCoverCache() {
+  coverGen++
   cache.clear()
 }
 
@@ -231,6 +233,7 @@ function extractFrame(url: string): Promise<VideoCover> {
  */
 export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
   let cancelled = false
+  const gen = coverGen
   const promise = (async (): Promise<VideoCover> => {
     const hit = cacheGet(e.remote)
     if (hit) return hit
@@ -247,9 +250,11 @@ export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
           void revoke(url).catch(() => {})
         }
       },
-      () => cancelled,
+      () => cancelled || gen !== coverGen,
     )
-    cachePut(e.remote, out)
+    if (gen === coverGen) {
+      cachePut(e.remote, out)
+    }
     return out
   })()
   return {

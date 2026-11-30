@@ -53,7 +53,9 @@ export async function collectDropped(dt: DataTransfer): Promise<CollectResult> {
     const out: UploadItem[] = []
     const state = {truncated: false}
     for (const entry of entries) await walkEntry(entry, '', out, state)
-    if (out.length) return {items: out, truncated: state.truncated}
+    // 已通过 webkitGetAsEntry 识别出拖放项（含空文件夹）：绝不再回退 dt.files，
+    // 否则空文件夹会被 dt.files 的 0 字节占位 File 当成普通文件上传
+    return {items: out, truncated: state.truncated}
   }
   return {items: collectFromFileList(dt.files), truncated: false}
 }

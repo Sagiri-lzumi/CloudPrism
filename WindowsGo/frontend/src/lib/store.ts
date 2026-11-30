@@ -361,8 +361,8 @@ function onOpError(msg: unknown) {
 }
 
 function onLocked() {
-  // 锁库后后端已 RevokeAll，前端清空引用计数与敏感列表视图状态
-  mediaUrlRefs.clear()
+  // 锁库后后端已 RevokeAll，前端清空明文视频封面缓存与敏感列表视图状态
+  clearCoverCache()
   ui.entries = []
   ui.sel = null
   ui.multi = []
@@ -595,8 +595,9 @@ function resetBrowse() {
   ui.treeVersion++
 }
 
-/** 切换到另一个已连接密库后重置浏览态并立即拉取新库根目录（VaultsView 切库复用）。 */
+/** 切换到另一个已连接密库后重置浏览态与封面缓存，并立即拉取新库根目录（VaultsView 切库复用）。 */
 export function afterVaultSwitch() {
+  clearCoverCache()
   resetBrowse()
   ui.page = 'files'
   void listDir('')
@@ -764,6 +765,8 @@ export interface UploadPlanState {
   /** 扫描失败的原因（就地展示在确认框里，不另弹 toast） */
   error: string
   remoteDir: string
+  /** 面向用户展示的明文目标路径（避免文件名加密库下直接裸显密文路径） */
+  destLabel: string
   /** 用户选中的本机绝对路径（目录或文件），确认时原样回传后端 */
   paths: string[]
   plan: UploadPlan | null
@@ -775,9 +778,20 @@ export const uploadPlan = reactive<UploadPlanState>({
   uploading: false,
   error: '',
   remoteDir: '',
+  destLabel: '',
   paths: [],
   plan: null,
 })
+
+/** 将远端目标目录解析为可读明文路径，避免在文件名加密库下暴露密文目录名。 */
+function formatUploadDestLabel(remoteDir: string): string {
+  if (!remoteDir) return ''
+  const crumbPath = ui.crumbs.map((c) => c.label).filter(Boolean).join('/')
+  if (remoteDir === ui.remote && crumbPath) return crumbPath
+  const matched = ui.entries?.find((e) => e.remote === remoteDir)
+  if (matched) return crumbPath ? `${crumbPath}/${matched.display}` : matched.display
+  return ui.snap?.filenameEnc ? '当前选定目录' : remoteDir
+}
 
 /**
  * 扫描本机路径并弹出「待上传清单」。
@@ -801,6 +815,7 @@ export async function requestUploadByPaths(
   uploadPlan.plan = null
   uploadPlan.paths = paths
   uploadPlan.remoteDir = remoteDir
+  uploadPlan.destLabel = formatUploadDestLabel(remoteDir)
   try {
     uploadPlan.plan = await Transfer.ScanPaths(paths)
   } catch (e) {
@@ -813,20 +828,25 @@ export async function requestUploadByPaths(
 /** 确认清单：真正入队（并照旧挂上「投递即占位」的条目）。 */
 export async function confirmUploadByPaths(): Promise<void> {
   const st = uploadPlan
-  if (!st.plan || st.scanning || st.uploading || !st.plan.totalFiles) return
+  const plan = st.plan
+  if (!plan || st.scanning || st.uploading || !plan.totalFiles) return
   st.uploading = true
   st.error = ''
+
+  // 快照当前待提交参数，避免请求在途状态被重置时解引用 null
+  const submitPaths = [...st.paths]
+  const targetDir = st.remoteDir
 
   // 占位规则与拖放通路完全一致：只给**直接落在目标目录**的文件占位
   // （rel 带 '/' 的会进子目录，占在当前目录是错位）。清单正好提供了名字与大小。
   const stamp = Date.now()
-  const batch: UploadPlaceholder[] = (st.plan.items ?? [])
+  const batch: UploadPlaceholder[] = (plan.items ?? [])
     .filter((it) => !it.rel.includes('/'))
     .map((it, i) => ({
       key: `${stamp}-${i}-${it.rel}`,
       name: it.rel,
       size: it.size,
-      dir: st.remoteDir,
+      dir: targetDir,
       at: stamp,
       taskId: 0,
       progress: null,
@@ -835,10 +855,10 @@ export async function confirmUploadByPaths(): Promise<void> {
   if (batch.length) ui.uploads.push(...batch)
 
   try {
-    await Transfer.UploadPaths(st.paths, st.remoteDir)
+    await Transfer.UploadPaths(submitPaths, targetDir)
     // 明文不由浏览器经手，后端边读边加密；净效果与拖放一致。
-    const scope = st.plan.totalDirs ? '（含文件夹，保留目录结构）' : ''
-    showInfo(`已加入加密上传队列：${st.plan.totalFiles} 个文件${scope}`)
+    const scope = plan.totalDirs ? '（含文件夹，保留目录结构）' : ''
+    showInfo(`已加入加密上传队列：${plan.totalFiles} 个文件${scope}`)
     closeUploadPlan()
   } catch (e) {
     // 请求失败 → 不会产生任务，占位必须立刻撤掉（否则成幽灵条目）
@@ -850,8 +870,9 @@ export async function confirmUploadByPaths(): Promise<void> {
   }
 }
 
-/** 取消清单（扫描/入队在途也允许 —— 用户不该被一次误选困住）。 */
+/** 取消清单（入队提交在途时忽略关闭，避免打断入队状态展示）。 */
 export function cancelUploadPlan(): void {
+  if (uploadPlan.uploading) return
   closeUploadPlan()
 }
 
@@ -860,6 +881,8 @@ function closeUploadPlan() {
   uploadPlan.scanning = false
   uploadPlan.uploading = false
   uploadPlan.error = ''
+  uploadPlan.remoteDir = ''
+  uploadPlan.destLabel = ''
   uploadPlan.paths = []
   uploadPlan.plan = null
 }
@@ -1010,6 +1033,8 @@ export async function openVault(input: OpenVaultInput): Promise<void> {
   const res = await Vault.Open(req)
   // 新建成功的一次性恢复码：移交全局模态（向导随之卸载也不丢失）
   if (res?.code) ui.pendingRecovery = res.code
+  // 切换或新建密库时主动清空明文视频封面缓存，防跨库串台
+  clearCoverCache()
   // 锁旧连接时已清浏览态；重置后进入文件页并拉根目录
   resetBrowse()
   ui.page = 'files'
@@ -1287,16 +1312,9 @@ export async function copyEntryPath(e: appstate.FileEntry) {
   }
 }
 
-/** 播放/预览代理 URL 的前端引用计数：
- *  后端对同路径签发幂等令牌，封面抽帧与播放器可能同时持有同一 URL；
- *  只有最后一个持有者释放时才通知后端 Revoke，避免封面抽帧结束误断正在播放的视频。 */
-const mediaUrlRefs = new Map<string, number>()
-
-/** 播放/预览代理 URL 签发与吊销（Preview 域）。 */
+/** 播放/预览代理 URL 签发与吊销（Preview 域；服务端 Registry 统一维护多标签/多设备引用计数）。 */
 export async function mediaUrl(e: appstate.FileEntry): Promise<string> {
-  const url = await Preview.MediaURL(e.remote, e.display)
-  mediaUrlRefs.set(url, (mediaUrlRefs.get(url) ?? 0) + 1)
-  return url
+  return await Preview.MediaURL(e.remote, e.display)
 }
 
 export async function thumbUrl(remote: string): Promise<string> {
@@ -1305,12 +1323,6 @@ export async function thumbUrl(remote: string): Promise<string> {
 
 export async function revoke(url: string): Promise<void> {
   if (!url) return
-  const cur = mediaUrlRefs.get(url) ?? 0
-  if (cur > 1) {
-    mediaUrlRefs.set(url, cur - 1)
-    return
-  }
-  mediaUrlRefs.delete(url)
   // 代理 URL 为同源相对路径 /s/{token}/{display} 或 /t/{token}：
   // 必须传入 window.location.origin 作为 base，否则 new URL(url) 恒抛 TypeError。
   try {

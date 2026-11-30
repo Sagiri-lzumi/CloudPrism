@@ -27,8 +27,8 @@ const MAX_ROWS = 200
 
 const plan = computed(() => uploadPlan.plan)
 const rows = computed(() => (plan.value?.items ?? []).slice(0, MAX_ROWS))
-/** 明细被截掉的条数（与「扫描被截断」是两回事，分别说明）。 */
-const hiddenRows = computed(() => Math.max(0, (plan.value?.items.length ?? 0) - MAX_ROWS))
+/** 明细未列出的真实剩余文件数（基于后端 totalFiles 而非截断至 500 的 items.length）。 */
+const hiddenRows = computed(() => Math.max(0, (plan.value?.totalFiles ?? 0) - rows.value.length))
 
 const canUpload = computed(
   () => !uploadPlan.scanning && !uploadPlan.uploading && (plan.value?.totalFiles ?? 0) > 0,
@@ -41,7 +41,8 @@ const canUpload = computed(
     title="确认上传"
     icon="send"
     :width="620"
-    closable
+    :closable="!uploadPlan.uploading"
+    :esc="!uploadPlan.uploading"
     @close="cancelUploadPlan"
   >
     <!-- 扫描中：后端在 walk 本机路径，大目录可能要几秒 -->
@@ -61,7 +62,7 @@ const canUpload = computed(
             <span class="up-sum-size">共 {{ fmtSize(plan.totalBytes) }}</span>
           </div>
           <div class="up-sum-dest">
-            目标目录：{{ uploadPlan.remoteDir || '（密库根目录）' }}
+            目标目录：{{ uploadPlan.destLabel || '（密库根目录）' }}
           </div>
           <p v-if="plan.truncated" class="up-warn">
             <Icon name="info" :size="14" />

@@ -216,11 +216,14 @@ function onImgErr() {
 /* ------------------------------------------------------------------ PDF */
 
 /**
- * PDF「新窗口打开」：后端 /s/ 对无 Range 请求直接流式返回 200 OK 全量，
- * 浏览器内置阅读器可直接流式打开，无需再通过 docBlob 在前端拼整份 Blob。
+ * PDF「新窗口打开」：为新标签额外获取一次服务端流令牌引用计数（锁库时由 RevokeAll 统一回收），
+ * 防止原标签切换选中其他文件时把新窗口正在阅读的 PDF 令牌提前吊销导致 404。
  */
-function openPdfTab() {
-  if (url.value) window.open(url.value, '_blank', 'noopener')
+async function openPdfTab() {
+  const e = sel.value
+  if (!e || !url.value) return
+  const tabUrl = await mediaUrl(e).catch(() => url.value)
+  window.open(tabUrl, '_blank', 'noopener')
 }
 
 // 超大文本只保留首尾各若干行，避免长文档拖垮渲染

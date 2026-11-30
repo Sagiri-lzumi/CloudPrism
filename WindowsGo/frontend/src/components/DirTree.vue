@@ -59,14 +59,20 @@ const visible = computed(() => {
   return out
 })
 
+// 树刷新/切库代际号：防止切库或锁库期间旧目录请求迟到回写到新密库目录树
+let treeGen = 0
+
 async function loadChildren(node: TreeNode, force = false) {
   if (!force && node.children !== null) return
   if (node.loading) return
+  const gen = treeGen
   node.loading = true
   try {
     const entries = await Files.List(node.remote)
+    if (gen !== treeGen) return
     node.children = entriesToDirNodes(entries ?? [])
   } catch (e) {
+    if (gen !== treeGen) return
     showError('加载目录失败：' + unwrap(e).message)
     node.children = []
   } finally {
@@ -76,6 +82,7 @@ async function loadChildren(node: TreeNode, force = false) {
 
 /** 根据已展开路径同步刷新根节点（避免目录增删/改名/切库后树永久停留在旧缓存）。 */
 function resetTreeAndReload() {
+  treeGen++
   root.value.children = null
   root.value.expanded = true
   if (!ui.snap?.connected) return

@@ -222,15 +222,15 @@ const barItems = computed<CtxItem[]>(() => {
     ]
   }
   if (barMenu.value === 'more') {
-    const hasExportableFile = multiSel.value.some((x) => !x.isDir)
+    const fileCount = multiSel.value.filter((x) => !x.isDir).length
     const items: CtxItem[] = [{id: 'refresh', label: '刷新', icon: 'update'}]
     if (ui.isLocal) {
       items.push({divider: true})
       items.push({
         id: 'export',
-        label: `导出 (${multiSel.value.length})`,
+        label: `导出 (${fileCount})`,
         icon: 'share',
-        disabled: !hasExportableFile,
+        disabled: fileCount === 0,
       })
     }
     items.push({divider: true})
@@ -332,9 +332,9 @@ function buildCtxItems(): CtxItem[] {
     // 多选批量菜单：精简版（动词领先 + 数量括号）；含文件夹时禁用下载，无文件时禁用导出
     const n = ui.multi.length
     const hasDir = ui.multi.some((x) => x.isDir)
-    const hasFile = ui.multi.some((x) => !x.isDir)
+    const fileCount = ui.multi.filter((x) => !x.isDir).length
     const items: CtxItem[] = [{id: 'download', label: `下载 (${n})`, icon: 'download', disabled: hasDir}]
-    if (ui.isLocal) items.push({id: 'export', label: `导出 (${n})`, icon: 'share', disabled: !hasFile})
+    if (ui.isLocal) items.push({id: 'export', label: `导出 (${fileCount})`, icon: 'share', disabled: fileCount === 0})
     items.push(
       {divider: true},
       {id: 'delete', label: `删除 (${n})`, icon: 'delete', danger: true},
@@ -477,6 +477,8 @@ const dlg = reactive({
   inputLabel: '',
   initial: '',
   danger: false,
+  // 弹窗打开时冻结「新建子文件夹」目标父目录，防 5s 静默刷新清掉 ui.sel 后误建到当前目录
+  subParent: '',
 })
 
 function openMsg(kind: DlgKind) {
@@ -484,16 +486,19 @@ function openMsg(kind: DlgKind) {
   const n = ui.multi.length
   dlg.kind = kind
   dlg.danger = false
+  dlg.subParent = ''
   if (kind === 'newFolder') {
     dlg.title = '新建文件夹'
     dlg.inputLabel = '文件夹名称'
     dlg.initial = ''
     dlg.content = ''
   } else if (kind === 'newSubFolder') {
+    if (!e?.isDir) return
+    dlg.subParent = e.remote
     dlg.title = '新建子文件夹'
     dlg.inputLabel = '文件夹名称'
     dlg.initial = ''
-    dlg.content = `将创建在「${e?.display ?? ''}」内`
+    dlg.content = `将创建在「${e.display}」内`
   } else if (kind === 'rename') {
     dlg.title = '重命名'
     dlg.inputLabel = '新名称'
@@ -517,8 +522,9 @@ function openMsg(kind: DlgKind) {
 function onDlgConfirm(payload: string | boolean) {
   const value = String(payload)
   if (dlg.kind === 'newFolder') void newFolder(value)
-  else if (dlg.kind === 'newSubFolder') void newFolder(value, ui.sel?.remote)
-  else if (dlg.kind === 'rename') void renameSel(value)
+  else if (dlg.kind === 'newSubFolder') {
+    if (dlg.subParent) void newFolder(value, dlg.subParent)
+  } else if (dlg.kind === 'rename') void renameSel(value)
   else if (dlg.kind === 'delete') void deleteSel()
 }
 

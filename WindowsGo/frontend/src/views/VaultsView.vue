@@ -148,7 +148,8 @@ async function doQuickConnect() {
     qc.status = '请粘贴恢复码'
     return
   }
-  if (webdav && !qc.webdavPass) {
+  // 与初始化向导一致：仅在登记了 WebDAV 用户名时要求输入密码，允许匿名 WebDAV 快速重连
+  if (webdav && (r.webdav_user ?? '').trim() && !qc.webdavPass) {
     qc.status = '请输入 WebDAV 服务器密码（不落盘）'
     return
   }

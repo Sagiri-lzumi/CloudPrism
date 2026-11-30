@@ -85,6 +85,13 @@ const busy = ref(false) // 执行中（阶段文案走全局忙碌态，见 stor
 
 const recentVaults = ref<appstate.RecentVault[]>([])
 let loadedRecents = false
+// 记录用户是否已手动点选后端类型，防止异步拉取最近记录回包后覆盖用户选择
+let userPickedKind = false
+
+function pickKind(k: BackendKind) {
+  userPickedKind = true
+  form.kind = k
+}
 
 async function loadRecents() {
   try {
@@ -103,7 +110,7 @@ watch(
       loadedRecents = true
       await loadRecents()
       const first = recentVaults.value[0]
-      if (first && !(form.kind === 'baidu' && !form.baidu.authorized)) {
+      if (first && !userPickedKind && !(form.kind === 'baidu' && !form.baidu.authorized)) {
         // 默认沿用最近一次后端类型（连接场景概率最高）
         const k = first.backend_type
         if ((k === 'local' && ui.isLocal) || k === 'webdav' || k === 'baidu') {
@@ -382,7 +389,7 @@ watch(step, async () => {
           type="button"
           class="radio-card"
           :class="{on: form.kind === b.kind}"
-          @click="form.kind = b.kind"
+          @click="pickKind(b.kind)"
         >
           <Icon :name="b.icon" :size="18" class="rc-ic" />
           <span class="rc-txt">
