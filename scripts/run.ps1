@@ -113,10 +113,10 @@ try {
 if (-not (Test-Path $exe)) { Fail "build output not found: $exe" }
 
 # --- 4. Make sure nothing from THIS repo is already running ---
-# The app holds a single-instance lock on its data directory. A leftover tray
-# process would make this launch exit immediately (correctly, but confusingly),
-# so clear it first and say so.
+# The app holds a single-instance lock on its data directory (.devdata is shared
+# with dev.ps1). Clear leftovers of both CloudPrismRun and CloudPrismGo-dev.
 $stale = Stop-RepoProcess -processName $procName -repoRoot $repo
+$stale += Stop-RepoProcess -processName "CloudPrismGo-dev" -repoRoot $repo
 if ($stale -gt 0) { Start-Sleep -Milliseconds 700 }
 
 # --- 5. Launch ---
@@ -130,7 +130,7 @@ $cfgPath = Join-Path $env:CLOUDPRISM_DATA_DIR "config.json"
 $shownPort = 7840
 if (Test-Path $cfgPath) {
     try {
-        $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+        $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($cfg.port) { $shownPort = [int]$cfg.port }
     } catch { }
 }
@@ -141,6 +141,11 @@ if (Test-Path $cfgPath) {
 $owner = Resolve-PortOwner -port $shownPort -repoRoot $repo
 if ($owner.State -eq "Foreign") {
     Fail "port $shownPort is held by $($owner.Name) (pid $($owner.ProcessId)), not a CloudPrism process from this repo. Free the port yourself, or change port in WindowsGo\.devdata\config.json"
+}
+if ($owner.State -eq "Ours") {
+    Write-Host "[run] port $shownPort held by our leftover $($owner.Name) (pid $($owner.ProcessId)); stopping it" -ForegroundColor DarkYellow
+    Stop-Process -Id $owner.ProcessId -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
 }
 
 Step "starting (http://127.0.0.1:$shownPort, Ctrl+C to stop)"

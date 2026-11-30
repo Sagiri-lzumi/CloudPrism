@@ -17,8 +17,7 @@
   - 后端 JSON 字段 ↔ `frontend/src/types/appstate.ts`：改字段必须两侧同步；
   - 事件名（`st:*`）↔ `frontend/src/lib/events.ts`：改事件名必须两侧同步；
   - 错误码 ↔ `frontend/src/lib/api.ts` 的 `ApiCode`：改错误码必须两侧同步。
-- **已知裂缝（截至核对时）**：后端注册了 `/api/transfer/download`，但 `api.ts` 没有封装该方法
-  （前端走浏览器下载路径，不使用它）。重构时可顺手补封装或删除后端端点。
+- **已知裂缝**：已全部清零（历史未封装的 `/api/transfer/download` 与旧版 `/api/lan/*` 双轨已退役移除）。
 
 ---
 
@@ -29,19 +28,19 @@
 ```
 浏览器（Vue 3 + Vite + TS 前端，内嵌于 exe）
   |
-  |- POST  /api/*            JSON API（9 个域：vault/app/files/fs/settings/transfer/preview/lan/net）
+  |- POST  /api/*            JSON API（8 个域：vault/app/files/fs/settings/transfer/preview/net）
   |- POST  /auth/login|logout 远端访问令牌登录与登出
   |- GET   /api/events       SSE 事件流（10Hz 状态合帧 + 瞬时事件）
   |- GET   /s/* /t/* /d/*    媒体流 / 缩略图 / 下载（流式解密代理，与 API 同端口同鉴权闸门）
   `- GET   /                 静态前端（内嵌 frontend/dist，SPA 历史路由回退 index.html）
 ```
 
-- 后端是**纯 HTTP server**（非 Wails/WebView2），默认监听 `127.0.0.1:7840`；端口被占时顺延
+- 后端是**纯 HTTP server**（非 Wails/WebView2），主监听器恒定绑定 `127.0.0.1:7840`；端口被占时顺延
   `7840..7849`。起始端口与顺延范围来自启动配置 `data/config.json`（`port` /
   `port_range`，见 ARCHITECTURE §7.4.1）；文件缺失或字段非法时回退上述默认值并记 Warn 日志。
-  实际端口以 `/api/net/status`、`/api/lan/status` 或启动日志为准。
-- 默认仅监听 `127.0.0.1`；通过「网络管理」（`/api/net/*`）可逐网卡独立放行与指定端口（热重载，无需重启），
-  亦保留旧版全局局域网档（`0.0.0.0`）兼容模式；任意非回环访问均受访问令牌与 Host 白名单闸门保护。
+  实际端口以 `/api/net/status` 或启动日志为准。
+- 默认仅监听 `127.0.0.1`；通过单轨「网络管理」（`/api/net/*`）可逐网卡独立放行与指定端口（热重载，无需重启）；
+  任意非回环访问均受访问令牌与 Host 白名单闸门保护。
 - 业务状态收敛在 `internal/appstate.State`（唯一有状态对象）；`internal/bind` 只做薄适配
   （错误分类映射）；`internal/web` 是前端唯一数据通道。
 
@@ -78,9 +77,9 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 
 ---
 
-## 2. 路由总表（65 条）
+## 2. 路由总表（61 条）
 
-> 权限列：`本机` = 仅回环来源可访问（远端即使令牌正确也 403，与 `internal/web/auth.go` `localOnlyPaths` 22 条严格一致）；`默认` = 回环免令牌、非回环需令牌。
+> 权限列：`本机` = 仅回环来源可访问（远端即使令牌正确也 403，与 `internal/web/auth.go` `localOnlyPaths` 19 条严格一致）；`默认` = 回环免令牌、非回环需令牌。
 
 ### 2.1 Vault 域（15）
 
@@ -149,48 +148,44 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 41 | `POST /api/settings/setsyncdir` | 文件夹同步本地目录 | **本机** |
 | 42 | `POST /api/settings/syncnow` | 触发一轮增量同步 | **本机** |
 
-### 2.6 Transfer 域（9）
+### 2.6 Transfer 域（8）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
 | 43 | `POST /api/transfer/upload` | multipart 拖放上传（入队异步） | 默认 |
 | 44 | `POST /api/transfer/scanpaths` | 扫描本机路径生成待上传清单 | **本机** |
 | 45 | `POST /api/transfer/uploadpaths` | 直读本机路径入队上传 | **本机** |
-| 46 | `POST /api/transfer/download` | 下载选中条目到宿主机本地目录（**api.ts 未封装**） | **本机** |
-| 47 | `POST /api/transfer/downloadurl` | 签发浏览器下载 URL（/d/） | 默认 |
-| 48 | `POST /api/transfer/tasks` | 全部任务明细 | 默认 |
-| 49 | `POST /api/transfer/retry` | 重试单个失败任务 | 默认 |
-| 50 | `POST /api/transfer/cancelall` | 取消全部在飞/等待任务 | 默认 |
-| 51 | `POST /api/transfer/clearfinished` | 清空已完成/已取消任务 | 默认 |
+| 46 | `POST /api/transfer/downloadurl` | 签发浏览器下载 URL（/d/） | 默认 |
+| 47 | `POST /api/transfer/tasks` | 全部任务明细 | 默认 |
+| 48 | `POST /api/transfer/retry` | 重试单个失败任务 | 默认 |
+| 49 | `POST /api/transfer/cancelall` | 取消全部在飞/等待任务 | 默认 |
+| 50 | `POST /api/transfer/clearfinished` | 清空已完成/已取消任务 | 默认 |
 
 ### 2.7 Preview 域（3）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 52 | `POST /api/preview/mediaurl` | 签发媒体流 URL（/s/） | 默认 |
-| 53 | `POST /api/preview/thumburl` | 签发缩略图 URL（/t/） | 默认 |
-| 54 | `POST /api/preview/revoke` | 吊销一个代理令牌 | 默认 |
+| 51 | `POST /api/preview/mediaurl` | 签发媒体流 URL（/s/） | 默认 |
+| 52 | `POST /api/preview/thumburl` | 签发缩略图 URL（/t/） | 默认 |
+| 53 | `POST /api/preview/revoke` | 吊销一个代理令牌 | 默认 |
 
-### 2.8 Lan 与 Network 域（8）
+### 2.8 Network 域（5）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 55 | `POST /api/lan/status` | 旧版局域网访问档状态（远端不返回明文 token 与未监听网卡） | 默认 |
-| 56 | `POST /api/lan/setenabled` | 写入旧版局域网开关 | **本机** |
-| 57 | `POST /api/lan/rotatetoken` | 重新生成令牌并即时热生效（踢断旧远端 SSE） | **本机** |
-| 58 | `POST /api/net/status` | 动态网络管理快照（远端不返回明文 token 与 `?token=` 链接） | 默认 |
-| 59 | `POST /api/net/refresh` | 立即重扫网卡并对账监听器，返回最新快照 | **本机** |
-| 60 | `POST /api/net/apply` | 保存逐网卡规则 `[{iface, enabled, port}]` 并即时热重载监听 | **本机** |
-| 61 | `POST /api/net/removerule` | 删除离线网卡残留规则 | **本机** |
-| 62 | `POST /api/net/rotatetoken` | 重置访问令牌并即时刷新闸门（踢断旧远端 SSE） | **本机** |
+| 54 | `POST /api/net/status` | 动态网络管理快照（远端不返回明文 token 与 `?token=` 链接） | 默认 |
+| 55 | `POST /api/net/refresh` | 立即重扫网卡并对账监听器，返回最新快照 | **本机** |
+| 56 | `POST /api/net/apply` | 保存逐网卡规则 `[{iface, enabled, port}]` 并即时热重载监听 | **本机** |
+| 57 | `POST /api/net/removerule` | 删除离线网卡残留规则 | **本机** |
+| 58 | `POST /api/net/rotatetoken` | 重置访问令牌并即时刷新闸门（踢断旧远端 SSE） | **本机** |
 
 ### 2.9 媒体流路由（3）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 63 | `GET/HEAD /s/{token}/{display}` | 音视频/图片/PDF/文本流（Range 2MiB 合批 + 预读，无 Range 返回 200 全量） | 默认 |
-| 64 | `GET/HEAD /t/{token}` | 缩略图 JPEG（单次拉取 + 单飞去重 + 失败负缓存） | 默认 |
-| 65 | `GET/HEAD /d/{token}/{display}` | 文件下载（支持 HTTP Range 断点续传，读穿缓存但不回写污染配额） | 默认 |
+| 59 | `GET/HEAD /s/{token}/{display}` | 音视频/图片/PDF/文本流（Range 2MiB 合批 + 预读，无 Range 返回 200 全量） | 默认 |
+| 60 | `GET/HEAD /t/{token}` | 缩略图 JPEG（单次拉取 + 单飞去重 + 失败负缓存） | 默认 |
+| 61 | `GET/HEAD /d/{token}/{display}` | 文件下载（支持 HTTP Range 断点续传，读穿缓存但不回写污染配额） | 默认 |
 
 ---
 
@@ -363,10 +358,6 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
   - `syncDir`: string（默认 ""）
   - `maxCores`: int（默认 0 = 自动）
   - `autoLockIndex`: int（默认 0 = 从不）
-  - `backendType`: string（默认 "local"）
-  - `localDir`: string（默认 ""）
-  - `webdavUrl`: string（默认 ""）
-  - `webdavUser`: string（默认 ""）
 
 #### 3.5.2 `POST /api/settings/settheme`
 - 请求体：`{"index": number}`。响应：`{"ok":true}`。
@@ -434,27 +425,23 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 - 说明：**直读本机路径入队上传**：后端自己打开这些文件，内容完全不经过浏览器，也不在 C 盘留暂存副本。与 scanpaths 同源于 `appstate.expandLocalPaths`，清单与实际传输不会不一致。
 - **权限：仅本机**（理由同 scanpaths）。
 
-#### 3.6.4 `POST /api/transfer/download`（api.ts 未封装）
-- 请求体：`{"entries": FileEntry[], "localDir": string}`。响应：`{"ok":true}`。
-- 说明：把选中条目（目录时整棵下载）下载到指定本地目录。**前端当前未调用**（浏览器下载走 downloadurl）。
-
-#### 3.6.5 `POST /api/transfer/downloadurl`
+#### 3.6.4 `POST /api/transfer/downloadurl`
 - 请求体：`{"remote": string, "display": string}`（display 用于响应头文件名）。
 - 响应：`{"url": string}`（相对路径，形如 `/d/{token}/{display}`）。
 - 错误：`not-found` / `not-vault-file` / `backend` / `locked`。
 
-#### 3.6.6 `POST /api/transfer/tasks`
+#### 3.6.5 `POST /api/transfer/tasks`
 - 请求体：无。响应：`TaskView[]`（§4.3）。
 - 说明：只服务页面初始化与下拉刷新；活动传输的实时明细由 `st:frame` 推送。
 
-#### 3.6.7 `POST /api/transfer/retry`
+#### 3.6.6 `POST /api/transfer/retry`
 - 请求体：`{"id": number}`。响应：`{"ok":true}`。
 - 错误：`not-found`（任务不存在）等。
 
-#### 3.6.8 `POST /api/transfer/cancelall`
+#### 3.6.7 `POST /api/transfer/cancelall`
 - 请求体：无。响应：`{"ok":true}`。说明：已完成的保留供清理。
 
-#### 3.6.9 `POST /api/transfer/clearfinished`
+#### 3.6.8 `POST /api/transfer/clearfinished`
 - 请求体：无。响应：`{"ok":true}`。说明：失败任务需先 Retry 或经此移除。
 
 ### 3.7 Preview 域
@@ -475,44 +462,28 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 - 请求体：`{"token": string}`（URL 路径第 2 段，非整条 URL）。响应：`{"ok":true}`。
 - 说明：播放结束/离开预览页时调用，释放注册表容量与派生密钥；锁库自动 RevokeAll。
 
-### 3.8 Lan 域（旧版兼容）
+### 3.8 Network 域（动态多网卡管理）
 
-#### 3.8.1 `POST /api/lan/status`
-- 请求体：无。
-- 响应：`LanStatus`（§4.6）：`{"enabled": bool, "active": bool, "port": number, "token": string, "localUrl": string, "addrs": LanAddr[]}`。
-- 说明：`port<=0`（未监听）时地址字段为空；非本机远端访问时强制脱敏（`token` 置空、`addrs[].url` 剥离 `?token=...`，按网卡模式下仅返回当前活跃监听 IP，绝不暴露已禁用网卡）。
-
-#### 3.8.2 `POST /api/lan/setenabled`
-- 请求体：`{"on": boolean}`——**on 为必填**（后端用 `*bool` 区分「缺字段」与「显式 false」，缺字段报错）。
-- 响应：`{"ok":true}`。
-- **权限：仅本机**。只写设置、**不热重载监听**（需重启生效）；UI 必须同时显示 enabled（已保存）与 active（当前生效）。
-
-#### 3.8.3 `POST /api/lan/rotatetoken`
-- 请求体：无。响应：`{"token": string}`（新令牌）。
-- **权限：仅本机**。旧令牌立即失效并主动踢断存量远端 SSE 长连接。
-
-### 3.9 Network 域（动态多网卡管理）
-
-#### 3.9.1 `POST /api/net/status`
-- 请求体：无。响应：`NetworkSnapshot`（§4.11）。
+#### 3.8.1 `POST /api/net/status`
+- 请求体：无。响应：`NetworkSnapshot`（§4.10）。
 - 说明：只读查询当前全部非回环网卡状态、监听端口与访问链接；远端请求自动隐去明文 `token` 与带 `?token=` 的 `urls`，仅保留无令牌 `baseUrls`。
 
-#### 3.9.2 `POST /api/net/refresh`
-- 请求体：无。响应：`NetworkSnapshot`（§4.11）。
+#### 3.8.2 `POST /api/net/refresh`
+- 请求体：无。响应：`NetworkSnapshot`（§4.10）。
 - **权限：仅本机**。立即重扫系统网卡并触发一次监听器对账（IP 变更/上下线自动收旧拉新）。
 
-#### 3.9.3 `POST /api/net/apply`
+#### 3.8.3 `POST /api/net/apply`
 - 请求体：`{"rules": NicRule[]}`（`NicRule = {"iface": string, "enabled": bool, "port": number}`，`port=0` 跟随本机主端口）。
-- 响应：`NetworkSnapshot`（§4.11）。
-- **权限：仅本机**。持久化规则至 `network/nic_rules`，同步清零旧版 `listen/lan`，并在非旧版 0.0.0.0 模式下即时热重载各网卡监听器与访问闸门。
+- 响应：`NetworkSnapshot`（§4.10）。
+- **权限：仅本机**。持久化规则至 `network/nic_rules`，即时热重载各网卡监听器与访问闸门。
 
-#### 3.9.4 `POST /api/net/removerule`
-- 请求体：`{"iface": string}`。响应：`NetworkSnapshot`（§4.11）。
-- **权限：仅本机**。删除指定离线网卡的残留规则并清零旧版 `listen/lan`、对账监听器。
+#### 3.8.4 `POST /api/net/removerule`
+- 请求体：`{"iface": string}`。响应：`NetworkSnapshot`（§4.10）。
+- **权限：仅本机**。先持久化有序规则再更新内存，删除指定离线网卡的残留规则并触发对账。
 
-#### 3.9.5 `POST /api/net/rotatetoken`
+#### 3.8.5 `POST /api/net/rotatetoken`
 - 请求体：无。响应：`{"token": string}`（新令牌）。
-- **权限：仅本机**。与 `/api/lan/rotatetoken` 同源：立即刷新访问闸门令牌并踢断所有存量远端 SSE。
+- **权限：仅本机**。立即刷新访问闸门令牌并踢断所有存量远端 SSE。
 
 ---
 
@@ -551,7 +522,7 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 
 ### 4.2 FileEntry（目录条目）
 
-`appstate.FileEntry` —— `POST /api/files/list` 响应元素；`/api/transfer/download` 请求体元素。
+`appstate.FileEntry` —— `POST /api/files/list` 响应元素。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
@@ -619,24 +590,7 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | failed | number | 失败条目数 |
 | errors | string[] | 失败明细（限前 50 条，防帧体积膨胀） |
 
-### 4.6 LanStatus / LanAddr
-
-`POST /api/lan/status` 响应（`internal/bind/lan.go` 返回的 map，字段名同下表）：
-
-| 字段 | 类型 | 含义 |
-|---|---|---|
-| enabled | bool | 设置里已保存的开关 |
-| active | bool | 当前进程是否真的对局域网监听（切换需重启，可能不一致） |
-| port | number | 实际监听端口（0=尚未监听） |
-| token | string | 访问令牌（拼接分享链接用） |
-| localUrl | string | 本机地址（`http://127.0.0.1:<port>`） |
-| addrs | LanAddr[] | 局域网可分享地址（真实网卡在前、虚拟网卡在后） |
-
-`bind.LanAddr`：`{ip: string, iface: string, url: string, virtual: bool}`——
-ip 为 IPv4 地址，iface 为网卡名（如「以太网」「WLAN」），url 为**带访问令牌**的完整地址（复制即用），
-virtual 为虚拟网卡/隧道标记（手机通常连不上，UI 需标注）。
-
-### 4.7 CacheInfo（缓存运行时信息）
+### 4.6 CacheInfo（缓存运行时信息）
 
 `appstate.CacheInfo` —— `POST /api/settings/cacheinfo` / `purgecache` 响应。
 
@@ -650,7 +604,7 @@ virtual 为虚拟网卡/隧道标记（手机通常连不上，UI 需标注）�
 | entries | number | 条目数 |
 | enabled | bool | 分块缓存是否可用 |
 
-### 4.8 LocalListing / LocalDrive / LocalDirEntry（/api/fs/*）
+### 4.7 LocalListing / LocalDrive / LocalDirEntry（/api/fs/*）
 
 `win.LocalListing`：
 
@@ -669,7 +623,7 @@ virtual 为虚拟网卡/隧道标记（手机通常连不上，UI 需标注）�
 
 `win.LocalFileEntry`（v1.02 起）：`{name: string, path: string, size: number, hidden: bool}`——仅在 `fs/dirs` 带 `files=true` 时返回，供「上传文件」选择器使用。
 
-### 4.9 StateFrame（SSE 帧载荷）
+### 4.8 StateFrame（SSE 帧载荷）
 
 `st:frame` 的 data（`frontend/src/lib/events.ts`）：
 
@@ -680,7 +634,7 @@ interface StateFrame {
 }
 ```
 
-### 4.10 UploadPlan / UploadPlanItem（v1.02 新增）
+### 4.9 UploadPlan / UploadPlanItem（v1.02 新增）
 
 `appstate.UploadPlan` —— `POST /api/transfer/scanpaths` 响应（镜像 `frontend/src/lib/api.ts`）。
 
@@ -694,7 +648,7 @@ interface StateFrame {
 
 `appstate.UploadPlanItem`：`{rel: string（相对目标目录的逻辑路径，含目录段，POSIX 分隔符）, size: number（字节；取不到时为 0）}`。
 
-### 4.11 NetworkSnapshot / NicState / NicRule
+### 4.10 NetworkSnapshot / NicState / NicRule
 
 `web.NetworkSnapshot` —— `POST /api/net/{status,refresh,apply,removerule}` 响应（全部切片保证为空数组 `[]`，绝不序列化为 `null`）：
 
@@ -703,8 +657,7 @@ interface StateFrame {
 | localUrl | string | 本机回环地址（`http://127.0.0.1:<localPort>`；远端来源强制返回空串） |
 | localPort | number | 本机主回环监听端口（远端来源强制返回 `0`） |
 | token | string | 全局访问令牌（远端来源强制返回空串） |
-| activeCount | number | 当前正在监听的非回环地址数（旧版 `0.0.0.0` 模式同样计入在线网卡 IP 数） |
-| legacyLan | bool | 是否处于旧版全局 `0.0.0.0` 兼容模式 |
+| activeCount | number | 当前正在监听的非回环地址数 |
 | allowedHosts | string[] | `config.json` 中额外放行的反代/穿透 Host 列表（远端来源强制返回 `[]`） |
 | isLocal | bool | 本次请求是否来自受信任本机回环 |
 | interfaces | NicState[] | 本机来源返回全部非回环网卡与离线规则（VPN/组网优先排序）；远端来源仅返回当前正在监听的网卡且清空内部错误细节与带令牌链接 |
@@ -713,7 +666,7 @@ interface StateFrame {
 
 `bind.NicRule`：`{iface: string, enabled: bool, port: number}`（`port=0` 跟随 `localPort`）。
 
-### 4.12 SessionInfo
+### 4.11 SessionInfo
 
 `POST /api/app/session` 响应：`{"isLocal": bool, "hasRemote": bool}`。
 
@@ -759,10 +712,8 @@ interface StateFrame {
 
 | 事件名 | 载荷 | 触发与语义 |
 |---|---|---|
-| `st:frame` | `StateFrame`（§4.9） | 10Hz 状态合帧：全局快照 + 活动传输任务明细 |
+| `st:frame` | `StateFrame`（§4.8） | 10Hz 状态合帧：全局快照 + 活动传输任务明细（无客户端在线时跳过构造） |
 | `st:op-progress` | string | 长操作（向导/恢复码/同步等）阶段文案；**后端不发射终态事件** |
-| `st:op-done` | string | 长操作结束（当前后端不发射，前端保留防御性处理器） |
-| `st:op-error` | string | 长操作失败（当前后端不发射，语义同 endOp） |
 | `st:locked` | null | 自动/手动锁库广播；前端立即回引导态（`ui.page='vaults'`） |
 
 ### 6.3 前端订阅要点（重构必读）
@@ -833,11 +784,11 @@ interface StateFrame {
 
 | # | 规则 | 失败响应 |
 |---|---|---|
-| 0a | **Host 白名单**：只认本机回环 + 主端口、当前已启用的逐网卡动态绑定 `(ip, port)`（80/443 自动兼容省略端口，旧版 `0.0.0.0` 模式含全部本机接口）及 `config.json` 的 `allowed_hosts`——防 DNS rebinding 与未授权网卡越界访问 | `403` |
+| 0a | **Host 白名单**：只认本机回环 + 主端口、当前已启用的逐网卡动态绑定 `(ip, port)`（80/443 自动兼容省略端口）及 `config.json` 的 `allowed_hosts`——防 DNS rebinding 与未授权网卡越界访问 | `403` |
 | 0b | **Origin 校验**（仅非 GET/HEAD/OPTIONS）：存在 Origin 时须与 Host 同口径；`null`/畸形一律拒绝；缺失放行（curl/托盘等非浏览器客户端）——防 CSRF 盲打 | `403` |
 | 1 | **回环来源永远免令牌**（本机浏览器/托盘/单实例探测零摩擦；配置 `require_auth_for_proxy` 且带反代头时除外） | — |
 | 2 | **非回环必须带令牌**；令牌为空时非回环一律拒绝（fail-closed） | `401`（API 返回 JSON `unauthorized`，页面返回登录页） |
-| 3 | **本机专属端点（22 条）**：`/api/app/quit`、`/api/fs/{drives,dirs,mkdir}`、`/api/transfer/{scanpaths,uploadpaths,download}`、`/api/files/export`、`/api/settings/{setcache,purgecache,setautolock,setsyncdir,syncnow}`、`/api/vault/{baiduauthurl,baidusaveauth,baiduclearauth}`、`/api/lan/{setenabled,rotatetoken}`、`/api/net/{refresh,apply,removerule,rotatetoken}`，远端即使令牌正确也拒绝；另 `/api/vault/open` 与 `/api/vault/connectother` 对远端本地密库仅允许解锁/切换到已登记记录 | `403`（API 路径回 JSON） |
+| 3 | **本机专属端点（19 条）**：`/api/app/quit`、`/api/fs/{drives,dirs,mkdir}`、`/api/transfer/{scanpaths,uploadpaths}`、`/api/files/export`、`/api/settings/{setcache,purgecache,setautolock,setsyncdir,syncnow}`、`/api/vault/{baiduauthurl,baidusaveauth,baiduclearauth}`、`/api/net/{refresh,apply,removerule,rotatetoken}`，远端即使令牌正确也拒绝；另 `/api/vault/open` 与 `/api/vault/connectother` 对远端本地密库仅允许解锁/切换到已登记记录 | `403`（API 路径回 JSON） |
 
 ### 8.2 令牌呈现
 
@@ -854,10 +805,10 @@ interface StateFrame {
 
 ### 8.4 已知局限（UI 必须如实告知）
 
-- 局域网走**明文 HTTP**：令牌与数据同网段可被嗅探（家用 WPA2 可接受，公共 Wi-Fi 不应开启）。
-- 拿到令牌 = 拿到全部界面能力（含解密下载），默认关闭。
+- 局域网走**明文 HTTP**：令牌与数据同网段可被嗅探（推荐优先在 WireGuard 加密组网网卡上开启，公共 Wi-Fi 不应开启）。
+- 拿到令牌 = 拿到全部非本机限定界面能力（含解密下载），所有非回环网卡默认关闭。
 - 回环免令牌 = 本机任何进程都能操作（与历史一致）。
-- 首次绑 `0.0.0.0` Windows 弹防火墙授权框，拒绝则局域网连不上。
+- 首次开启非回环网卡监听时 Windows 弹防火墙授权框，拒绝则远端连不上。
 
 ### 8.5 方法强制（v1.02）
 
@@ -877,11 +828,11 @@ src/
 |- App.vue                根组件：start()/stop() 事件订阅、NavRail、全局 FolderPicker/恢复码模态
 |- types/appstate.ts      与 Go 镜像的 TS 模型（字段改动须两侧同步）
 |- lib/
-|  |- api.ts              ★唯一 API 封装层（9 个域 + ApiCode + unwrap）
+|  |- api.ts              ★唯一 API 封装层（8 个域 + ApiCode + unwrap）
 |  |- events.ts           事件名常量 + StateFrame 载荷类型
 |  |- store.ts            ★唯一响应式全局状态 + 全部动作封装
 |  |- upload.ts           拖放/文件选择 → {File, rel} 列表
-|  |- theme.ts / toast.ts / modalStack.ts / format.ts / media.ts / docBlob.ts / videoCover.ts / icons.ts
+|  |- theme.ts / toast.ts / modalStack.ts / format.ts / media.ts / videoCover.ts / icons.ts
 |- views/                 FilesView / TransfersView / VaultsView / NetworkView / SettingsView / PreviewPanel / GridCard / wizard/InitWizard
 |- components/            fluent/*（仿 Fluent 控件）、layout/*（FolderPicker/MediaPlayer/ModalShell/...）、DirTree.vue
 |- styles/                theme.css(token) → base.css → components.css → layout.css
@@ -891,26 +842,26 @@ src/
 
 - 视图层**只从 store.ts 取动作**，store 只从 api.ts 取 HTTP 封装；任何视图不得直接碰 fetch。
 - `call()` 统一：POST + JSON body → 成功解包裸值 / 失败 `unwrap()` 成 `ApiError`。
-- `ApiCode` 镜像 `apierr.go`（16 个）+ 闸门 `unauthorized` 共 17 个错误码；`isApiCode(err, code)` 做快速分类。
-- 域命名：`Vault` / `Files` / `LocalFS` / `Settings` / `Transfer` / `Preview` / `Lan` / `Network` / `App`。
+- `ApiCode` 镜像 `apierr.go`（16 个）+ 闸门 `unauthorized` 共 17 个错误码。
+- 域命名：`Vault` / `Files` / `LocalFS` / `Settings` / `Transfer` / `Preview` / `Network` / `App`（共 8 域）。
 - 上传例外：拖放通路 `Transfer.Upload` 走 `FormData`（files + paths JSON + remoteDir），不经过 `call()`。
 - v1.02 新增：`Files.Delete` 返回 `{enqueued}`（异步）；`LocalFS.ListDir(path, includeFiles?)`（`includeFiles` 只有「上传文件」选择器传 true）；`Transfer.ScanPaths(paths)` → `UploadPlan`、`Transfer.UploadPaths(paths, remoteDir)` → `{enqueued}`（直读本机路径通路）；新 TS 类型 `LocalFileEntry` / `UploadPlan` / `UploadPlanItem`。
 
 ### 9.3 store.ts 数据流与关键模式（重构必读）
 
 - **单例响应式状态**：`export const ui = reactive<Ui>(...)`；`App.vue` `onMounted(start)` / `onBeforeUnmount(stop)`。
-- **帧驱动**：`start()` 订阅 5 个 SSE 事件；`onFrame` 写 `ui.snap`/`ui.tasks`，做连接边界处理（断开清浏览态/占位、锁库强制回密库页）。
+- **帧驱动**：`start()` 订阅 3 个 SSE 事件；`onFrame` 写 `ui.snap`/`ui.tasks`，做连接边界处理（断开清浏览态/占位、锁库强制回密库页）。
 - **上传占位（乐观 UI）**：发请求**之前**挂 `UploadPlaceholder`，`onFrame` 的任务对账（按 name+remoteDir 匹配）逐步换成真实进度、终态撤下；超时 30 分钟安全阀。
 - **两条上传通路（v1.02 分岔）**：
   - 拖放 → `uploadFiles()` → `Transfer.Upload`（multipart，浏览器经手）；
   - 按钮（上传文件/导入文件夹）→ `pickLocalFiles`/`pickLocalDir` 拿到**绝对路径** → `requestUploadByPaths()`（先 `Transfer.ScanPaths` 扫描）→ 弹 `UploadPlan` 确认框（App 挂载 `UploadPlan.vue`）→ `confirmUploadByPaths()`（`Transfer.UploadPaths` 入队）。扫描/确认全程在 `uploadPlan` reactive 里；入队失败会撤掉占位。
-- **列目录代际防护**：`listDir` 每次 `ui.seq++`，旧目录的迟到响应按 seq 丢弃；`silent` 模式只在条目集合变化时写回（防闪烁）。
+- **列目录代际防护**：`listDir` 每次 `ui.seq++`，旧目录的迟到响应按 seq 丢弃；前台加载中时静默刷新直接让位不抢序号；`silent` 模式只在条目集合变化时写回（防闪烁）。
 - **空闲轮询**：仅「文件页 + 已连接 + 无在飞传输 + 距手动刷新 ≥1s」时每 5s 静默刷一次。
-- **忙碌态（op）**：`st:op-progress` 置文案+忙碌；复位 = 调用方 `finally endOp()` + 帧兜底；`isBusy()` 供视图禁用操作。
+- **忙碌态（op）**：`st:op-progress` 置文案+忙碌；复位 = 调用方 `finally endOp()` + 帧兜底。
 - **全局目录/文件选择器**（v1.02 扩展）：`pickLocalDir()` / `pickLocalFiles()`（Promise）由 App 挂载的 FolderPicker 兑现；`localPick.mode` = `'dir' | 'files'`，`settleLocalPick({dir?, files?})` 结清。调用点：向导/设置（同步目录+缓存目录）/密库页/文件页（导出、上传文件、导入文件夹）。全局单例复用 ModalShell 模态栈。
 - **下载/导出**：单条导出 → `Files.Export`（先 `pickLocalDir` 选目录）；下载与多选导出 → `Transfer.DownloadURL` + `triggerDownload`（动态 `<a download>`）。目录不支持下载（提示）。
 - **删除（v1.02 异步）**：`deleteSel()` 调 `Files.Delete` 拿 `enqueued` → **乐观摘除**当前列表中被删 remote → 提示「已开始删除 N 项，可在传输页查看进度」；`onFrame` 在删除任务刚进入终态时触发 `refreshAfterDelete`（判定口径与上传相反：等条目**消失**，0/0.8s/2s 有界重试；失败/取消时条目会带回来，与传输页失败任务对照看）。
-- **本地持久化**：仅 `localStorage` 记住上次导出目录（`cp-export-dir`）；其余状态全部来自后端。
+- **本地持久化**：仅 `localStorage` 记住上次导出目录（`cp-export-dir`）、上传目录、侧栏折叠/检查器宽度与视频续播进度；其余状态全部来自后端。
 
 ### 9.4 upload.ts 上传管线（重构必读的浏览器坑）
 
@@ -928,11 +879,11 @@ src/
 | 视图 | 主要动作（store） | 后端端点 |
 |---|---|---|
 | VaultsView（密库页） | openVault / lockVault / Vault.State / recents / listother / connectother / renamevault / regenrecovery / resume / requeststats / baidu* | vault/* |
-| FilesView（文件页） | listDir / enterDir / crumbTo / goUp / uploadFiles（拖放）/ pickUploadFiles / pickUploadFolder（按钮·直读）/ requestUploadByPaths / downloadSel / exportSel / newFolder / renameSel / deleteSel / mediaUrl / thumbUrl / revoke | files/* + transfer/upload + transfer/scanpaths|uploadpaths + transfer/downloadurl + preview/* |
+| FilesView（文件页） | listDir / enterDir / crumbTo / uploadFiles（拖放）/ pickUploadFiles / pickUploadFolder（按钮·直读）/ requestUploadByPaths / downloadSel / exportSel / newFolder / renameSel / deleteSel / mediaUrl / thumbUrl / revoke | files/* + transfer/upload + transfer/scanpaths|uploadpaths + transfer/downloadurl + preview/* |
 | GridCard / PreviewPanel | mediaUrl / revoke / thumbUrl / videoCover | preview/* + /s/ /t/ |
-| TransfersView（传输页） | Transfer.Tasks / Retry / CancelAll / ClearFinished + 帧 tasks（**含删除任务**，按 doneItems/totalItems 渲染） | transfer/tasks + retry/cancelall/clearfinished |
+| TransfersView（传输页） | Transfer.Retry / CancelAll / ClearFinished + 帧 tasks（**含删除任务**，按 doneItems/totalItems 渲染） | transfer/retry/cancelall/clearfinished |
 | NetworkView（网络管理页） | Network.Status / Refresh / Apply / RemoveRule / RotateToken | net/* |
-| SettingsView（设置页） | Settings.Get / Set* / CacheInfo / PurgeCache / SyncNow / pickLocalDir / Lan.Status / SetEnabled / RotateToken | settings/* + lan/* |
+| SettingsView（设置页） | Settings.Get / Set* / CacheInfo / PurgeCache / SyncNow / pickLocalDir | settings/* |
 | App.vue / NavRail | start / stop / quitApp / clearRecovery / pickLocalDir | app/quit + /api/events |
 
 ### 9.6 重构时的高风险点（来自历史坑）
@@ -942,12 +893,11 @@ src/
 3. **上传完成即刷新**：按「任务刚进入终态」判定 + 0.8s/2s 有界重试（网盘列表索引滞后），**不要**定时轮询等待整队列 idle。
 4. **多选语义**：`sel` = 最后点击的主条目，`multi` 长度 >1 时工具栏/右键呈批量态；remote 路径是唯一键。
 5. **明文链 vs 密文路径**：面包屑/展示用 `display`，回传操作一律用 `remote`（加密路径），**前端不拼路径**。
-6. **op 忙碌态**：不要等 `st:op-done`（后端不发射）；用 finally endOp + 帧兜底。
+6. **op 忙碌态**：后端不发射终态事件；用 finally endOp + 帧兜底。
 7. **代理 URL 吊销**：`revoke` 传 token（URL 第 2 段），不是整条 URL。
-8. **`/api/transfer/download` 未封装**：重构时决定补封装或删端点，但不要在前端直接 fetch 未封装的路径。
-9. **删除是异步的**（v1.02）：`Files.Delete` 只返回 `enqueued`，删除进度/成败看传输任务；提交成功后的乐观摘除是「已受理」语义——真失败由终态刷新带回，不要显示「已删除」而要说「已开始删除」。
-10. **两条上传通路不可混用**：拖放只能走 multipart（无绝对路径）；按钮必须走 scanpaths/uploadpaths（仅本机端点，远端 403）。
-11. **方法必须是 POST**（v1.02 起后端强制）：任何 GET 调用 `/api/*` 都会 405；单实例探测（ping）也已是 POST。
+8. **删除是异步的**（v1.02）：`Files.Delete` 只返回 `enqueued`，删除进度/成败看传输任务；提交成功后的乐观摘除是「已受理」语义——真失败由终态刷新带回，不要显示「已删除」而要说「已开始删除」。
+9. **两条上传通路不可混用**：拖放只能走 multipart（无绝对路径）；按钮必须走 scanpaths/uploadpaths（仅本机端点，远端 403）。
+10. **方法必须是 POST**（v1.02 起后端强制）：任何 GET 调用 `/api/*` 都会 405；单实例探测（ping）也已是 POST。
 12. **`/s/` 白名单语义**：非白名单类型（html/svg/xml/未知）会被强制当附件下载，预览页不要假设任意扩展名都能内联播放。
 
 ---

@@ -12,6 +12,7 @@ $ROOT          = Split-Path $PSScriptRoot -Parent
 $BACKEND_DIR   = Join-Path $ROOT 'WindowsGo'
 $FRONTEND_DIR  = Join-Path $BACKEND_DIR 'frontend'
 $BACKEND_EXE   = 'CloudPrismGo-dev.exe'
+$BACKEND_PROC  = [System.IO.Path]::GetFileNameWithoutExtension($BACKEND_EXE)
 $BACKEND_PORT  = 7840
 $FRONTEND_PORT = 5173
 
@@ -35,7 +36,9 @@ function Stop-DevPortListeners {
 
 # ---- [1/5] 结束旧后端 ----
 Write-Host "$TAG_DEV [1/5] stopping old backend..." -ForegroundColor Cyan
-cmd /c "taskkill /F /IM $BACKEND_EXE >nul 2>&1"
+[void](Stop-RepoProcess -processName $BACKEND_PROC -repoRoot $ROOT)
+# 与 run.ps1 共用 WindowsGo\.devdata，顺带清理本仓库遗留的 CloudPrismRun 进程
+[void](Stop-RepoProcess -processName 'CloudPrismRun' -repoRoot $ROOT)
 # also free the dev ports: a crashed previous run may leave vite/node holding them
 Stop-DevPortListeners
 
@@ -103,7 +106,7 @@ $intendedPort = $BACKEND_PORT
 $devCfg = Join-Path $env:CLOUDPRISM_DATA_DIR 'config.json'
 if (Test-Path $devCfg) {
     try {
-        $c = Get-Content $devCfg -Raw | ConvertFrom-Json
+        $c = Get-Content $devCfg -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($c.port -and $c.port -ge 1 -and $c.port -le 65535) { $intendedPort = [int]$c.port }
     } catch { }
 }
@@ -151,7 +154,7 @@ while ((Get-Date) -lt $deadline) {
                 [void]$fs.Read($buf, 0, $buf.Length)
                 $tail = [System.Text.Encoding]::UTF8.GetString($buf)
                 # 仅匹配主回环监听日志，防止网络管理动态开启 WireGuard:80 后被后续 addr=10.x.x.x:80 误覆盖
-                $m = [regex]::Matches($tail, 'Web 服务启动[^\r\n]*addr=(?:127\.0\.0\.1|0\.0\.0\.0):([0-9]+)')
+                $m = [regex]::Matches($tail, 'Web 服务启动[^\r\n]*addr=127\.0\.0\.1:([0-9]+)')
                 if ($m.Count -gt 0) { $BACKEND_ACTUAL_PORT = [int]$m[$m.Count - 1].Groups[1].Value }
             }
         } finally { $fs.Dispose() }
@@ -164,7 +167,7 @@ if ($BACKEND_ACTUAL_PORT -eq 0) {
     # 旧进程咽气而释放（内核回收有几毫秒到几百毫秒延迟），重跑一次即可。
     Write-Host "$TAG_DEV backend did not report its port within 15s; see $beErr" -ForegroundColor Red
     Write-Host "$TAG_DEV if a previous run was just stopped, re-run once (the single-instance lock may still be releasing)." -ForegroundColor DarkYellow
-    cmd /c "taskkill /F /IM $BACKEND_EXE >nul 2>&1"
+    [void](Stop-RepoProcess -processName $BACKEND_PROC -repoRoot $ROOT)
     exit 1
 }
 Write-Host "$TAG_DEV backend listening on 127.0.0.1:$BACKEND_ACTUAL_PORT" -ForegroundColor Cyan
@@ -274,7 +277,7 @@ try {
     }
 } finally {
     Write-Host "$TAG_DEV stopping all processes..." -ForegroundColor Cyan
-    cmd /c "taskkill /F /IM $BACKEND_EXE >nul 2>&1"
+    [void](Stop-RepoProcess -processName $BACKEND_PROC -repoRoot $ROOT)
     foreach ($p in @($beProc, $feProc)) {
         if ($p) { cmd /c "taskkill /T /F /PID $($p.Id) >nul 2>&1" }
     }
