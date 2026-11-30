@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
@@ -110,12 +111,12 @@ func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult
 		var err error
 		meta, code, err = mgr.CreateWithRecovery(
 			opCtx, req.MasterPassword, req.FilenameEnc,
-			trimSpace(req.VaultName), req.VaultPath, prog,
+			strings.TrimSpace(req.VaultName), req.VaultPath, prog,
 		)
 		if err != nil {
 			return OpenVaultResult{}, err
 		}
-	} else if recovery := trimSpace(req.RecoveryCode); recovery != "" {
+	} else if recovery := strings.TrimSpace(req.RecoveryCode); recovery != "" {
 		// 忘记主密码：凭恢复码开库（还原的主密码仅驻内存，不落盘/不回传）
 		prog("正在凭恢复码开库（约需数秒）…")
 		var err error
@@ -490,13 +491,17 @@ func (s *State) persistPending() {
 
 // persistPendingFor 把队列未完成任务快照按归属密库落盘（锁库时 conn 已从 s.conn 摘出，
 // 故显式传 conn 以保留 vault_scope 归属并执行 Store.Sync 确保重启不丢）。
-// 当 conn == nil（已锁库或锁态清队列）时直接跳过，严禁覆盖清空其他密库的续传记录。
+// 持锁后核验 Queue.Gen() == conn.queueGen：若期间已锁库清场或切入新库，绝不覆盖旧库记录
+// 或把新库在途任务打上旧库 vault_scope。
 func (s *State) persistPendingFor(conn *connState) {
 	if conn == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cfg.Queue.Gen() != conn.queueGen {
+		return
+	}
 
 	scope := vaultScopeKey(conn)
 	if scope == "" {
@@ -518,27 +523,19 @@ func (s *State) persistPendingFor(conn *connState) {
 		if t.Direction == transfer.DirUpload && isStagedUploadPath(t.LocalPath) {
 			continue
 		}
-		rec := map[string]any{
+		records = append(records, map[string]any{
 			"local":       t.LocalPath,
 			"remote":      t.RemotePath,
 			"name":        t.DisplayName,
 			"direction":   t.Direction,
 			"vault_scope": scope,
-		}
-		if t.ExpectedSize != nil {
-			rec["size"] = *t.ExpectedSize
-		}
-		if t.ExpectedMtime != nil {
-			rec["mtime"] = *t.ExpectedMtime
-		}
-		records = append(records, rec)
+		})
 	}
 	s.cfg.Store.SetJSONList(settings.KeyPendingTransfers, records)
 	_ = s.cfg.Store.Sync()
 }
 
-// ResumePending 把当前密库的续传记录重建为任务重新入队（横幅按钮）。
-// 对照 app.py _resume_pending_transfers。
+// ResumePending 把上次会话遗留的当前密库续传记录重建为任务重新入队（横幅按钮）。
 func (s *State) ResumePending() (int, error) {
 	s.mu.RLock()
 	conn := s.conn
@@ -575,10 +572,13 @@ func (s *State) ResumePending() (int, error) {
 		if transfer.IsDirDelete(direction) {
 			continue
 		}
+		var size int64
 		if direction == transfer.DirUpload {
-			if st, err := os.Stat(local); err != nil || !st.Mode().IsRegular() {
+			st, err := os.Stat(local)
+			if err != nil || !st.Mode().IsRegular() {
 				continue // 本地源文件已不存在，无法续传（静默跳过）
 			}
+			size = st.Size()
 		}
 		name := strOf(rec["name"])
 		if name == "" {
@@ -586,26 +586,21 @@ func (s *State) ResumePending() (int, error) {
 		}
 		task := transfer.NewTask(local, remote, direction)
 		task.DisplayName = name
-		if direction == transfer.DirUpload {
-			if v, ok := rec["size"].(float64); ok {
-				size := int64(v)
-				mtime := 0.0
-				if f, ok := rec["mtime"].(float64); ok {
-					mtime = f
-				}
-				task.ExpectedSize = &size
-				task.ExpectedMtime = &mtime
-			}
-		}
+		task.TotalBytes = size
 		tasks = append(tasks, task)
 	}
 
-	// 先入队成功，再由 enqueueTasks 内的 persistPending 原子替换当前密库的续传快照；
+	// 先入队成功，再清零本次会话的恢复横幅计数（防止横幅常驻导致重复点击翻倍入队）；
 	// 若并发锁库导致入队失败，绝不提前清空落盘续传记录。
 	if len(tasks) > 0 {
 		if err := s.enqueueTasks(conn, tasks); err != nil {
 			return 0, err
 		}
+		s.mu.Lock()
+		if s.conn == conn {
+			s.resumeCount = 0
+		}
+		s.mu.Unlock()
 		return len(tasks), nil
 	}
 
@@ -627,13 +622,6 @@ func (s *State) ResumePending() (int, error) {
 	s.resumeCount = 0
 	s.mu.Unlock()
 	return 0, nil
-}
-
-// refreshResumeCount 重算当前密库续传横幅计数（入队/清除后调用）。
-func (s *State) refreshResumeCount() {
-	s.mu.Lock()
-	s.resumeCount = len(s.matchingPendingRecordsLocked(s.conn))
-	s.mu.Unlock()
 }
 
 // strOf map 值安全取字符串（数字/缺失一律空串，对齐 Python rec.get 语义）。

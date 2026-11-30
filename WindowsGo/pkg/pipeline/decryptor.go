@@ -78,6 +78,7 @@ func (d *Decryptor) DecryptRangeToBytes(ctx context.Context, remote string, star
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key[:])
 	ctr, err := cryptox.NewCTR(key[:], header.IV)
 	if err != nil {
 		return nil, err
@@ -162,6 +163,7 @@ func (d *Decryptor) DownloadAndDecrypt(ctx context.Context, remote, local string
 	if err != nil {
 		return err
 	}
+	defer clear(key[:])
 	ctr, err := cryptox.NewCTR(key[:], header.IV)
 	if err != nil {
 		return err

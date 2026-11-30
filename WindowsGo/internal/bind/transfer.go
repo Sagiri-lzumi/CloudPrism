@@ -27,15 +27,6 @@ func (t *Transfer) Upload(localPaths []string, remoteDir string) error {
 	return nil
 }
 
-// Download 把选中的远端条目下载到本地目录（条目为目录时整棵下载）。
-func (t *Transfer) Download(entries []appstate.FileEntry, localDir string) error {
-	t.st.Activity()
-	if err := t.st.DownloadFiles(t.ctx.Context(), entries, localDir); err != nil {
-		return Wrap(err)
-	}
-	return nil
-}
-
 // Tasks 当前全部传输任务明细。
 func (t *Transfer) Tasks() []appstate.TaskView {
 	return t.st.Tasks()

@@ -76,6 +76,7 @@ func (e *Encryptor) EncryptFile(ctx context.Context, srcPath string, dst io.Writ
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key[:])
 	ctr, err := cryptox.NewCTR(key[:], iv)
 	if err != nil {
 		return nil, err
@@ -109,7 +110,10 @@ func encryptSequential(ctx context.Context, srcPath string, dst io.WriterAt, ctr
 	defer src.Close()
 
 	buf := cryptox.GetLarge()
-	defer cryptox.PutLarge(buf)
+	defer func() {
+		clear(*buf)
+		cryptox.PutLarge(buf)
+	}()
 	var done int64
 	for done < size {
 		if err := ctx.Err(); err != nil {
@@ -193,7 +197,10 @@ func encryptOneShard(ctx context.Context, src io.ReaderAt, dst io.WriterAt, ctr 
 		return err
 	}
 	buf := cryptox.GetLarge()
-	defer cryptox.PutLarge(buf)
+	defer func() {
+		clear(*buf)
+		cryptox.PutLarge(buf)
+	}()
 	n, err := src.ReadAt(*buf, s.Offset)
 	if err != nil && err != io.EOF {
 		return err

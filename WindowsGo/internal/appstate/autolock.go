@@ -35,14 +35,16 @@ func (s *State) EndUploadActivity() {
 }
 
 // ApplyAutoLockIndex 按设置页的档位索引（0=从不 1/2/3=5/15/30 分钟）
-// 重启自动锁心跳并重置空闲计时器（防长期静置后刚开启自动锁于 1 秒内立刻锁库）。
-func (s *State) ApplyAutoLockIndex(index int) {
+// 单次写盘并重启自动锁心跳，同时重置空闲计时器（防长期静置后刚开启自动锁于 1 秒内立刻锁库）。
+func (s *State) ApplyAutoLockIndex(index int) error {
 	if index < 0 || index >= len(autoLockMinutesByIndex) {
 		index = 0
 	}
 	min := autoLockMinutesByIndex[index]
 	s.cfg.Store.SetInt(settings.KeyAutoLockIndex, index)
-	_ = s.cfg.Store.Sync()
+	if err := s.cfg.Store.Sync(); err != nil {
+		return err
+	}
 
 	s.stopAutoLock()
 	s.mu.Lock()
@@ -52,6 +54,7 @@ func (s *State) ApplyAutoLockIndex(index int) {
 	if min > 0 {
 		s.startAutoLock()
 	}
+	return nil
 }
 
 // startAutoLock 启动空闲检查心跳（幂等：已有心跳时不重复）。

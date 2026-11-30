@@ -81,6 +81,10 @@ func walkStats(ctx context.Context, backend storage.Backend, root string) (total
 				stack = append(stack, joinRemote(cur, e.Name))
 				continue
 			}
+			// 协议保留文件（.cloudprism_vault / .cloudprism_index）不计入用户文件统计
+			if cur == root && isReservedVaultEntry(e.Name) {
+				continue
+			}
 			total += e.Size
 			files++
 		}

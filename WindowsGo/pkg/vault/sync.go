@@ -26,12 +26,10 @@ import (
 //     内容为 JSON {相对路径: {size, mtime, uploaded_at}}，整体加密为
 //     .cpenc 容器上传——文件名加密开或关均可按固定文件名定位索引；
 //   - Plan() 对比本地文件 size+mtime 与索引：新文件/已变更/未变三态；
-//   - BuildTasks() 把需同步文件转为统一传输任务（进度由调用方聚合）；
-//   - UpdateIndex() 在传输完成后整体重写索引（先删后传，规避后端分块
-//     上传的续传语义）。
+//   - UpdateIndex() 在传输完成后安全覆盖重写索引（storage.OverwriteSmall）。
 //
 // 首期边界（与 Python 端完全一致）：仅单向增量；本地删除不传播到云端；
-// 云端冲突检测留给双向同步期；索引解析失败视为空索引（全量重扫）。
+// 云端冲突检测留给双向同步期；索引缺失或格式损坏视为空索引，瞬态网络故障则阻断覆盖写。
 
 // MTIME_TOLERANCE 是 mtime 比较容差（秒）：文件系统时间戳精度差异
 // 不视为变更。对照 sync_engine.py:35。
@@ -51,7 +49,7 @@ type IndexEntry struct {
 type SyncItem struct {
 	RelPath   string  // 相对本地同步目录（/ 分隔）
 	LocalPath string  // 本地绝对路径
-	Size      int64   // stat 快照（BuildTasks 携带给传输队列）
+	Size      int64   // stat 快照
 	Mtime     float64 // 秒级浮点（含小数，与 Python st_mtime 同精度）
 	OldRemote string  // 若上次同步已记录远端路径，供变更覆盖时清理或复用
 }
@@ -69,18 +67,8 @@ func (p *SyncPlan) PendingCount() int {
 	return len(p.New) + len(p.Changed)
 }
 
-// SyncTask 是同步产生的上传任务描述。
-//
-// 字段对齐 Python 端 TransferTask 的上传语义（transfer_queue.py:41-68）：
-// expected_size/expected_mtime 为本地源文件快照，供脏续传校验用。
-// display_name 为相对路径（子目录层级可见）。
-type SyncTask struct {
-	LocalPath     string
-	RemotePath    string
-	DisplayName   string
-	ExpectedSize  int64
-	ExpectedMtime float64
-}
+// errIndexCorrupt 标记远端同步索引容器或 JSON 损坏（与瞬态网络故障区分，允许安全自愈为空索引）。
+var errIndexCorrupt = errors.New("vault: 同步索引容器损坏")
 
 // SyncEngine 是本地目录 → 云端密库的单向增量同步引擎。
 type SyncEngine struct {
@@ -200,6 +188,7 @@ func (e *SyncEngine) encryptWhole(payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key[:])
 	header, err := cryptox.Build(salt, iv, 0x00, protocol.Version)
 	if err != nil {
 		return nil, err
@@ -214,14 +203,14 @@ func (e *SyncEngine) encryptWhole(payload []byte) ([]byte, error) {
 }
 
 // decryptWholeFile 整读远程 .cpenc 容器并解密为明文。
-// 错误（含格式损坏）原样返回，由调用方按「索引损坏视为空」折叠。
+// 格式/头部损坏包装 errIndexCorrupt（允许自愈），网络与后端错误原样透出阻断盲覆。
 func (e *SyncEngine) decryptWholeFile(ctx context.Context, remotePath string) ([]byte, error) {
 	size, err := e.backend.GetSize(ctx, remotePath)
 	if err != nil {
 		return nil, err
 	}
 	if size <= 0 {
-		return nil, errors.New("vault: 空密文文件")
+		return nil, fmt.Errorf("%w: 空密文文件", errIndexCorrupt)
 	}
 	ct, err := e.backend.DownloadRange(ctx, remotePath, 0, size-1)
 	if err != nil {
@@ -229,16 +218,17 @@ func (e *SyncEngine) decryptWholeFile(ctx context.Context, remotePath string) ([
 	}
 	header, err := cryptox.ParseBytes(ct)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errIndexCorrupt, err)
 	}
 	offset := int64(header.HeaderLength)
 	if size <= offset || int64(len(ct)) <= offset || int64(len(ct)) < size {
-		return nil, errors.New("vault: 远端密文长度不足或小于文件头")
+		return nil, fmt.Errorf("%w: 远端密文长度不足或小于文件头", errIndexCorrupt)
 	}
 	key, err := e.sess.DeriveKey(header.Salt)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key[:])
 	ctr, err := cryptox.NewCTR(key[:], header.IV)
 	if err != nil {
 		return nil, err
@@ -252,18 +242,31 @@ func (e *SyncEngine) decryptWholeFile(ctx context.Context, remotePath string) ([
 // 索引读写
 // ---------------------------------------------------------------------------
 
-// LoadIndex 读取并解密索引；不存在或损坏时返回空索引（全量重扫），
-// 不阻断同步。对照 sync_engine.py:114-125 的 try/except 全吞语义。
-func (e *SyncEngine) LoadIndex(ctx context.Context) map[string]IndexEntry {
+// loadIndexStrict 读取并解密同步索引：
+//   - 索引不存在（storage.ErrNotFound）或容器/JSON 损坏（errIndexCorrupt）→ 返回空索引 nil 错（自愈）；
+//   - 瞬态后端/网络/取消错误 → 原样返回错误，防止 UpdateIndex 盲目用仅含本批文件的新索引抹空历史。
+func (e *SyncEngine) loadIndexStrict(ctx context.Context) (map[string]IndexEntry, error) {
 	plain, err := e.decryptWholeFile(ctx, e.indexRemotePath())
 	if err != nil {
-		return map[string]IndexEntry{}
+		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, errIndexCorrupt) {
+			return map[string]IndexEntry{}, nil
+		}
+		return nil, err
 	}
 	var idx map[string]IndexEntry
 	if err := json.Unmarshal(plain, &idx); err != nil {
-		return map[string]IndexEntry{}
+		return map[string]IndexEntry{}, nil
 	}
 	if idx == nil {
+		return map[string]IndexEntry{}, nil
+	}
+	return idx, nil
+}
+
+// LoadIndex 读取并解密索引；缺失、损坏或读取异常时回退空索引（供外部只读探测兼容）。
+func (e *SyncEngine) LoadIndex(ctx context.Context) map[string]IndexEntry {
+	idx, err := e.loadIndexStrict(ctx)
+	if err != nil {
 		return map[string]IndexEntry{}
 	}
 	return idx
@@ -277,9 +280,12 @@ type FileState struct {
 }
 
 // UpdateIndex 合并上传成功的条目并安全覆盖重写索引。
-// 对照 sync_engine.py:127-176，改用 storage.OverwriteSmall 规避先删后传风险。
+// 遇瞬态网络/后端读错直接报错返回，绝不以空索引为基底覆盖抹掉历史同步记录。
 func (e *SyncEngine) UpdateIndex(ctx context.Context, entries map[string]FileState) error {
-	index := e.LoadIndex(ctx) // 失败为空索引：本批成为唯一内容（自愈语义）
+	index, err := e.loadIndexStrict(ctx)
+	if err != nil {
+		return fmt.Errorf("vault: 读取既有同步索引失败（中止覆盖以防丢失历史）: %w", err)
+	}
 	now := float64(time.Now().UnixNano()) / 1e9
 	for rel, st := range entries {
 		entry := IndexEntry{Size: st.Size, Mtime: st.Mtime, UploadedAt: now, Remote: st.Remote}
@@ -386,26 +392,6 @@ func (e *SyncEngine) Plan(ctx context.Context, localDir string) (*SyncPlan, erro
 		return nil, err
 	}
 	return plan, nil
-}
-
-// BuildTasks 把计划中的新增/变更文件转为上传任务（进度由调用方聚合）。
-// 对照 sync_engine.py:222-239。
-func (e *SyncEngine) BuildTasks(plan *SyncPlan) ([]SyncTask, error) {
-	var tasks []SyncTask
-	for _, item := range append(append([]SyncItem{}, plan.New...), plan.Changed...) {
-		remote, err := e.RemotePath(item.RelPath)
-		if err != nil {
-			return nil, err
-		}
-		tasks = append(tasks, SyncTask{
-			LocalPath:     item.LocalPath,
-			RemotePath:    remote,
-			DisplayName:   item.RelPath,
-			ExpectedSize:  item.Size,
-			ExpectedMtime: item.Mtime,
-		})
-	}
-	return tasks, nil
 }
 
 // absDiff 浮点绝对值（math.Abs 导入过重，手写对等快路径）。

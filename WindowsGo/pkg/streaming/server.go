@@ -117,34 +117,30 @@ func (s *Server) SetChunkCache(cc *cache.Store) { s.cc = cc }
 // Registry 暴露注册表（锁库清理/诊断用；通常经 Server 方法操作）。
 func (s *Server) Registry() *Registry { return s.reg }
 
-// RegisterStream 注册流端点令牌并预取文件头/大小/派生密钥。
+// RegisterStream 注册流端点令牌并预取文件头/大小/派生密钥（同时将文件头补写入分块读缓存）。
 //
-// 同 (stream, remotePath) 重复注册幂等返回既有 entry；远端文件被覆盖后
-// 需先 Revoke 再注册（幂等语义建立在文件不变假设上，见 Registry 注释）。
-//
-// 错误分类（绑定层据此提示用户）：
-//
-//	errors.Is(err, storage.ErrNotFound) → 文件不存在（前端 404 文案）
-//	errors.Is(err, ErrNotVaultFile)     → 不是合法加密容器
-//	其它（含 ErrBackend）               → 后端故障（前端 502 文案）
+// 同 (stream, remotePath) 重复注册幂等返回既有 entry 并递增服务端引用计数。
 func (s *Server) RegisterStream(ctx context.Context, remotePath, displayName string) (*Entry, error) {
+	return s.registerFile(ctx, KindStream, remotePath, displayName, true)
+}
+
+// registerFile 统一承载流端点（/s/）与下载端点（/d/）的头/大小/密钥预取与注册逻辑。
+func (s *Server) registerFile(ctx context.Context, kind Kind, remotePath, displayName string, writeHeadCache bool) (*Entry, error) {
 	if s.sess == nil || s.backend == nil {
 		return nil, errors.New("streaming: 代理未绑定 Session/Backend")
 	}
 	// 幂等快路径（同时递增服务端引用计数，防多标签/多设备互相吊销）
-	if e := s.reg.acquire(KindStream, remotePath); e != nil {
+	if e := s.reg.acquire(kind, remotePath); e != nil {
 		return e, nil
 	}
 
-	// 取文件头并解析 —— 这一步同时裁决「文件不存在 / 非密文 / 后端故障」，
-	// 与 Python get_header 的 404/502 语义逐条一致（proxy_server.py:82-99）
+	// 取文件头并解析 —— 裁决「文件不存在 / 非密文 / 后端故障」
 	head, err := s.backend.DownloadRange(ctx, remotePath, 0, headFetchLen-1)
 	if err != nil {
 		return nil, classifyBackendErr(err, "读取文件头失败")
 	}
 	header, err := cryptox.ParseBytes(head)
 	if err != nil {
-		// 下载成功但解析失败：非密文/已损坏（Python HeaderError → 404）
 		return nil, fmt.Errorf("%w: %v", ErrNotVaultFile, err)
 	}
 	size, err := s.backend.GetSize(ctx, remotePath)
@@ -152,22 +148,23 @@ func (s *Server) RegisterStream(ctx context.Context, remotePath, displayName str
 		return nil, classifyBackendErr(err, "读取文件大小失败")
 	}
 	if size < header.CipherOffset() {
-		// 密文比文件头还短：容器损坏（Python 会算出负的明文总量，
-		// 这里注册阶段就拦截，语义更严但无行为差异）
 		return nil, fmt.Errorf("%w: 文件大小 %d 小于文件头", ErrNotVaultFile, size)
 	}
 	key, err := s.sess.DeriveKey(header.Salt)
 	if err != nil {
 		return nil, fmt.Errorf("streaming: 派生密钥失败: %w", err)
 	}
-	// 密文文件头随注册写入缓存，补齐首块偏移 [0, CipherOffset) 区间以便转正。
-	s.cacheHead(remotePath, displayName, size, head)
+	// /s/ 密文文件头随注册写入缓存以补齐首块偏移；/d/ 只读穿缓存不污染配额。
+	if writeHeadCache {
+		s.cacheHead(remotePath, displayName, size, head)
+	}
 	token, err := newToken()
 	if err != nil {
+		Scrub(key[:])
 		return nil, fmt.Errorf("streaming: 生成令牌失败: %w", err)
 	}
 	return s.reg.Add(&Entry{
-		Kind:        KindStream,
+		Kind:        kind,
 		Token:       token,
 		RemotePath:  remotePath,
 		DisplayName: displayName,
@@ -214,52 +211,10 @@ func (s *Server) RegisterThumb(remotePath, displayName string, payload []byte, c
 	})
 }
 
-// RegisterDownload 注册下载端点令牌（/d/）。与 RegisterStream 同样的
-// 文件头/大小/密钥预取，但 handler 走 serveDownload：全文件流式解密 +
-// Content-Disposition: attachment（浏览器下载而非播放）。
-//
-// 幂等语义同 RegisterStream。
+// RegisterDownload 注册下载端点令牌（/d/）：与 RegisterStream 同样的头/大小/密钥预取，
+// 但不写入媒体读缓存（避免大文件下载挤出常看视频缓存）。
 func (s *Server) RegisterDownload(ctx context.Context, remotePath, displayName string) (*Entry, error) {
-	if s.sess == nil || s.backend == nil {
-		return nil, errors.New("streaming: 代理未绑定 Session/Backend")
-	}
-	if e := s.reg.acquire(KindDownload, remotePath); e != nil {
-		return e, nil
-	}
-	head, err := s.backend.DownloadRange(ctx, remotePath, 0, headFetchLen-1)
-	if err != nil {
-		return nil, classifyBackendErr(err, "读取文件头失败")
-	}
-	header, err := cryptox.ParseBytes(head)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNotVaultFile, err)
-	}
-	size, err := s.backend.GetSize(ctx, remotePath)
-	if err != nil {
-		return nil, classifyBackendErr(err, "读取文件大小失败")
-	}
-	if size < header.CipherOffset() {
-		return nil, fmt.Errorf("%w: 文件大小 %d 小于文件头", ErrNotVaultFile, size)
-	}
-	key, err := s.sess.DeriveKey(header.Salt)
-	if err != nil {
-		return nil, fmt.Errorf("streaming: 派生密钥失败: %w", err)
-	}
-	// /d/ 下载端点只读穿缓存、不写入缓存，此处不调用 cacheHead 以免创建缓存条目污染配额。
-	token, err := newToken()
-	if err != nil {
-		return nil, fmt.Errorf("streaming: 生成令牌失败: %w", err)
-	}
-	return s.reg.Add(&Entry{
-		Kind:        KindDownload,
-		Token:       token,
-		RemotePath:  remotePath,
-		DisplayName: displayName,
-		Header:      header,
-		CipherSize:  size,
-		Key:         key,
-		Created:     time.Now(),
-	})
+	return s.registerFile(ctx, KindDownload, remotePath, displayName, false)
 }
 
 // Handler 返回 HTTP 处理器（供 httptest 或自定义 http.Server 挂载）。
@@ -313,6 +268,9 @@ func (s *Server) RevokeRemote(remotePath string) { s.reg.RevokePath(remotePath) 
 
 // RevokePrefix 吊销指定路径及其全部子路径的注册条目（目录重命名/删除后调用）。
 func (s *Server) RevokePrefix(prefix string) { s.reg.RevokePrefix(prefix) }
+
+// RevokeKind 吊销指定类型的全部条目（如清空缩略图缓存时同步清 KindThumb）。
+func (s *Server) RevokeKind(kind Kind) { s.reg.RevokeKind(kind) }
 
 // RevokeAll 清空全部令牌（锁库/切换后端时调用，派生密钥一并清零）。
 func (s *Server) RevokeAll() { s.reg.RevokeAll() }

@@ -1,17 +1,11 @@
 // Package transfer 提供并发传输任务队列：并发调度、聚合进度与自动重试。
 //
 // 职责对齐参考实现 transfer_queue.py 的 TransferQueue，
-// 但去掉 Qt 信号与线程模型：Python 靠 QThread + 信号事件循环，Go 端任务
-// 执行体由调用方注入的 Runner 提供（绑定层组合 pipeline 加密/解密管线），
-// 队列只负责状态机——补位调度、自动重试、取消、脏续传校验与字节级聚合
-// 进度——并通过回调把事件推给上层（由 web 帧循环转发到前端）。
+// 队列只负责状态机——补位调度、自动重试、取消与字节级聚合进度——并通过回调
+// 把事件推给上层（由 web 帧循环转发到前端）。
 //
 // 状态机与 Python 逐态对齐：waiting / running / done / failed / cancelled；
 // 失败自动重试 1 次（AUTO_RETRIES），仍失败置 failed 供界面手动重试。
-//
-// 断点续传一致性（transfer_queue.py:10-12 三期「先删后传」教训延续）：
-// 来自持久化记录的任务携带 expected_size/expected_mtime，启动上传前校验
-// 本地源文件未变化，变化则先删除远端半成品再整传，避免脏偏移续传。
 package transfer
 
 import (
@@ -20,7 +14,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/session"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/storage"
@@ -71,9 +64,6 @@ var nextTaskID atomic.Int64
 // Task 是单个传输任务的状态载体。
 //
 // 与 Python dataclass(eq=False) 对齐：任务以指针身份比较，不做按值语义。
-// ExpectedSize/ExpectedMtime 为入队时的本地源文件快照，仅由续传记录重建
-// 的任务携带（指针非 nil）；携带时启动前做脏续传校验。
-//
 // mu 为指针字段是有意设计：队列需要跨 goroutine 锁任务，快照拷贝时
 // 不想连带锁对象（快照不可变，无人加锁）；指针化后值拷贝对调用方透明。
 type Task struct {
@@ -91,12 +81,10 @@ type Task struct {
 	// 与条目总数事先都不可知（预遍历一遍等于把工作量翻倍），所以 TotalItems
 	// 在过程中为 0（前端按「已删 N 项」展示），任务成功收尾时才由执行器补上
 	// 真实值。传输任务恒为 0，互不干扰。
-	DoneItems     int
-	TotalItems    int
-	Retries       int    // 已自动重试次数
-	ErrorMsg      string // 最近一次错误信息（failed 时展示）
-	ExpectedSize  *int64 // 续传记录快照（可选）
-	ExpectedMtime *float64
+	DoneItems  int
+	TotalItems int
+	Retries    int    // 已自动重试次数
+	ErrorMsg   string // 最近一次错误信息（failed 时展示）
 
 	mu *sync.Mutex // 保护上述可变字段；队列回调在锁外执行（NewTask 初始化）
 }
@@ -118,22 +106,20 @@ func (t *Task) Snapshot() Task {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return Task{
-		ID:            t.ID,
-		LocalPath:     t.LocalPath,
-		RemotePath:    t.RemotePath,
-		RemoteDir:     t.RemoteDir,
-		DisplayName:   t.DisplayName,
-		Direction:     t.Direction,
-		State:         t.State,
-		Progress:      t.Progress,
-		TotalBytes:    t.TotalBytes,
-		DoneBytes:     t.DoneBytes,
-		DoneItems:     t.DoneItems,
-		TotalItems:    t.TotalItems,
-		Retries:       t.Retries,
-		ErrorMsg:      t.ErrorMsg,
-		ExpectedSize:  t.ExpectedSize,
-		ExpectedMtime: t.ExpectedMtime,
+		ID:          t.ID,
+		LocalPath:   t.LocalPath,
+		RemotePath:  t.RemotePath,
+		RemoteDir:   t.RemoteDir,
+		DisplayName: t.DisplayName,
+		Direction:   t.Direction,
+		State:       t.State,
+		Progress:    t.Progress,
+		TotalBytes:  t.TotalBytes,
+		DoneBytes:   t.DoneBytes,
+		DoneItems:   t.DoneItems,
+		TotalItems:  t.TotalItems,
+		Retries:     t.Retries,
+		ErrorMsg:    t.ErrorMsg,
 	}
 }
 
@@ -285,37 +271,37 @@ func (q *Queue) Enqueue(tasks []*Task) {
 	if len(tasks) == 0 {
 		return
 	}
-	prepareEnqueuedTasks(tasks)
+	PrepareTasks(tasks)
 	q.mu.Lock()
 	q.tasks = append(q.tasks, tasks...)
 	q.mu.Unlock()
-	q.emitAggregate()
-	q.kick()
+	q.NotifyEnqueued()
 }
 
-// EnqueueForGen 仅当代际号仍等于 gen 且未处于清场态时原子入队，防止锁库或切库
-// 瞬间把旧密库构造的任务误塞入已锁定队列或新密库队列。
+// EnqueueForGen 仅当代际号仍等于 gen 且未处于清场态时原子追加任务切片，不执行
+// 磁盘 os.Stat 或调度 kick（调用方在持外部读锁前先调 PrepareTasks，释放外部锁后
+// 再调 NotifyEnqueued，避免大批量导入阻塞外部读/写锁）。
 func (q *Queue) EnqueueForGen(gen uint64, tasks []*Task) bool {
-	if len(tasks) == 0 {
-		q.mu.Lock()
-		ok := !q.draining && q.gen == gen
-		q.mu.Unlock()
-		return ok
-	}
-	prepareEnqueuedTasks(tasks)
 	q.mu.Lock()
 	if q.draining || q.gen != gen {
 		q.mu.Unlock()
 		return false
 	}
-	q.tasks = append(q.tasks, tasks...)
+	if len(tasks) > 0 {
+		q.tasks = append(q.tasks, tasks...)
+	}
 	q.mu.Unlock()
-	q.emitAggregate()
-	q.kick()
 	return true
 }
 
-func prepareEnqueuedTasks(tasks []*Task) {
+// NotifyEnqueued 在 EnqueueForGen 返回 true 并释放外部锁后调用，触发聚合更新与并发调度。
+func (q *Queue) NotifyEnqueued() {
+	q.emitAggregate()
+	q.kick()
+}
+
+// PrepareTasks 预填上传任务本地字节数并初始化为等待态（无队列锁开销，可在锁外执行）。
+func PrepareTasks(tasks []*Task) {
 	for _, t := range tasks {
 		t.lock()
 		if t.Direction == DirUpload && t.TotalBytes == 0 {
@@ -577,10 +563,9 @@ func (q *Queue) hasWaitingLocked() bool {
 // 携带启动时的代际号 gen：若期间发生 Clear/Bind 切库，陈旧 worker 的一切状态写回与回调
 // 均被静默忽略，彻底杜绝旧连接任务取消回调穿透到新密库并清空新库续传记录。
 func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
-	// 启动前准备：统计总字节 + 脏续传校验；失败直接置 failed（不重试，
-	// 与 Python _start_task 的 prepare 异常路径一致）
+	// 启动前准备：统计总字节；失败（如源文件丢失）直接置 failed，不触发自动重试
 	if err := q.prepare(ctx, task, gen); err != nil {
-		q.finish(task, gen, false, err.Error())
+		q.finish(task, gen, false, err.Error(), false)
 		return
 	}
 
@@ -594,7 +579,7 @@ func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
 		q.report(task, p)
 	}
 	// 锁内取执行器快照再锁外调用：SetRunner 可在连接切换时并发替换，
-	// 直接锁外读 q.runner 会与其构成数据竞争（-race 必报）。
+	// 直接锁外读 q.runner 会与其构成数据竞争。
 	q.mu.Lock()
 	if q.gen != gen {
 		q.mu.Unlock()
@@ -603,16 +588,15 @@ func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
 	runner := q.runner
 	q.mu.Unlock()
 	if runner == nil {
-		// 防御分支：pumpOnce 启动时已判 bound，此处 nil 只可能是启动后
-		// 被 Clear/SetRunner(nil) 介入 —— 按无法启动收尾，不重试。
-		q.finish(task, gen, false, "队列未绑定执行器")
+		// 防御分支：启动后被 Clear/SetRunner(nil) 介入 —— 按无法启动收尾，不重试。
+		q.finish(task, gen, false, "队列未绑定执行器", false)
 		return
 	}
 	err := runner(ctx, task, report)
 
 	switch {
 	case err == nil:
-		q.finish(task, gen, true, "")
+		q.finish(task, gen, true, "", false)
 	case ctx.Err() != nil:
 		// 取消（CancelAll/根 ctx 中断）：仅当代际号仍匹配时才写终态并发回调
 		q.mu.Lock()
@@ -630,12 +614,12 @@ func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
 		q.emitAggregate()
 		q.kick()
 	default:
-		q.finish(task, gen, false, err.Error())
+		q.finish(task, gen, false, err.Error(), true)
 	}
 }
 
-// finish 统一收尾：成功 → done；失败 → 自动重试 1 次或 failed。
-func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string) {
+// finish 统一收尾：成功 → done；可重试失败 → 自动重试 1 次；其余 → failed。
+func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string, retryable bool) {
 	q.mu.Lock()
 	if q.gen != gen {
 		q.mu.Unlock()
@@ -654,7 +638,7 @@ func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string) {
 		task.Progress = 0.0
 		task.DoneBytes = 0
 		task.ErrorMsg = errMsg
-		if task.Retries < AutoRetries {
+		if retryable && task.Retries < AutoRetries {
 			// 自动重试一次（网络抖动容错）：回 waiting 等待补位
 			task.Retries++
 			task.State = StateWaiting
@@ -672,8 +656,8 @@ func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string) {
 	q.kick()
 }
 
-// prepare 启动前准备：上传统计本地大小（续传记录则做脏校验），下载按
-// 远端大小减头估算。错误表示任务无法启动（如源文件丢失）。
+// prepare 启动前准备：上传统计本地大小，下载按远端大小减头估算。
+// 错误表示任务无法启动（如源文件丢失），直接置 failed 不自动重试。
 func (q *Queue) prepare(ctx context.Context, task *Task, gen uint64) error {
 	if task.Direction == DirUpload {
 		st, err := os.Stat(task.LocalPath)
@@ -682,18 +666,11 @@ func (q *Queue) prepare(ctx context.Context, task *Task, gen uint64) error {
 		}
 		task.lock()
 		task.TotalBytes = st.Size()
-		expected := task.ExpectedSize != nil
 		task.unlock()
-		if expected {
-			q.verifyResumeSource(ctx, task, gen)
-		}
 		return nil
 	}
 
-	// 删除：**必须显式短路**。此前这里直接落到下面的下载分支，删除任务会被
-	// 当成「远端文件」算 TotalBytes = size - HeaderEstimate ⇒ 目录全 0、单文件
-	// 得到一个永远走不完的字节总数（DoneBytes 恒 0）⇒ 底部聚合进度条会挂死在
-	// 那个虚假分母上。删除没有字节进度，一律 0，进度走条目口径（ReportItems）。
+	// 删除：无字节进度，进度走条目口径（ReportItems）。
 	if task.Direction == DirDelete {
 		task.lock()
 		task.TotalBytes = 0
@@ -723,53 +700,6 @@ func (q *Queue) prepare(ctx context.Context, task *Task, gen uint64) error {
 	task.TotalBytes = total
 	task.unlock()
 	return nil
-}
-
-// verifyResumeSource 校验续传任务的本地源文件未变化；变化则删除远端
-// 半成品（防脏续传：半成品基于旧内容，删后整传）。
-// 对照 transfer_queue.py:271-291。
-func (q *Queue) verifyResumeSource(ctx context.Context, task *Task, gen uint64) {
-	task.lock()
-	expectedSize := *task.ExpectedSize
-	expectedMtime := float64(0)
-	if task.ExpectedMtime != nil {
-		expectedMtime = *task.ExpectedMtime
-	}
-	task.unlock()
-
-	sourceOK := false
-	if st, err := os.Stat(task.LocalPath); err == nil {
-		sourceOK = st.Size() == expectedSize &&
-			absFloat64(st.ModTime().Sub(time.Unix(0, 0)).Seconds()-expectedMtime) < 1.0
-	}
-
-	if sourceOK {
-		return
-	}
-	// 源文件已变：远端半成品基于旧内容，删除后整传。严格核对 gen 防止切库误删新库对象
-	q.mu.Lock()
-	if q.gen != gen {
-		q.mu.Unlock()
-		return
-	}
-	backend := q.Backend
-	q.mu.Unlock()
-	if backend == nil || ctx.Err() != nil {
-		return
-	}
-	exists, err := backend.Exists(ctx, task.RemotePath)
-	if err != nil || !exists {
-		return
-	}
-	q.mu.Lock()
-	stale := q.gen != gen
-	q.mu.Unlock()
-	if stale || ctx.Err() != nil {
-		return
-	}
-	// 源文件已变化（无论变大还是变小），远端旧对象/旧分卷（尤其是 .part-1）均基于
-	// 旧内容与旧 IV，必须彻底删除再完整重传，防止新旧密文拼接损坏。
-	_ = backend.Delete(ctx, task.RemotePath)
 }
 
 // report 单任务进度更新（锁外回调）。
@@ -859,11 +789,4 @@ func (q *Queue) computeAggregateLocked() (done, total int64) {
 		t.unlock()
 	}
 	return done, total
-}
-
-func absFloat64(v float64) float64 {
-	if v < 0 {
-		return -v
-	}
-	return v
 }

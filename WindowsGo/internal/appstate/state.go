@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -209,9 +210,6 @@ func (s *State) SetEmit(fn func(name string, data any)) {
 const (
 	// EventOpProgress 向导/恢复码等长操作的阶段进度文案（低频，直发）。
 	EventOpProgress = "st:op-progress"
-	// EventOpDone 长操作结束（data: 文案）；EventOpError 长操作失败。
-	EventOpDone  = "st:op-done"
-	EventOpError = "st:op-error"
 	// EventLocked 自动锁/手动锁触发后广播（前端立即回引导态）。
 	EventLocked = "st:locked"
 )
@@ -313,7 +311,7 @@ func vaultDisplayName(meta *cryptox.VaultMetadata) string {
 	if meta == nil {
 		return ""
 	}
-	if name := trimSpace(meta.Name); name != "" {
+	if name := strings.TrimSpace(meta.Name); name != "" {
 		return name
 	}
 	// vault_id 为 16 字节 UUID，展示前 8 个 hex + 省略号
@@ -328,9 +326,6 @@ func vaultDisplayName(meta *cryptox.VaultMetadata) string {
 // 连接态访问器
 // ---------------------------------------------------------------------------
 
-// connectedLocked 返回当前连接（锁已持有）。
-func (s *State) connectedLocked() *connState { return s.conn }
-
 // currentLockSeq 返回当前锁库/切库代次（长耗时 PBKDF2 派生前采样，装配前比对）。
 func (s *State) currentLockSeq() int64 {
 	s.mu.RLock()
@@ -343,16 +338,6 @@ func (s *State) Connected() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.conn != nil
-}
-
-// connSnapshot 供绑定层读取连接参数（设置页连接信息等）。
-func (s *State) connSnapshot() (label, addr, kind string, vaultPath string, meta *cryptox.VaultMetadata) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if c := s.conn; c != nil {
-		return c.label, c.addr, c.kind, c.vaultPath, c.getMeta()
-	}
-	return "", "", "", "", nil
 }
 
 // BackendKindAndAddr 返回当前已连接密库的后端类型（local/webdav/baidu）与地址，未连接返回空串。
@@ -391,18 +376,6 @@ func contextWithTimeout(parent context.Context, d time.Duration) (context.Contex
 		parent = context.Background()
 	}
 	return context.WithTimeout(parent, d)
-}
-
-// 名字工具（避免 import 冲突的小函数）。
-func trimSpace(s string) string {
-	start, end := 0, len(s)
-	for start < end && (s[start] == ' ' || s[start] == '\t') {
-		start++
-	}
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
-		end--
-	}
-	return s[start:end]
 }
 
 func hexPrefix(b []byte) string {

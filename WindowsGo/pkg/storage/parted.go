@@ -248,13 +248,17 @@ func (p *Parted) DownloadRangeInto(ctx context.Context, path string, start, end 
 	dir, _ := splitParent(strings.Trim(path, "/"))
 	total, rerr := p.readPartsInto(ctx, dir, lay, start, end, dst)
 	if rerr != nil && errors.Is(rerr, ErrNotFound) {
-		// 缓存分卷表可能因外部重传失效：清缓存重查后重试一次（与 readLogical 对齐）
+		// 缓存分卷表可能因外部重传失效：清缓存重查后重试一次（兼容缩容与分卷改单对象）
 		p.forget(path)
-		if lay2, err2 := p.resolve(ctx, path); err2 == nil && lay2.parted {
-			if start >= lay2.size {
-				return 0, nil
+		if lay2, err2 := p.resolve(ctx, path); err2 == nil {
+			if lay2.parted {
+				if start >= lay2.size {
+					return 0, nil
+				}
+				total, rerr = p.readPartsInto(ctx, dir, lay2, start, end, dst)
+			} else if lay2.found {
+				total, rerr = ReadRangeInto(ctx, p.inner, path, start, end, dst)
 			}
-			total, rerr = p.readPartsInto(ctx, dir, lay2, start, end, dst)
 		}
 	}
 	return total, rerr
@@ -497,11 +501,17 @@ func (p *Parted) readLogical(ctx context.Context, path string, start, end int64)
 	dir, _ := splitParent(strings.Trim(path, "/"))
 	data, err := p.readParts(ctx, dir, lay, start, end)
 	if err != nil && errors.Is(err, ErrNotFound) {
-		// 缓存里的分卷表可能已过期（别的实例刚重传过）：失效后重试一次。
-		// 重试仍失败就如实上报，由上层按后端错误处理。
+		// 缓存里的分卷表可能已过期（外部重传导致缩容或改为单对象）：失效后重试一次。
 		p.forget(path)
-		if lay2, err2 := p.resolve(ctx, path); err2 == nil && lay2.parted {
-			data, err = p.readParts(ctx, dir, lay2, start, end)
+		if lay2, err2 := p.resolve(ctx, path); err2 == nil {
+			if lay2.parted {
+				if start >= lay2.size {
+					return []byte{}, true, nil // 缩容越界保护：避免 readParts 负容量 make panic
+				}
+				data, err = p.readParts(ctx, dir, lay2, start, end)
+			} else if lay2.found {
+				data, err = p.inner.DownloadRange(ctx, path, start, end)
+			}
 		}
 	}
 	return data, true, err

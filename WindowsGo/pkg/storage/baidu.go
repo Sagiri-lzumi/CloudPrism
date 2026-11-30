@@ -669,8 +669,11 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 				return nil, fmt.Errorf("%w: 读取 %s 下载响应失败: %v", ErrBackend, path, err)
 			}
 			if int64(len(data)) != need {
-				// 从偏移 0 起读且服务端完整返回了短文件（如 51B 空 .cpenc 容器读 0..63 文件头）时视为正常全量返回
-				if start == 0 && len(data) > 0 && (resp.ContentLength < 0 || int64(len(data)) == resp.ContentLength) {
+				// 从偏移 0 起读且服务端明确完整返回了短文件（定长或分块传输完整收尾，
+				// 如 51B 空 .cpenc 容器读 0..63 文件头）时视为正常全量返回，拒绝 HTTP/1.0 未知长度截断流
+				complete := (resp.ContentLength >= 0 && int64(len(data)) == resp.ContentLength) ||
+					(resp.ContentLength < 0 && len(resp.TransferEncoding) > 0)
+				if start == 0 && len(data) > 0 && complete {
 					return data, nil
 				}
 				return nil, fmt.Errorf("%w: %s 的 200 整文件回退切片不足：需 %d 字节，实际 %d 字节",

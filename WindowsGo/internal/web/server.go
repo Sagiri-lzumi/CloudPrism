@@ -274,6 +274,13 @@ func (s *Server) startFrameLoop() {
 		for {
 			select {
 			case <-t.C:
+				// 无任何 SSE 订阅者（浏览器全关仅挂托盘）时直接跳过，避免 10Hz 无意义锁争用
+				s.mu.Lock()
+				hasClients := len(s.clients) > 0
+				s.mu.Unlock()
+				if !hasClients {
+					continue
+				}
 				s.collect("st:frame", s.buildFrame())
 			case <-stop:
 				return
@@ -666,16 +673,6 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		return map[string]any{"enqueued": len(req.Paths)}, nil
 	}))
 
-	mux.HandleFunc("/api/transfer/download", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
-		var req struct {
-			Entries  []appstate.FileEntry
-			LocalDir string
-		}
-		if err := decodeJSON(body, &req); err != nil {
-			return nil, err
-		}
-		return nil, s.transfer.Download(req.Entries, req.LocalDir)
-	}))
 	mux.HandleFunc("/api/transfer/tasks", s.wrapErr(func(r *http.Request) (any, error) { return s.transfer.Tasks(), nil }))
 	mux.HandleFunc("/api/transfer/downloadurl", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct {

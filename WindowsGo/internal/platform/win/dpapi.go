@@ -25,12 +25,12 @@ func Protect(data []byte) ([]byte, error) {
 	if err := windows.CryptProtectData(&in, nil, nil, 0, nil, 0, &out); err != nil {
 		return nil, fmt.Errorf("DPAPI 加密失败: %w", err)
 	}
-	// out 由系统分配，必须 LocalFree；先拷贝出明文副本再释放
+	// out 由系统分配，必须 LocalFree；先拷贝出密文副本再释放系统堆内存
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
-	plain := unsafe.Slice(out.Data, int(out.Size))
+	cipher := unsafe.Slice(out.Data, int(out.Size))
 	result := make([]byte, int(out.Size))
-	copy(result, plain)
-	clear(plain) // LocalFree 释放系统堆内存前原地擦除解密明文
+	copy(result, cipher)
+	clear(cipher)
 	return result, nil
 }
 

@@ -10,6 +10,7 @@ package appstate
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/vault"
 )
@@ -21,7 +22,7 @@ func (s *State) RenameCurrentVault(ctx context.Context, newName string) error {
 	if err != nil {
 		return err
 	}
-	newName = trimSpace(newName)
+	newName = strings.TrimSpace(newName)
 	if newName == "" {
 		return errors.New("名称不能为空")
 	}

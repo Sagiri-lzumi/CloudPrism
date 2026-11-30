@@ -17,14 +17,8 @@ import (
 // 与后端故障区分开：前者确定无法继续，后者可能瞬时。
 var errContainerShort = errors.New("streaming: 远端密文不足，容器不完整或已损坏")
 
-// setCommonHeaders 输出代理共用响应头。
-//
-// CORS：v33 前代理是独立端口、与页面跨源，故需放行 fetch 拉取；v35 起
-// 媒体链路已改为同源相对路径（/s/ /t/ /d/ 直接挂在主 mux 上），该头不再
-// 有调用方依赖，保留只为兼容旧缓存与外部直连。端点 URL 带一次性令牌、
-// 无 Cookie/凭据，放开 * 无实际安全面（记录于 docs/ARCHITECTURE 差异清单）。
+// setCommonHeaders 输出代理共用响应头（媒体链路与主服务同源，不再输出历史跨域 CORS 头）。
 func setCommonHeaders(h http.Header) {
-	h.Set("Access-Control-Allow-Origin", "*")
 	h.Set("X-Content-Type-Options", "nosniff")
 }
 
@@ -286,6 +280,7 @@ func (s *Server) schedulePrefetch(e *Entry, nextStart, total int64) {
 	}
 	s.prefetchMu.Unlock()
 
+	token := e.Token
 	remotePath := e.RemotePath
 	displayName := e.DisplayName
 	cipherSize := e.CipherSize
@@ -302,6 +297,11 @@ func (s *Server) schedulePrefetch(e *Entry, nextStart, total int64) {
 		defer cancel()
 		raw, err := s.backend.DownloadRange(ctx, remotePath, ctStart, ctEnd)
 		if err != nil || len(raw) == 0 {
+			return
+		}
+		// 写回缓存前二次确认令牌仍存活：若预读在途期间文件被同尺寸覆盖（触发 RevokeRemote），
+		// 绝不把旧版本密文复活写回刚失效的缓存槽位。
+		if s.reg.Get(token) == nil {
 			return
 		}
 		s.cc.Put(remotePath, displayName, cipherSize, ctStart, raw)

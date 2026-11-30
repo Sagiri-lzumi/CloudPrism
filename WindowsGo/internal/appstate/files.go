@@ -211,7 +211,7 @@ func (s *State) NewFolder(ctx context.Context, parentRemote, displayName string)
 	if err != nil {
 		return err
 	}
-	displayName = trimSpace(displayName)
+	displayName = strings.TrimSpace(displayName)
 	if displayName == "" || displayName == "." || displayName == ".." ||
 		hasIllegalNameChar(displayName) ||
 		strings.EqualFold(displayName, protocol.VaultMarkerName) ||
@@ -244,7 +244,7 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	if isReservedVaultEntry(cleanRemote) {
 		return errors.New("禁止重命名密库系统文件")
 	}
-	newDisplay = trimSpace(newDisplay)
+	newDisplay = strings.TrimSpace(newDisplay)
 	if newDisplay == "" || newDisplay == "." || newDisplay == ".." ||
 		hasIllegalNameChar(newDisplay) ||
 		strings.EqualFold(newDisplay, protocol.VaultMarkerName) ||
@@ -271,10 +271,9 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	if err := conn.backend.Rename(opCtx, oldFull, newFull); err != nil {
 		return err
 	}
-	// 旧名已不存在、新名可能是覆盖目标；目录改名需同时清空磁盘缩略图缓存，
-	// 避免重启前落盘的哈希文件名缩略图在新目录重建/改名后继续命中旧画面。
+	// 单文件改名精准失效旧/新两条路径；目录改名按前缀失效并清磁盘缩略图缓存。
 	if isFile {
-		invalidateCachesPrefix(conn, oldFull, newFull)
+		invalidateCaches(conn, oldFull, newFull)
 	} else {
 		invalidateCachesDir(conn, oldFull, newFull)
 	}
@@ -346,42 +345,36 @@ func (s *State) DeleteRemotes(ctx context.Context, remotes []string) (int, error
 	return len(tasks), nil
 }
 
-// deleteRemoteFull 递归删除**完整远端路径**（含 vaultPath 前缀）。
-//
-// onItem 每成功删掉一个节点（文件或目录各算一个）回调一次，可为 nil；
-// 删除任务据此上报条目进度。**先列后删**是为了规避三后端目录删除语义差异
-// （有的后端删非空目录直接报错）。
-func deleteRemoteFull(ctx context.Context, conn *connState, full string, onItem func()) error {
+// deleteRemoteFull 递归删除**完整远端路径**（含 vaultPath 前缀），返回是否为目录。
+// 缓存失效由顶层 runDeleteTask 统一执行一次（单文件失效单路径，目录仅清一次前缀与缩略图缓存）。
+func deleteRemoteFull(ctx context.Context, conn *connState, full string, onItem func()) (bool, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+		return false, ctxErr
 	}
 	entries, err := conn.backend.ListDir(ctx, full)
 	if err != nil {
 		// 列不出（非目录/不存在/后端故障）→ 按文件直接删，让后端裁决
 		if derr := conn.backend.Delete(ctx, full); derr != nil {
-			return derr
+			return false, derr
 		}
-		invalidateCaches(conn, full)
 		onItemDone(onItem)
-		return nil
+		return false, nil
 	}
 	// 目录：先删内部条目再删自身。逐节点检查取消 —— 大目录递归可能跑很久，
-	// 取消（CancelAll / 锁库 Clear）必须在条目边界就能生效，只在入口查一次
-	// 会让「取消」对一棵大树形同虚设。
+	// 取消（CancelAll / 锁库 Clear）必须在条目边界就能生效。
 	for _, e := range entries {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+			return true, ctxErr
 		}
-		if err := deleteRemoteFull(ctx, conn, joinRemote(full, e.Name), onItem); err != nil {
-			return err
+		if _, err := deleteRemoteFull(ctx, conn, joinRemote(full, e.Name), onItem); err != nil {
+			return true, err
 		}
 	}
 	if err := conn.backend.Delete(ctx, full); err != nil {
-		return err
+		return true, err
 	}
-	invalidateCachesDir(conn, full)
 	onItemDone(onItem)
-	return nil
+	return true, nil
 }
 
 // onItemDone 回调的空安全包装。

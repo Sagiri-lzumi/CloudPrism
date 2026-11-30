@@ -44,7 +44,7 @@ func (s *State) StartSync(parent context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	localDir := trimSpace(s.cfg.Store.Get(settings.KeySyncLocalDir, ""))
+	localDir := strings.TrimSpace(s.cfg.Store.Get(settings.KeySyncLocalDir, ""))
 	if localDir == "" {
 		return 0, ErrSyncDirUnset
 	}
@@ -190,6 +190,10 @@ func (s *State) runSyncBatch(ctx context.Context, cancel context.CancelFunc, con
 	if len(success) > 0 && ctx.Err() == nil {
 		if err := conn.engine.UpdateIndex(ctx, success); err != nil {
 			s.cfg.Log.Error("同步索引更新失败", "err", err)
+			status.Failed++
+			if len(status.Errors) < maxSyncErrors {
+				status.Errors = append(status.Errors, "更新同步索引失败: "+err.Error())
+			}
 		}
 	}
 

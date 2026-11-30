@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -148,6 +147,3 @@ func envOr(key, def string) string {
 	}
 	return def
 }
-
-// compile-time: 确保被 NewApp 间接引用的包在 web-only 构建下不被裁剪
-var _ = context.Background

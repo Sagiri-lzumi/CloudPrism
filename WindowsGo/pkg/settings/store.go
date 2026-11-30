@@ -46,10 +46,6 @@ const (
 	KeySyncLocalDir     = "sync/local_dir"           // 文件夹同步本地目录
 	KeyMaxCores         = "perf/max_cores"           // 加密最大内核数，0=未设置
 	KeyAutoLockIndex    = "security/auto_lock_index" // 0=从不 1/2/3=5/15/30 分钟
-	KeyBackendType      = "conn/backend_type"        // local / webdav / baidu
-	KeyLocalDir         = "conn/local_dir"
-	KeyWebDAVURL        = "conn/webdav_url"
-	KeyWebDAVUser       = "conn/webdav_user"
 
 	// 监听 / 访问
 	//

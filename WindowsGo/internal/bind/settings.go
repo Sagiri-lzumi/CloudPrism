@@ -37,10 +37,6 @@ func (s *Settings) Get() map[string]any {
 		"syncDir":       store.Get(settings.KeySyncLocalDir, ""),
 		"maxCores":      store.Int(settings.KeyMaxCores, 0),
 		"autoLockIndex": store.Int(settings.KeyAutoLockIndex, 0),
-		"backendType":   store.Get(settings.KeyBackendType, "local"),
-		"localDir":      store.Get(settings.KeyLocalDir, ""),
-		"webdavUrl":     store.Get(settings.KeyWebDAVURL, ""),
-		"webdavUser":    store.Get(settings.KeyWebDAVUser, ""),
 	}
 }
 
@@ -138,18 +134,9 @@ func (s *Settings) SetTransfer(chunkIndex, concurrent int) error {
 	return nil
 }
 
-// SetAutoLock 自动锁档位：0=从不，1/2/3 = 5/15/30 分钟，即时重启心跳。
+// SetAutoLock 自动锁档位：0=从不，1/2/3 = 5/15/30 分钟，单次落盘并即时重启心跳。
 func (s *Settings) SetAutoLock(index int) error {
-	if index < 0 || index > 3 {
-		index = 0
-	}
-	store := s.st.Store()
-	store.SetInt(settings.KeyAutoLockIndex, index)
-	if err := wrapSync(store.Sync()); err != nil {
-		return err
-	}
-	s.st.ApplyAutoLockIndex(index)
-	return nil
+	return wrapSync(s.st.ApplyAutoLockIndex(index))
 }
 
 // SetMaxCores 单任务加密核心数；0 = 自动（按 CPU 数，上限 8），即时应用。

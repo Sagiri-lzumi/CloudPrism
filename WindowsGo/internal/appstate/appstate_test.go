@@ -244,9 +244,12 @@ func TestResumeBannerLockAndResume(t *testing.T) {
 	if err := e.st.UploadPaths(context.Background(), []string{fA, fB}, ""); err != nil {
 		t.Fatalf("UploadPaths: %v", err)
 	}
-	// 入队即落续传记录 → 横幅计数 2
-	if got := e.st.Snapshot().ResumeCount; got != 2 {
-		t.Fatalf("入队后横幅应为 2，实得 %d", got)
+	// 当次会话正常上传落崩溃检查点，但不应误弹「上次未完成」恢复横幅
+	if got := e.st.Snapshot().ResumeCount; got != 0 {
+		t.Fatalf("正常入队当次会话横幅应保持 0，实得 %d", got)
+	}
+	if got := len(e.st.pendingRecords()); got != 2 {
+		t.Fatalf("入队后应持久化 2 条崩溃恢复检查点，实得 %d", got)
 	}
 
 	// 锁库：先补拍未完成任务再清空队列（记录保留供重连恢复）
@@ -258,35 +261,34 @@ func TestResumeBannerLockAndResume(t *testing.T) {
 		t.Errorf("锁库后横幅计数应复位为 0，实得 %d", got)
 	}
 
-	// 重连：探测到续传记录 → 横幅 2
+	// 重连：探测到上次遗留续传记录 → 横幅 2
 	e.mustConnect(false)
 	if got := e.st.Snapshot().ResumeCount; got != 2 {
 		t.Fatalf("重连后横幅应为 2，实得 %d", got)
 	}
-	// 无记录时 ResumePending 报 ErrNoResume（先消耗掉当前两条再验证）
+	// 点击恢复后应立即清零横幅计数（防止重复点击翻倍入队）
 	if n, err := e.st.ResumePending(); err != nil || n != 2 {
 		t.Fatalf("ResumePending 应恢复 2 条，实得 n=%d err=%v", n, err)
+	}
+	if got := e.st.Snapshot().ResumeCount; got != 0 {
+		t.Fatalf("ResumePending 成功后横幅应立即清零，实得 %d", got)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		s := e.st.Snapshot()
-		if s.ResumeCount == 0 && !s.TransferActive {
-			time.Sleep(50 * time.Millisecond)
-			s = e.st.Snapshot() // 终态回调与横幅清零可能差一拍，再确认一次
-			if s.ResumeCount == 0 {
-				break
-			}
+		if !s.TransferActive && len(e.st.pendingRecords()) == 0 {
+			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if got := e.st.Snapshot().ResumeCount; got != 0 {
+	if got := len(e.st.pendingRecords()); got != 0 {
 		snap := e.st.Snapshot()
 		t.Logf("现场 resumeCount=%d transferActive=%v done=%d total=%d pending=%d",
-			snap.ResumeCount, snap.TransferActive, snap.TransferDone, snap.TransferTotal, len(e.st.pendingRecords()))
+			snap.ResumeCount, snap.TransferActive, snap.TransferDone, snap.TransferTotal, got)
 		for _, tv := range e.st.Tasks() {
 			t.Logf("任务滞留: %+v", tv)
 		}
-		t.Fatalf("续传任务未在 5s 内完成，resumeCount=%d", got)
+		t.Fatalf("续传任务未在 5s 内清空落盘记录，pending=%d", got)
 	}
 	if _, err := e.st.ResumePending(); !errors.Is(err, ErrNoResume) {
 		t.Errorf("无记录时续传应报 ErrNoResume，实得 %v", err)
@@ -328,14 +330,15 @@ func TestStatsLockInvalidates(t *testing.T) {
 		t.Fatalf("UploadPaths: %v", err)
 	}
 	waitFor(t, 5*time.Second, "上传任务完成", func() bool {
-		return e.st.Snapshot().ResumeCount == 0
+		tasks := e.st.Tasks()
+		return !e.st.Snapshot().TransferActive && len(tasks) == 1 && tasks[0].State == transfer.StateDone
 	})
 
-	// 统计完成回填（含密库 marker 共 2 个文件）
+	// 统计完成回填（排除保留文件 .cloudprism_vault 后应为 1 个用户文件）
 	e.st.RequestStats(context.Background())
 	waitFor(t, 5*time.Second, "统计结果回填", func() bool {
 		s := e.st.Snapshot()
-		return s.StatsDone && s.StatsFiles >= 2 && s.StatsTotal > 0
+		return s.StatsDone && s.StatsFiles == 1 && s.StatsTotal > 0
 	})
 
 	// 竞态作废：在飞统计期间锁库 → 结果序号过期被丢弃 / 状态复位，
@@ -436,9 +439,9 @@ func TestConcurrentTaskFinishClearsPending(t *testing.T) {
 		t.Fatalf("UploadPaths: %v", err)
 	}
 
-	// 全部任务收敛到终态后，续传记录必须已清空（横幅归零）
-	waitFor(t, 10*time.Second, "并发任务全部完成", func() bool {
-		if e.st.Snapshot().ResumeCount != 0 {
+	// 全部任务收敛到终态后，终态回调须把落盘续传检查点收敛清空
+	waitFor(t, 10*time.Second, "并发任务全部完成且检查点清空", func() bool {
+		if len(e.st.pendingRecords()) != 0 {
 			return false
 		}
 		for _, tv := range e.st.Tasks() {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/paths"
@@ -41,8 +40,7 @@ func (s *State) bindTaskCallbacks() {
 				reapStagedUpload(t.LocalPath)
 			}
 		}
-		s.persistPending() // 终态即落续传记录（锁库打断由 Lock 补拍）
-		s.refreshResumeCount()
+		s.persistPending() // 终态即落续传检查点（不驱动当次会话的恢复横幅）
 	}
 }
 
@@ -62,17 +60,21 @@ func (s *State) makeRunner(conn *connState) transfer.Runner {
 }
 
 // runDeleteTask 删除执行：递归删掉 task.RemotePath（含密库前缀的完整路径）。
-//
-// 进度口径是**条目数**而非字节：目录的总字节要预遍历才知道，等于把工作量
-// 翻倍，而用户真正想知道的是「还在删 / 删完了」以及「删掉多少项了」。
-// 过程中 TotalItems 恒为 0（前端显示「已删除 N 项」），成功收尾时才补上
-// 真实总数（此时 N:N 一定成立），界面随之变成「N / N 项」。
+// 仅在顶层完成后统一执行一次缓存失效：删单文件精准失效单路径，删目录仅清一次
+// 前缀与缩略图缓存（避免在深层目录递归里对每级子目录重复全清缩略图缓存）。
 func (s *State) runDeleteTask(ctx context.Context, conn *connState, task *transfer.Task) error {
 	done := 0
-	err := deleteRemoteFull(ctx, conn, task.RemotePath, func() {
+	isDir, err := deleteRemoteFull(ctx, conn, task.RemotePath, func() {
 		done++
 		s.cfg.Queue.ReportItems(task, done, -1) // -1 = 总数仍未知
 	})
+	if done > 0 {
+		if isDir {
+			invalidateCachesDir(conn, task.RemotePath)
+		} else {
+			invalidateCaches(conn, task.RemotePath)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -164,20 +166,23 @@ func (s *State) prepareOverwrite(ctx context.Context, conn *connState, _ string,
 	return nil
 }
 
-// enqueueTasks 任务入队并落续传记录。持 s.mu.RLock 校验连接未变且在同锁内走队列代际
-// 原子入队（统一锁序 State.mu → Queue.mu），彻底消除锁库/切库与入队之间的 TOCTOU 竞态。
+// enqueueTasks 任务入队并落崩溃恢复检查点。
+// 锁外预先补全 TotalBytes（绝不在持 s.mu.RLock 期间做批量 os.Stat 或调度 kick，
+// 防止导入数千文件时因 RWMutex 写优先阻塞 10Hz Snapshot 与媒体流请求）；
+// 锁内仅做连接与队列代际原子校验并追加队列切片，解锁后再触发调度。
 func (s *State) enqueueTasks(conn *connState, tasks []*transfer.Task) error {
 	if len(tasks) == 0 {
 		return nil
 	}
+	transfer.PrepareTasks(tasks)
 	s.mu.RLock()
 	ok := s.conn == conn && s.cfg.Queue.EnqueueForGen(conn.queueGen, tasks)
 	s.mu.RUnlock()
 	if !ok {
 		return ErrLocked
 	}
-	s.persistPending()
-	s.refreshResumeCount()
+	s.cfg.Queue.NotifyEnqueued()
+	s.persistPendingFor(conn)
 	return nil
 }
 
@@ -293,13 +298,9 @@ func (s *State) UploadPaths(ctx context.Context, localPaths []string, remoteDir 
 		t := transfer.NewTask(f.local, remote, transfer.DirUpload)
 		t.RemoteDir = trimSlash(remoteDir) // UI 目录 remote（根=空串）：前端刷新判定用
 		t.DisplayName = base
-		// 携带本地源快照：续传/锁库补拍后按 size+mtime 校验源未变（对照
-		// Python _make_upload_task 的 expected_size/expected_mtime）
+		// 预先记录本地大小，避免后续入队阶段重复 os.Stat
 		if st, sErr := os.Stat(f.local); sErr == nil {
-			size := st.Size()
-			mtime := float64(st.ModTime().UnixNano()) / 1e9
-			t.ExpectedSize = &size
-			t.ExpectedMtime = &mtime
+			t.TotalBytes = st.Size()
 		}
 		tasks = append(tasks, t)
 	}
@@ -336,82 +337,6 @@ func (s *State) listChildDirs(ctx context.Context, _ *connState, parentRemote st
 		out[e.Display] = e.Name
 	}
 	return out
-}
-
-// DownloadFiles 下载远端条目（文件或目录；目录递归展开，本地保留明文
-// 目录结构）到本地目录。重名文件自动序号化且同批预占位防并发互盖，
-// 文件名/目录名经清洗防目录穿越。
-func (s *State) DownloadFiles(ctx context.Context, entries []FileEntry, localDir string) error {
-	conn, err := s.requireConn()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(localDir, 0o755); err != nil {
-		return err
-	}
-
-	reserved := map[string]struct{}{}
-	reserveUnique := func(basePath string) string {
-		cand := basePath
-		ext := filepath.Ext(basePath)
-		stem := strings.TrimSuffix(basePath, ext)
-		for n := 1; n < 10000; n++ {
-			low := strings.ToLower(cand)
-			_, taken := reserved[low]
-			_, statErr := os.Stat(cand)
-			if !taken && os.IsNotExist(statErr) {
-				reserved[low] = struct{}{}
-				return cand
-			}
-			cand = fmt.Sprintf("%s (%d)%s", stem, n, ext)
-		}
-		reserved[strings.ToLower(cand)] = struct{}{}
-		return cand
-	}
-
-	var (
-		tasks []*transfer.Task
-		walk  func(fe FileEntry, destDir string) error
-	)
-	walk = func(fe FileEntry, destDir string) error {
-		cleanRemote, cerr := cleanSubPath(fe.Remote)
-		if cerr != nil || cleanRemote == "" {
-			return fmt.Errorf("下载目标路径非法: %q", fe.Remote)
-		}
-		fe.Remote = cleanRemote
-		safeName := sanitizeLocalSegment(fe.Display)
-		if fe.IsDir {
-			// 递归展开：目录名解密清洗后作为本地子目录名，先建目录防写盘报父目录不存在
-			subDir := filepath.Join(destDir, safeName)
-			if err := os.MkdirAll(subDir, 0o755); err != nil {
-				return err
-			}
-			sub, lErr := s.ListDir(ctx, fe.Remote)
-			if lErr != nil {
-				return lErr
-			}
-			for _, child := range sub {
-				if wErr := walk(child, subDir); wErr != nil {
-					return wErr
-				}
-			}
-			return nil
-		}
-		if err := os.MkdirAll(destDir, 0o755); err != nil {
-			return err
-		}
-		dest := reserveUnique(filepath.Join(destDir, safeName))
-		t := transfer.NewTask(dest, joinRemote(conn.vaultPath, trimSlash(fe.Remote)), transfer.DirDownload)
-		t.DisplayName = safeName
-		tasks = append(tasks, t)
-		return nil
-	}
-	for _, fe := range entries {
-		if wErr := walk(fe, localDir); wErr != nil {
-			return wErr
-		}
-	}
-	return s.enqueueTasks(conn, tasks)
 }
 
 // Tasks 返回队列任务全量快照（供前端传输页渲染；绑定层无状态缓存）。
@@ -454,7 +379,6 @@ func (s *State) RetryTask(id int64) error {
 func (s *State) CancelAll() {
 	s.cfg.Queue.CancelAll()
 	s.persistPending()
-	s.refreshResumeCount()
 }
 
 // ClearFinished 清空终态任务（done/failed/cancelled）的记录，并回收失败上传留存的暂存文件。
@@ -468,5 +392,4 @@ func (s *State) ClearFinished() {
 	}
 	s.cfg.Queue.RemoveFinished()
 	s.persistPending()
-	s.refreshResumeCount()
 }

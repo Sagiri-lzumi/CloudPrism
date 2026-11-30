@@ -124,7 +124,7 @@ func (c *Cache) putIfGen(remotePath string, data []byte, gen uint64) {
 	}
 	c.putMemLocked(key, remotePath, data)
 	c.mu.Unlock()
-	c.writeDisk(key, data)
+	c.writeDiskIfGen(key, data, gen, true)
 }
 
 // Remove 丢弃某个远端路径的缩略图缓存（内存 + 磁盘），幂等。
@@ -201,16 +201,14 @@ func trimSlashStr(s string) string {
 // Clear 清空内存 LRU、负缓存与磁盘上的全部缩略图缓存文件（设置页「清空缓存」调用）。
 func (c *Cache) Clear() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.clearGen++
 	c.mem = make(map[string][]byte, defaultMaxMem)
 	c.paths = make(map[string]string, defaultMaxMem)
 	c.order = c.order[:0]
 	c.failed = make(map[string]negEntry)
-	dir := c.dir
-	c.mu.Unlock()
-
-	if dir != "" {
-		_ = os.RemoveAll(dir)
+	if c.dir != "" {
+		_ = os.RemoveAll(c.dir)
 	}
 }
 
@@ -389,6 +387,12 @@ func (c *Cache) deriveKey() ([]byte, error) {
 
 // writeDisk 加密落盘；失败静默（内存缓存仍生效）。
 func (c *Cache) writeDisk(key string, data []byte) {
+	c.writeDiskIfGen(key, data, 0, false)
+}
+
+// writeDiskIfGen 在锁外完成 GCM 加密后，在持锁状态二次核对 clearGen 再原子落盘，
+// 防止 Clear()/Remove() 并发清场时旧 singleflight 结果把 .cthumb 复活写回磁盘。
+func (c *Cache) writeDiskIfGen(key string, data []byte, gen uint64, checkGen bool) {
 	keyMaterial, err := c.deriveKey()
 	if err != nil {
 		return
@@ -408,6 +412,14 @@ func (c *Cache) writeDisk(key string, data []byte) {
 	blob = append(blob, nonce...)
 	blob = append(blob, sealed...)
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if checkGen && c.clearGen != gen {
+		return
+	}
+	if c.dir == "" {
+		return
+	}
 	if err := os.MkdirAll(c.dir, 0o755); err != nil {
 		return
 	}

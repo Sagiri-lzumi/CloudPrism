@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type errProtector struct{}
@@ -176,5 +177,72 @@ func TestPartedForgetAndBaiduCachePrefixAndSignKey(t *testing.T) {
 	bb := NewBaidu(BaiduCredData{AppKey: "k", SecretKey: "s", SignKey: "keep-sign-key", AccessToken: "t"}, nil)
 	if got := bb.Credentials().SignKey; got != "keep-sign-key" {
 		t.Fatalf("Baidu.Credentials() 必须保留 SignKey，实得 %q", got)
+	}
+}
+
+// TestPartedRetryShrinkNoPanicAndSingleFallback 回归防线：
+//  1. 缓存旧分卷布局失效后远端缩容变短（start >= lay2.size）时，readLogical 不得触发负容量 panic；
+//  2. 远端从分卷被重传为更小的单对象时，DownloadRange 与 DownloadRangeInto 重试均能无缝回退读取单对象。
+func TestPartedRetryShrinkNoPanicAndSingleFallback(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	loc, err := NewLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewParted(loc, 4<<20)
+
+	// 场景 1：缓存记录有 200B 分卷，但实际远端仅剩 10B 分卷（part-2 已被外部重传缩容删除）
+	if err := os.WriteFile(filepath.Join(root, "shrink.cpenc.part-1"), []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.cache["shrink.cpenc"] = &remoteLayout{
+		parted: true,
+		found:  true,
+		size:   200,
+		parts: []partedPart{
+			{index: 1, name: "shrink.cpenc.part-1", start: 0, length: 100},
+			{index: 2, name: "shrink.cpenc.part-2", start: 100, length: 100},
+		},
+		at: time.Now(),
+	}
+	p.mu.Unlock()
+
+	got, err := p.DownloadRange(ctx, "shrink.cpenc", 120, 150)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("缩容越界重试应安全返回空切片而非 panic/错误: len=%d err=%v", len(got), err)
+	}
+
+	// 场景 2：缓存记录为分卷，但外部已改传为单对象 "single.cpenc"
+	if err := os.WriteFile(filepath.Join(root, "single.cpenc"), []byte("hello-single"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedStaleParted := func() {
+		p.mu.Lock()
+		p.cache["single.cpenc"] = &remoteLayout{
+			parted: true,
+			found:  true,
+			size:   200,
+			parts: []partedPart{
+				{index: 1, name: "single.cpenc.part-1", start: 0, length: 100},
+				{index: 2, name: "single.cpenc.part-2", start: 100, length: 100},
+			},
+			at: time.Now(),
+		}
+		p.mu.Unlock()
+	}
+
+	seedStaleParted()
+	gotSingle, err := p.DownloadRange(ctx, "single.cpenc", 0, 11)
+	if err != nil || string(gotSingle) != "hello-single" {
+		t.Fatalf("DownloadRange 分卷改单对象重试失败: got=%q err=%v", gotSingle, err)
+	}
+
+	seedStaleParted()
+	dst := make([]byte, 12)
+	n, err := p.DownloadRangeInto(ctx, "single.cpenc", 0, 11, dst)
+	if err != nil || string(dst[:n]) != "hello-single" {
+		t.Fatalf("DownloadRangeInto 分卷改单对象重试失败: got=%q err=%v", dst[:n], err)
 	}
 }

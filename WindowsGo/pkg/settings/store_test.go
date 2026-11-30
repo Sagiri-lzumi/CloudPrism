@@ -23,20 +23,20 @@ func newTestStore(t *testing.T) (*Store, string) {
 func TestGetSetIntRoundTrip(t *testing.T) {
 	s, _ := newTestStore(t)
 
-	if got := s.Get(KeyBackendType, "local"); got != "local" {
-		t.Errorf("缺失键应回退默认 local，实得 %q", got)
+	if got := s.Get(KeySyncLocalDir, "default-dir"); got != "default-dir" {
+		t.Errorf("缺失键应回退默认 default-dir，实得 %q", got)
 	}
 	if got := s.Int(KeyThemeIndex, 0); got != 0 {
 		t.Errorf("缺失键应回退 0，实得 %d", got)
 	}
 
 	s.SetInt(KeyThemeIndex, 2)
-	s.Set(KeyBackendType, "baidu")
+	s.Set(KeySyncLocalDir, `D:\sync`)
 	if got := s.Int(KeyThemeIndex, 0); got != 2 {
 		t.Errorf("theme_index 应 2，实得 %d", got)
 	}
-	if got := s.Get(KeyBackendType, "local"); got != "baidu" {
-		t.Errorf("backend_type 应 baidu，实得 %q", got)
+	if got := s.Get(KeySyncLocalDir, "default-dir"); got != `D:\sync` {
+		t.Errorf("sync_local_dir 应 D:\\sync，实得 %q", got)
 	}
 
 	// 类型损坏回退默认：直接塞非数字字符串

@@ -3,7 +3,6 @@ package streaming
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -51,13 +50,8 @@ func (k Kind) String() string {
 	return "stream"
 }
 
-// MaxEntries 是令牌注册表容量上限。正常使用（播放页 + 缩略图懒加载）远
-// 达不到该值；触及上限说明调用方忘记 Revoke/RevokeAll，宁可拒绝新注册
-// 也不无限膨胀（每个 stream 入口持有派生密钥，是敏感面）。
+// MaxEntries 是令牌注册表容量上限；触及上限时按 LastUsed LRU 淘汰最久未用条目。
 const MaxEntries = 4096
-
-// ErrTooManyTokens 注册表容量耗尽时返回。
-var ErrTooManyTokens = errors.New("streaming: 令牌注册表已满（存在未回收的令牌）")
 
 // Entry 是注册表里的一条令牌记录。
 //
@@ -285,6 +279,19 @@ func (r *Registry) RevokePrefix(prefix string) {
 	for tok, e := range r.byToken {
 		p := strings.Trim(e.RemotePath, "/")
 		if p == norm || strings.HasPrefix(p, sub) {
+			delete(r.byToken, tok)
+			delete(r.byKey, tokenKey(e.Kind, e.RemotePath))
+			e.dispose()
+		}
+	}
+}
+
+// RevokeKind 吊销指定类型的全部条目（例如清空缓存时同步吊销内存中的 KindThumb 令牌）。
+func (r *Registry) RevokeKind(kind Kind) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for tok, e := range r.byToken {
+		if e.Kind == kind {
 			delete(r.byToken, tok)
 			delete(r.byKey, tokenKey(e.Kind, e.RemotePath))
 			e.dispose()

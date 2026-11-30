@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -223,32 +224,6 @@ func TestSyncFullCycle(t *testing.T) {
 	}
 }
 
-// TestBuildTasks 任务列表字段与顺序（new 在前 changed 在后）。
-func TestBuildTasks(t *testing.T) {
-	eng, _, localDir := newSyncFixture(t)
-	base := time.Now().Add(-time.Hour).Truncate(time.Second)
-	writeFile(t, filepath.Join(localDir, "x1.txt"), []byte("1"), base)
-	writeFile(t, filepath.Join(localDir, "x2.txt"), []byte("2"), base)
-
-	plan, err := eng.Plan(context.Background(), localDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tasks, err := eng.BuildTasks(plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tasks) != 2 {
-		t.Fatalf("应 2 个任务，实得 %d", len(tasks))
-	}
-	for _, tk := range tasks {
-		if tk.DisplayName == "" || !strings.HasSuffix(tk.RemotePath, ".cpenc") ||
-			tk.ExpectedSize == 0 || tk.LocalPath == "" {
-			t.Errorf("任务字段不完整: %+v", tk)
-		}
-	}
-}
-
 // TestIndexCorruptionSelfHeal 索引损坏 → 视为空索引全量重扫 → 重写自愈。
 func TestIndexCorruptionSelfHeal(t *testing.T) {
 	ctx := context.Background()
@@ -403,5 +378,47 @@ func TestSyncRemotePathRejectsReservedDirInPlainVault(t *testing.T) {
 	}
 	if _, err := eng.RemotePath("sub/.cloudprism_index/a.txt"); err == nil {
 		t.Fatal("明文库同步应拒绝系统保留目录名 .cloudprism_index")
+	}
+}
+
+type failingIndexBackend struct {
+	storage.Backend
+	failRead bool
+}
+
+func (f *failingIndexBackend) GetSize(ctx context.Context, path string) (int64, error) {
+	if f.failRead && strings.HasSuffix(path, ".cloudprism_index") {
+		return 0, fmt.Errorf("%w: simulated 502", storage.ErrBackend)
+	}
+	return f.Backend.GetSize(ctx, path)
+}
+
+// TestUpdateIndexAbortsOnTransientBackendError 回归防线：
+// 读取既有 .cloudprism_index 遇瞬态后端错误时，UpdateIndex 必须报错中止，
+// 绝不可回退为空索引覆盖抹除历史同步记录。
+func TestUpdateIndexAbortsOnTransientBackendError(t *testing.T) {
+	ctx := context.Background()
+	eng, b, _ := newSyncFixture(t)
+	if err := eng.UpdateIndex(ctx, map[string]FileState{
+		"old.txt": {Size: 10, Mtime: 100, Remote: "old.txt.cpenc"},
+	}); err != nil {
+		t.Fatalf("预置历史索引失败: %v", err)
+	}
+
+	fb := &failingIndexBackend{Backend: b, failRead: true}
+	sess := session.New("sync-pw")
+	defer sess.Close()
+	eng2 := NewSyncEngine(sess, fb, "", true, []byte("fixed-salt-16B!"))
+	if err := eng2.UpdateIndex(ctx, map[string]FileState{
+		"new.txt": {Size: 20, Mtime: 200, Remote: "new.txt.cpenc"},
+	}); err == nil {
+		t.Fatal("瞬态后端读错时 UpdateIndex 必须报错中止，不可盲目覆盖")
+	}
+
+	// 网络恢复后读取索引，确认历史记录 old.txt 完好无损
+	fb.failRead = false
+	idx := eng.LoadIndex(ctx)
+	if _, ok := idx["old.txt"]; !ok {
+		t.Fatalf("瞬态错误后历史同步记录不应丢失，实得: %+v", idx)
 	}
 }

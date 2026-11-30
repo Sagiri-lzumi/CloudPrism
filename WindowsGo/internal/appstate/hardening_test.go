@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -368,4 +369,49 @@ func TestApplyAutoLockResetsActivityAndUploadActivityExemptsAutoLock(t *testing.
 		t.Fatal("multipart 上传落盘期间自动锁必须豁免")
 	}
 	st.EndUploadActivity()
+}
+
+// TestPersistPendingForIgnoresStaleGen 回归防线：
+// 锁库并清空队列后，迟到的 persistPendingFor(oldConn) 必须因队列代际不匹配而静默忽略，
+// 绝不可用已清空的队列覆盖擦除刚落盘的续传记录。
+func TestPersistPendingForIgnoresStaleGen(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDPRISM_DATA_DIR", filepath.Join(dir, "data"))
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := storage.NewLocal(t.TempDir())
+	meta, err := vault.NewManager(b).Create(context.Background(), "pw", false, "V", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := transfer.New()
+	st := New(Config{
+		Store: store,
+		Queue: q,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	conn := &connState{sess: session.New("pw"), backend: b, meta: meta, kind: "local", addr: dir, connected: time.Now()}
+	if err := st.applyConnection(conn, st.currentLockSeq(), nil); err != nil {
+		t.Fatal(err)
+	}
+	q.SetRunner(nil)
+	src := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(src, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UploadPaths(context.Background(), []string{src}, ""); err != nil {
+		t.Fatal(err)
+	}
+	// 正常锁库：先保存 1 条待续传记录，再 Queue.Clear 推进 gen
+	st.LockVault()
+	if got := len(st.pendingRecords()); got != 1 {
+		t.Fatalf("锁库应保留 1 条续传记录，实得 %d", got)
+	}
+	// 模拟锁库前拿到旧 conn 指针的迟到调用：此时队列已空但 gen 已变，绝不可擦除记录
+	st.persistPendingFor(conn)
+	if got := len(st.pendingRecords()); got != 1 {
+		t.Fatalf("迟到的 persistPendingFor(oldConn) 擦除了已保存的续传记录，实得 %d", got)
+	}
 }

@@ -39,7 +39,6 @@ var localOnlyPaths = map[string]string{
 	"/api/fs/mkdir":             "本机目录浏览",
 	"/api/transfer/scanpaths":   "本机路径直读",
 	"/api/transfer/uploadpaths": "本机路径直读",
-	"/api/transfer/download":    "下载到本机磁盘",
 	"/api/files/export":         "导出到本机磁盘",
 	"/api/settings/setcache":    "修改本机缓存目录",
 	"/api/settings/purgecache":  "清空本机缓存",

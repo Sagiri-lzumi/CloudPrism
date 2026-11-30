@@ -8,6 +8,7 @@ import (
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cache"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/paths"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/settings"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/streaming"
 )
 
 // 本文件收敛「缓存根目录解析 + 分块缓存装配 + 缓存查询/清理」。
@@ -173,9 +174,10 @@ func invalidateCaches(conn *connState, remotes ...string) {
 	}
 }
 
-// invalidateCachesPrefix 按目录前缀失效该路径及其全部子项的流令牌、分块缓存与缩略图缓存
-// （用于目录重命名或删除，防止子路径继续命中旧缓存）。
-func invalidateCachesPrefix(conn *connState, prefixes ...string) {
+// invalidateCachesDir 按目录前缀失效该路径及其全部子项的流令牌、分块缓存，
+// 并同步清空当前密库的缩略图缓存（磁盘缩略图以 sha256(remotePath).cthumb 命名，
+// 重启后未加载到内存映射表的历史子项无法按前缀反查，目录改名或删除时清一次即可彻底防复活）。
+func invalidateCachesDir(conn *connState, prefixes ...string) {
 	if conn == nil {
 		return
 	}
@@ -189,23 +191,13 @@ func invalidateCachesPrefix(conn *connState, prefixes ...string) {
 		if conn.mediaCache != nil {
 			conn.mediaCache.InvalidatePrefix(p)
 		}
-		if conn.cache != nil {
-			conn.cache.RemovePrefix(p)
-		}
 	}
-}
-
-// invalidateCachesDir 在前缀失效之外同步清空当前密库的缩略图磁盘缓存：
-// 磁盘缩略图以 sha256(remotePath).cthumb 命名，重启后未加载到内存映射表的
-// 历史子项无法按前缀反查，目录改名或删除时整体清理可彻底杜绝陈旧缩略图复活。
-func invalidateCachesDir(conn *connState, prefixes ...string) {
-	invalidateCachesPrefix(conn, prefixes...)
-	if conn != nil && conn.cache != nil {
+	if conn.cache != nil {
 		conn.cache.Clear()
 	}
 }
 
-// PurgeCache 清空本地缓存（缩略图 + 媒体分块）。
+// PurgeCache 清空本地缓存（缩略图 + 媒体分块 + 内存缩略图代理令牌）。
 //
 // 已连接时清当前密库作用域；未连接时清理 media/ 下所有「带占用标记的」
 // 作用域目录——标记校验确保只删本程序创建的缓存目录，绝不碰用户数据。
@@ -217,10 +209,13 @@ func (s *State) PurgeCache() error {
 				return perr
 			}
 		}
-		// 无论 mediaCache 是否启用，均同步清空当前密库专属的内存 LRU 与磁盘缩略图目录，
-		// 不跨目录误删新配置路径下其他密库的 thumbs/。
+		// 无论 mediaCache 是否启用，均同步清空当前密库专属的内存 LRU、磁盘缩略图目录
+		// 以及代理内存中的 KindThumb 令牌，不跨目录误删新配置路径下其他密库的 thumbs/。
 		if conn.cache != nil {
 			conn.cache.Clear()
+		}
+		if conn.proxy != nil {
+			conn.proxy.RevokeKind(streaming.KindThumb)
 		}
 		return nil
 	}
