@@ -272,12 +272,50 @@ func (q *Queue) SetMaxConcurrent(n int) {
 	q.kick()
 }
 
+// Gen 返回当前队列连接/清场代际号（供上层在原子入队 EnqueueForGen 时校验连接未切换）。
+func (q *Queue) Gen() uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.gen
+}
+
 // Enqueue 入队一批任务并立即调度（等待中任务也计入聚合进度，避免进度条
 // 在任务启动时跳变——上传任务在此预统计本地大小）。
 func (q *Queue) Enqueue(tasks []*Task) {
 	if len(tasks) == 0 {
 		return
 	}
+	prepareEnqueuedTasks(tasks)
+	q.mu.Lock()
+	q.tasks = append(q.tasks, tasks...)
+	q.mu.Unlock()
+	q.emitAggregate()
+	q.kick()
+}
+
+// EnqueueForGen 仅当代际号仍等于 gen 且未处于清场态时原子入队，防止锁库或切库
+// 瞬间把旧密库构造的任务误塞入已锁定队列或新密库队列。
+func (q *Queue) EnqueueForGen(gen uint64, tasks []*Task) bool {
+	if len(tasks) == 0 {
+		q.mu.Lock()
+		ok := !q.draining && q.gen == gen
+		q.mu.Unlock()
+		return ok
+	}
+	prepareEnqueuedTasks(tasks)
+	q.mu.Lock()
+	if q.draining || q.gen != gen {
+		q.mu.Unlock()
+		return false
+	}
+	q.tasks = append(q.tasks, tasks...)
+	q.mu.Unlock()
+	q.emitAggregate()
+	q.kick()
+	return true
+}
+
+func prepareEnqueuedTasks(tasks []*Task) {
 	for _, t := range tasks {
 		t.lock()
 		if t.Direction == DirUpload && t.TotalBytes == 0 {
@@ -288,11 +326,6 @@ func (q *Queue) Enqueue(tasks []*Task) {
 		t.State = StateWaiting
 		t.unlock()
 	}
-	q.mu.Lock()
-	q.tasks = append(q.tasks, tasks...)
-	q.mu.Unlock()
-	q.emitAggregate()
-	q.kick()
 }
 
 // Retry 手动重试失败/取消的任务（重置状态重新入队）。
@@ -318,6 +351,7 @@ func (q *Queue) Retry(task *Task) bool {
 // CancelAll 取消全部任务：运行中的在分块边界停止，等待中的直接标记终态。
 func (q *Queue) CancelAll() {
 	q.mu.Lock()
+	gen := q.gen
 	finished := make([]*Task, 0)
 	for _, t := range q.tasks {
 		t.lock()
@@ -337,21 +371,25 @@ func (q *Queue) CancelAll() {
 		c() // 运行中的任务：ctx 取消，在分块边界停止
 	}
 	for _, t := range finished {
-		q.notifyFinished(t, false)
+		q.notifyFinished(t, gen, false)
 	}
 	q.emitAggregate()
 	q.kick()
 }
 
-// Clear 锁库时调用：静默停止全部任务并清空状态（不发终态回调）。
+// Clear 锁库时调用：静默停止全部任务、清空状态并彻底解绑会话/后端/执行器。
 //
-// 运行中的 goroutine 可能在分块边界后仍在收尾：置 draining 后其终态不再
-// 触发任何回调，任务列表清空；goroutine 结束即被回收，无 Python 端的
-// QObject 析构时序问题。
+// 运行中的 goroutine 可能在分块边界后仍在收尾：置 draining 并递增 gen 后，
+// 其终态不再触发任何回调；同时清空 Session/Backend/KDFSalt/runner，
+// 确保锁库后任何误入任务都无法执行，并及时释放已锁密库连接闭包供 GC 回收。
 func (q *Queue) Clear() {
 	q.mu.Lock()
 	q.gen++
 	q.draining = true
+	q.Session = nil
+	q.Backend = nil
+	q.KDFSalt = nil
+	q.runner = nil
 	cancels := make([]context.CancelFunc, 0, len(q.running))
 	for _, c := range q.running {
 		cancels = append(cancels, c)
@@ -541,7 +579,7 @@ func (q *Queue) hasWaitingLocked() bool {
 func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
 	// 启动前准备：统计总字节 + 脏续传校验；失败直接置 failed（不重试，
 	// 与 Python _start_task 的 prepare 异常路径一致）
-	if err := q.prepare(ctx, task); err != nil {
+	if err := q.prepare(ctx, task, gen); err != nil {
 		q.finish(task, gen, false, err.Error())
 		return
 	}
@@ -588,7 +626,7 @@ func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
 		task.State = StateCancelled
 		task.ErrorMsg = ""
 		task.unlock()
-		q.notifyFinished(task, false)
+		q.notifyFinished(task, gen, false)
 		q.emitAggregate()
 		q.kick()
 	default:
@@ -629,18 +667,14 @@ func (q *Queue) finish(task *Task, gen uint64, success bool, errMsg string) {
 	}
 	task.unlock()
 
-	if success {
-		q.notifyFinished(task, true)
-	} else {
-		q.notifyFinished(task, false)
-	}
+	q.notifyFinished(task, gen, success)
 	q.emitAggregate()
 	q.kick()
 }
 
 // prepare 启动前准备：上传统计本地大小（续传记录则做脏校验），下载按
 // 远端大小减头估算。错误表示任务无法启动（如源文件丢失）。
-func (q *Queue) prepare(ctx context.Context, task *Task) error {
+func (q *Queue) prepare(ctx context.Context, task *Task, gen uint64) error {
 	if task.Direction == DirUpload {
 		st, err := os.Stat(task.LocalPath)
 		if err != nil {
@@ -651,7 +685,7 @@ func (q *Queue) prepare(ctx context.Context, task *Task) error {
 		expected := task.ExpectedSize != nil
 		task.unlock()
 		if expected {
-			q.verifyResumeSource(ctx, task)
+			q.verifyResumeSource(ctx, task, gen)
 		}
 		return nil
 	}
@@ -668,8 +702,12 @@ func (q *Queue) prepare(ctx context.Context, task *Task) error {
 		return nil
 	}
 
-	// 下载：远端大小 - 头估算；取不到时置 0（运行中 runner 会报真实错误）
+	// 下载：仅当代际号仍匹配时读取当前 Backend，防止切库后探测到目标新库
 	q.mu.Lock()
+	if q.gen != gen {
+		q.mu.Unlock()
+		return context.Canceled
+	}
 	backend := q.Backend
 	q.mu.Unlock()
 	total := int64(0)
@@ -690,7 +728,7 @@ func (q *Queue) prepare(ctx context.Context, task *Task) error {
 // verifyResumeSource 校验续传任务的本地源文件未变化；变化则删除远端
 // 半成品（防脏续传：半成品基于旧内容，删后整传）。
 // 对照 transfer_queue.py:271-291。
-func (q *Queue) verifyResumeSource(ctx context.Context, task *Task) {
+func (q *Queue) verifyResumeSource(ctx context.Context, task *Task, gen uint64) {
 	task.lock()
 	expectedSize := *task.ExpectedSize
 	expectedMtime := float64(0)
@@ -708,16 +746,25 @@ func (q *Queue) verifyResumeSource(ctx context.Context, task *Task) {
 	if sourceOK {
 		return
 	}
-	// 源文件已变：远端半成品基于旧内容，删除后整传。删除失败不阻断：
-	// 上传按已有字节续传最多浪费带宽（Python 同语义）
+	// 源文件已变：远端半成品基于旧内容，删除后整传。严格核对 gen 防止切库误删新库对象
 	q.mu.Lock()
+	if q.gen != gen {
+		q.mu.Unlock()
+		return
+	}
 	backend := q.Backend
 	q.mu.Unlock()
-	if backend == nil {
+	if backend == nil || ctx.Err() != nil {
 		return
 	}
 	exists, err := backend.Exists(ctx, task.RemotePath)
 	if err != nil || !exists {
+		return
+	}
+	q.mu.Lock()
+	stale := q.gen != gen
+	q.mu.Unlock()
+	if stale || ctx.Err() != nil {
 		return
 	}
 	// 源文件已变化（无论变大还是变小），远端旧对象/旧分卷（尤其是 .part-1）均基于
@@ -772,13 +819,13 @@ func (q *Queue) notifyProgress(task *Task) {
 	}
 }
 
-// notifyFinished 终态回调包装（draining 时不发）。
-func (q *Queue) notifyFinished(task *Task, success bool) {
+// notifyFinished 终态回调包装（draining 或代际过期时不发）。
+func (q *Queue) notifyFinished(task *Task, gen uint64, success bool) {
 	q.mu.Lock()
-	draining := q.draining
+	stale := q.draining || q.gen != gen
 	cb := q.OnTaskFinished
 	q.mu.Unlock()
-	if !draining && cb != nil {
+	if !stale && cb != nil {
 		cb(task, success)
 	}
 }

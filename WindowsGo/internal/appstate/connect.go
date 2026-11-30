@@ -176,10 +176,13 @@ func (s *State) applyConnection(conn *connState, expectedLockSeq int64, expected
 		return ErrLocked
 	}
 
-	s.lockVaultLocked() // 切换连接前先彻底清场（并递增 lockSeq 作废其它并发解锁）
+	// 切库清场不广播 st:locked：仅静默清理旧连接资源，避免前端收到异步锁库事件把刚切入新库的界面强踢回密库页
+	s.lockVaultLocked(false)
 
-	// 传输队列绑定：注入密库元信息盐，上传加密复用命中密钥缓存
-	s.cfg.Queue.Bind(conn.sess, conn.backend, conn.meta.Salt)
+	meta := conn.getMeta()
+	// 传输队列绑定：注入密库元信息盐，上传加密复用命中密钥缓存，并记录队列代际号供原子入队校验
+	s.cfg.Queue.Bind(conn.sess, conn.backend, meta.Salt)
+	conn.queueGen = s.cfg.Queue.Gen()
 	// Runner 必须走 SetRunner（queue 锁内赋值）：applyConnection 与调度
 	// goroutine 并发执行，直接写字段即数据竞争；SetRunner 在锁内写入
 	// 并 kick，竞争窗口不再存在。
@@ -204,7 +207,7 @@ func (s *State) applyConnection(conn *connState, expectedLockSeq int64, expected
 	conn.cache = thumb.NewCache(conn.sess, dir)
 	conn.engine = vault.NewSyncEngine(
 		conn.sess, conn.backend, conn.vaultPath,
-		conn.meta.FilenameEnc, conn.meta.Salt,
+		meta.FilenameEnc, meta.Salt,
 	)
 
 	s.mu.Lock()
@@ -218,7 +221,7 @@ func (s *State) applyConnection(conn *connState, expectedLockSeq int64, expected
 
 	s.cfg.Log.Info("密库已连接",
 		"backend", conn.kind, "vaultPath", conn.vaultPath,
-		"filenameEnc", conn.meta.FilenameEnc)
+		"filenameEnc", meta.FilenameEnc)
 	return nil
 }
 
@@ -245,7 +248,7 @@ func (s *State) rememberCurrentVault(conn *connState, webdavUser string) {
 		"backend_type": conn.kind,
 		"label":        conn.label,
 		"path":         conn.addr,
-		"vault_name":   vaultDisplayName(conn.meta),
+		"vault_name":   vaultDisplayName(conn.getMeta()),
 		"vault_path":   conn.vaultPath,
 	}
 	if conn.kind == "webdav" {
@@ -262,11 +265,12 @@ func (s *State) rememberCurrentVault(conn *connState, webdavUser string) {
 func (s *State) LockVault() {
 	s.connOpMu.Lock()
 	defer s.connOpMu.Unlock()
-	s.lockVaultLocked()
+	s.lockVaultLocked(true)
 }
 
 // lockVaultLocked 在持有 connOpMu 的前提下执行完整锁库清场。
-func (s *State) lockVaultLocked() {
+// emitEvent=true 表示显式/自动锁库并广播 st:locked；false 表示切库前静默清场。
+func (s *State) lockVaultLocked(emitEvent bool) {
 	s.mu.Lock()
 	conn := s.conn
 	s.conn = nil
@@ -328,7 +332,9 @@ func (s *State) lockVaultLocked() {
 	conn.sess.Close() // 清零主密码与派生密钥
 
 	s.cfg.Log.Info("密库已锁定")
-	s.emit(EventLocked, nil)
+	if emitEvent {
+		s.emit(EventLocked, nil)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -450,10 +456,11 @@ func (s *State) pendingRecords() []map[string]any {
 // vaultScopeKey 返回密库唯一归属标识（后端类型 + 地址 + 密库路径 + VaultID），
 // 用于隔离续传记录，防止切换密库后把 A 库的未完成任务误续传到 B 库。
 func vaultScopeKey(conn *connState) string {
-	if conn == nil || conn.meta == nil {
+	meta := conn.getMeta()
+	if conn == nil || meta == nil {
 		return ""
 	}
-	return conn.kind + "|" + conn.addr + "|" + conn.vaultPath + "|" + hex.EncodeToString(conn.meta.VaultID)
+	return conn.kind + "|" + conn.addr + "|" + conn.vaultPath + "|" + hex.EncodeToString(meta.VaultID)
 }
 
 // matchingPendingRecordsLocked 筛选归属于 conn 的续传记录（兼容无 vault_scope 的旧记录）。
@@ -533,20 +540,21 @@ func (s *State) persistPendingFor(conn *connState) {
 // ResumePending 把当前密库的续传记录重建为任务重新入队（横幅按钮）。
 // 对照 app.py _resume_pending_transfers。
 func (s *State) ResumePending() (int, error) {
-	conn, err := s.requireConn()
-	if err != nil {
-		return 0, err
+	s.mu.RLock()
+	conn := s.conn
+	if conn == nil {
+		s.mu.RUnlock()
+		return 0, ErrLocked
 	}
 	scope := vaultScopeKey(conn)
 	all := s.pendingRecords()
+	s.mu.RUnlock()
+
 	var records []map[string]any
-	var others []map[string]any
 	for _, rec := range all {
 		rs := strOf(rec["vault_scope"])
 		if rs == "" || rs == scope {
 			records = append(records, rec)
-		} else {
-			others = append(others, rec)
 		}
 	}
 	if len(records) == 0 {
@@ -591,15 +599,34 @@ func (s *State) ResumePending() (int, error) {
 		}
 		tasks = append(tasks, task)
 	}
-	// 清空当前密库的旧记录，保留其他密库的续传记录
+
+	// 先入队成功，再由 enqueueTasks 内的 persistPending 原子替换当前密库的续传快照；
+	// 若并发锁库导致入队失败，绝不提前清空落盘续传记录。
+	if len(tasks) > 0 {
+		if err := s.enqueueTasks(conn, tasks); err != nil {
+			return 0, err
+		}
+		return len(tasks), nil
+	}
+
+	// 全部本地源文件均已失效：在持锁确认连接未变后清理当前密库的陈旧记录，保留其他密库记录
+	s.mu.Lock()
+	if s.conn != conn {
+		s.mu.Unlock()
+		return 0, ErrLocked
+	}
+	var others []map[string]any
+	for _, rec := range s.pendingRecords() {
+		rs := strOf(rec["vault_scope"])
+		if rs != "" && rs != scope {
+			others = append(others, rec)
+		}
+	}
 	s.cfg.Store.SetJSONList(settings.KeyPendingTransfers, others)
 	_ = s.cfg.Store.Sync()
-
-	if len(tasks) > 0 {
-		_ = s.enqueueTasks(conn, tasks)
-	}
-	s.refreshResumeCount()
-	return len(tasks), nil
+	s.resumeCount = 0
+	s.mu.Unlock()
+	return 0, nil
 }
 
 // refreshResumeCount 重算当前密库续传横幅计数（入队/清除后调用）。

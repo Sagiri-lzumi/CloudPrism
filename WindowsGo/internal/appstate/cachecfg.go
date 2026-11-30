@@ -64,8 +64,9 @@ func (s *State) openMediaCache(conn *connState) *cache.Store {
 	}
 	// 作用域把后端、密库位置与密库 ID 一起纳入哈希：不同密库（哪怕同名、
 	// 同路径重建）的缓存物理隔离，杜绝互相命中导致解密错乱。
-	scope := cache.BuildScope(vaultDisplayName(conn.meta),
-		conn.kind, conn.addr, conn.vaultPath, hex.EncodeToString(conn.meta.VaultID))
+	meta := conn.getMeta()
+	scope := cache.BuildScope(vaultDisplayName(meta),
+		conn.kind, conn.addr, conn.vaultPath, hex.EncodeToString(meta.VaultID))
 
 	cc, err := cache.Open(cache.Options{
 		Root:    root,
@@ -85,11 +86,12 @@ func (s *State) openMediaCache(conn *connState) *cache.Store {
 // 防止多个密库下相同远端相对路径（如 /1.jpg）在公共 thumbs/ 目录中互相覆盖碰撞。
 func (s *State) thumbCacheDirFor(conn *connState) string {
 	base := s.thumbCacheDir()
-	if conn == nil || conn.meta == nil {
+	meta := conn.getMeta()
+	if conn == nil || meta == nil {
 		return base
 	}
-	scope := cache.BuildScope(vaultDisplayName(conn.meta),
-		conn.kind, conn.addr, conn.vaultPath, hex.EncodeToString(conn.meta.VaultID))
+	scope := cache.BuildScope(vaultDisplayName(meta),
+		conn.kind, conn.addr, conn.vaultPath, hex.EncodeToString(meta.VaultID))
 	return filepath.Join(base, scope)
 }
 

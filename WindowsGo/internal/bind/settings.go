@@ -140,6 +140,9 @@ func (s *Settings) SetTransfer(chunkIndex, concurrent int) error {
 
 // SetAutoLock 自动锁档位：0=从不，1/2/3 = 5/15/30 分钟，即时重启心跳。
 func (s *Settings) SetAutoLock(index int) error {
+	if index < 0 || index > 3 {
+		index = 0
+	}
 	store := s.st.Store()
 	store.SetInt(settings.KeyAutoLockIndex, index)
 	if err := wrapSync(store.Sync()); err != nil {

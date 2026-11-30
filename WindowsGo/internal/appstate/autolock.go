@@ -21,18 +21,33 @@ func (s *State) Activity() {
 	s.mu.Unlock()
 }
 
+// BeginUploadActivity 标记一笔浏览器 multipart 上传进入流式落盘期，
+// 期间豁免自动锁定并刷新活跃时间戳，防止弱网传大文件尚未入队就被自动锁杀掉。
+func (s *State) BeginUploadActivity() {
+	s.activeUploads.Add(1)
+	s.Activity()
+}
+
+// EndUploadActivity 结束一笔浏览器 multipart 上传的活跃占位并续期活跃时间。
+func (s *State) EndUploadActivity() {
+	s.activeUploads.Add(-1)
+	s.Activity()
+}
+
 // ApplyAutoLockIndex 按设置页的档位索引（0=从不 1/2/3=5/15/30 分钟）
-// 重启自动锁心跳。设置保存后由绑定层调用。
+// 重启自动锁心跳并重置空闲计时器（防长期静置后刚开启自动锁于 1 秒内立刻锁库）。
 func (s *State) ApplyAutoLockIndex(index int) {
 	if index < 0 || index >= len(autoLockMinutesByIndex) {
 		index = 0
 	}
 	min := autoLockMinutesByIndex[index]
 	s.cfg.Store.SetInt(settings.KeyAutoLockIndex, index)
+	_ = s.cfg.Store.Sync()
 
 	s.stopAutoLock()
 	s.mu.Lock()
 	s.autoLockMin = min
+	s.lastActive = time.Now()
 	s.mu.Unlock()
 	if min > 0 {
 		s.startAutoLock()
@@ -91,9 +106,9 @@ func (s *State) checkAutoLockDue() {
 	if min <= 0 || !connected {
 		return
 	}
-	// 传输进行中或同步批次运行中：豁免锁库并同步续期 lastActive，
+	// 传输进行中、同步批次运行中或浏览器 multipart 正在落盘：豁免锁库并续期 lastActive，
 	// 避免长时间上传/同步刚结束下一拍就被立刻锁库。
-	if s.cfg.Queue.HasActive() || syncRunning {
+	if s.cfg.Queue.HasActive() || syncRunning || s.activeUploads.Load() > 0 {
 		s.Activity()
 		return
 	}

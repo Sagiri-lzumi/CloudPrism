@@ -16,6 +16,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cache"
@@ -57,12 +58,14 @@ type Config struct {
 type connState struct {
 	sess      *session.Session
 	backend   storage.Backend
+	metaMu    sync.RWMutex
 	meta      *cryptox.VaultMetadata
 	vaultPath string // 子目录密库根前缀（"" = 后端根目录）
 	label     string // 后端显示名（本地文件夹 / WebDAV / 百度网盘）
 	addr      string // 后端地址/路径
 	kind      string // local / webdav / baidu
 	connected time.Time
+	queueGen  uint64 // 连接绑定时对应的传输队列代际号，供原子入队防跨库污染
 
 	engine *vault.SyncEngine // 文件夹同步引擎（随连接创建）
 
@@ -76,6 +79,26 @@ type connState struct {
 
 	// transfer 状态回调装配由 connect 完成：任务完成/失败时驱动
 	// 续传记录持久化（见 worker.go 的回调接线）。
+}
+
+// getMeta 并发安全读取密库元信息快照（防与 RenameCurrentVault/RegenerateRecoveryCode 数据竞争）。
+func (c *connState) getMeta() *cryptox.VaultMetadata {
+	if c == nil {
+		return nil
+	}
+	c.metaMu.RLock()
+	defer c.metaMu.RUnlock()
+	return c.meta
+}
+
+// setMeta 并发安全替换密库元信息快照。
+func (c *connState) setMeta(m *cryptox.VaultMetadata) {
+	if c == nil {
+		return
+	}
+	c.metaMu.Lock()
+	c.meta = m
+	c.metaMu.Unlock()
 }
 
 // State 是应用唯一有状态对象。
@@ -115,10 +138,11 @@ type State struct {
 	syncRun    syncState
 	syncCancel context.CancelFunc // 在飞批次的取消句柄（锁库/重入时触发）
 
-	// 自动锁（autolock.go）。
-	autoLockMin  int
-	lastActive   time.Time
-	autoLockStop chan struct{}
+	// 自动锁（autolock.go）。activeUploads 跟踪在途浏览器 multipart 落盘上传，防止慢速上传中途被自动锁杀掉。
+	autoLockMin   int
+	lastActive    time.Time
+	autoLockStop  chan struct{}
+	activeUploads atomic.Int32
 
 	// 解锁防爆破限流器（authlimit.go）：控制并发 PBKDF2 槽位与连续输错退避。
 	unlockLim *unlockLimiter
@@ -255,13 +279,16 @@ func (s *State) Snapshot() Snapshot {
 		StatsFailed: s.statsFailed,
 	}
 	if c := s.conn; c != nil {
+		meta := c.getMeta()
 		snap.Connected = true
-		snap.VaultName = vaultDisplayName(c.meta)
+		snap.VaultName = vaultDisplayName(meta)
 		snap.VaultPath = c.vaultPath
 		snap.Backend = c.label
 		snap.BackendID = c.addr
-		snap.FilenameEnc = c.meta.FilenameEnc
-		snap.HasRecovery = c.meta.HasRecovery
+		if meta != nil {
+			snap.FilenameEnc = meta.FilenameEnc
+			snap.HasRecovery = meta.HasRecovery
+		}
 		snap.ConnectedSec = int64(time.Since(c.connected).Seconds())
 	}
 	// 活动态**不能**被字节总数门禁（此前 `total > 0` 是唯一入口）：删除任务的
@@ -323,7 +350,7 @@ func (s *State) connSnapshot() (label, addr, kind string, vaultPath string, meta
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if c := s.conn; c != nil {
-		return c.label, c.addr, c.kind, c.vaultPath, c.meta
+		return c.label, c.addr, c.kind, c.vaultPath, c.getMeta()
 	}
 	return "", "", "", "", nil
 }
@@ -343,7 +370,7 @@ func (s *State) Meta() *cryptox.VaultMetadata {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if c := s.conn; c != nil {
-		return c.meta
+		return c.getMeta()
 	}
 	return nil
 }

@@ -271,3 +271,98 @@ func TestApplyConnectionRejectsStaleLockSeq(t *testing.T) {
 		t.Fatal("锁库后绝不能重新进入已连接态")
 	}
 }
+
+// TestSwitchVaultDoesNotEmitLockedEvent 验证已连接态直切另一密库不广播 st:locked，
+// 仅显式 LockVault 时才发射 EventLocked，防止前端刚切入新库即被踢回引导页。
+func TestSwitchVaultDoesNotEmitLockedEvent(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDPRISM_DATA_DIR", filepath.Join(dir, "data"))
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bA, _ := storage.NewLocal(t.TempDir())
+	bB, _ := storage.NewLocal(t.TempDir())
+	metaA, err := vault.NewManager(bA).Create(context.Background(), "pw-a", false, "VaultA", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaB, err := vault.NewManager(bB).Create(context.Background(), "pw-b", false, "VaultB", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedEvents := 0
+	st := New(Config{
+		Store: store,
+		Queue: transfer.New(),
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Emit: func(name string, _ any) {
+			if name == EventLocked {
+				lockedEvents++
+			}
+		},
+	})
+	connA := &connState{sess: session.New("pw-a"), backend: bA, meta: metaA, kind: "local", addr: "A", connected: time.Now()}
+	connB := &connState{sess: session.New("pw-b"), backend: bB, meta: metaB, kind: "local", addr: "B", connected: time.Now()}
+	if err := st.applyConnection(connA, st.currentLockSeq(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.applyConnection(connB, st.currentLockSeq(), connA); err != nil {
+		t.Fatal(err)
+	}
+	if lockedEvents != 0 {
+		t.Fatalf("切库过程不应广播 EventLocked，实得 %d 次", lockedEvents)
+	}
+	st.LockVault()
+	if lockedEvents != 1 {
+		t.Fatalf("显式 LockVault 应广播 1 次 EventLocked，实得 %d 次", lockedEvents)
+	}
+}
+
+// TestApplyAutoLockResetsActivityAndUploadActivityExemptsAutoLock 验证：
+//  1. 长期静置后刚开启自动锁定，不得在 1 秒内立刻当面锁库（必须重置 lastActive）；
+//  2. 浏览器 multipart 慢速落盘上传期间（BeginUploadActivity），自动锁必须豁免。
+func TestApplyAutoLockResetsActivityAndUploadActivityExemptsAutoLock(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDPRISM_DATA_DIR", filepath.Join(dir, "data"))
+	store, err := settings.Open(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := storage.NewLocal(t.TempDir())
+	meta, err := vault.NewManager(b).Create(context.Background(), "pw", false, "V", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := New(Config{
+		Store: store,
+		Queue: transfer.New(),
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	defer st.LockVault()
+	conn := &connState{sess: session.New("pw"), backend: b, meta: meta, kind: "local", addr: dir, connected: time.Now()}
+	if err := st.applyConnection(conn, st.currentLockSeq(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟已静置 10 分钟后，用户在设置页把自动锁切为 5 分钟（index=1）
+	st.mu.Lock()
+	st.lastActive = time.Now().Add(-10 * time.Minute)
+	st.mu.Unlock()
+	st.ApplyAutoLockIndex(1)
+	st.checkAutoLockDue()
+	if !st.Connected() {
+		t.Fatal("刚开启自动锁定后不应立即锁库（必须刷新 lastActive）")
+	}
+
+	// 模拟 multipart 上传中即使 lastActive 很旧，也不得触发自动锁
+	st.BeginUploadActivity()
+	st.mu.Lock()
+	st.lastActive = time.Now().Add(-10 * time.Minute)
+	st.mu.Unlock()
+	st.checkAutoLockDue()
+	if !st.Connected() {
+		t.Fatal("multipart 上传落盘期间自动锁必须豁免")
+	}
+	st.EndUploadActivity()
+}

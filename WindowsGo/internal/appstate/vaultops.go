@@ -36,9 +36,13 @@ func (s *State) RenameCurrentVault(ctx context.Context, newName string) error {
 		return err
 	}
 
-	// 换入新 meta（vault_name / HasRecovery 等字段变化），最近记录同步新名
+	// 换入新 meta 前先核验当前仍处于同一连接，避免慢操作期间锁库/切库后篡改旧连接或污染最近记录
 	s.mu.Lock()
-	conn.meta = meta
+	if s.conn != conn {
+		s.mu.Unlock()
+		return ErrLocked
+	}
+	conn.setMeta(meta)
 	s.mu.Unlock()
 	s.rememberCurrentVault(conn, s.webdavUserOf(conn.backend))
 	return nil
@@ -74,9 +78,13 @@ func (s *State) RegenerateRecoveryCode(ctx context.Context, masterPassword strin
 		return "", err // 主密码不符 → ErrBadPassword，绑定层映射文案
 	}
 
-	// 标记密库已带恢复码（信息页徽标随状态帧刷新）
+	// 标记密库已带恢复码前核验连接未被锁库/切换，防止数据竞争与回写旧连接
 	s.mu.Lock()
-	conn.meta = meta
+	if s.conn != conn {
+		s.mu.Unlock()
+		return "", ErrLocked
+	}
+	conn.setMeta(meta)
 	s.mu.Unlock()
 	return vault.FormatRecoveryCode(code), nil
 }

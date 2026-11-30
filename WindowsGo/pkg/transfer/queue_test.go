@@ -638,3 +638,47 @@ func TestDeleteTaskUsesItemProgressNotBytes(t *testing.T) {
 		t.Errorf("重试应复位条目计数，实得 %d/%d", r.DoneItems, r.TotalItems)
 	}
 }
+
+// TestClearUnbindsAndEnqueueForGenRejectsStale 回归防线：
+// Clear 必须解绑 Session/Backend/KDFSalt/runner，且过期的 EnqueueForGen 绝不能入队或执行。
+func TestClearUnbindsAndEnqueueForGenRejectsStale(t *testing.T) {
+	b, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := bindQueue(t, b)
+	var ran atomic.Int32
+	q.SetRunner(func(ctx context.Context, task *Task, report func(float64)) error {
+		ran.Add(1)
+		return nil
+	})
+	oldGen := q.Gen()
+
+	// 模拟锁库清场
+	q.Clear()
+
+	q.mu.Lock()
+	if q.Session != nil || q.Backend != nil || q.KDFSalt != nil || q.runner != nil {
+		q.mu.Unlock()
+		t.Fatal("Clear 后必须清空 Session/Backend/KDFSalt/runner，禁止残留绑定")
+	}
+	q.mu.Unlock()
+
+	// 锁库后带旧 gen 尝试入队必须失败
+	if q.EnqueueForGen(oldGen, []*Task{NewTask("", "x.cpenc", DirDelete)}) {
+		t.Fatal("Clear 后使用旧代际 EnqueueForGen 应返回 false")
+	}
+	// 即便重新 Bind 新库，带旧 gen 入队仍必须被拒绝
+	q.Bind(newSession(t), b, nil)
+	q.SetRunner(func(ctx context.Context, task *Task, report func(float64)) error {
+		ran.Add(1)
+		return nil
+	})
+	if q.EnqueueForGen(oldGen, []*Task{NewTask("", "x.cpenc", DirDelete)}) {
+		t.Fatal("重连新库后使用旧代际 EnqueueForGen 应返回 false")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if ran.Load() != 0 {
+		t.Fatalf("过期代际任务不应被执行，实得执行 %d 次", ran.Load())
+	}
+}

@@ -133,7 +133,8 @@ func (s *State) ListDir(ctx context.Context, remote string) ([]FileEntry, error)
 // decryptName 解密单段名称（文件名加密开启时）；失败回退原名。
 // 对照 dir_tree_model.display_name 的容错语义。
 func (s *State) decryptName(conn *connState, enc string) string {
-	if !conn.meta.FilenameEnc {
+	meta := conn.getMeta()
+	if meta == nil || !meta.FilenameEnc {
 		return enc
 	}
 	key, err := s.deriveKey(conn)
@@ -149,7 +150,7 @@ func (s *State) decryptName(conn *connState, enc string) string {
 
 // deriveKey 取文件名加解密密钥（命中 Session 密钥缓存）。
 func (s *State) deriveKey(conn *connState) ([protocol.KeyLen]byte, error) {
-	return conn.sess.DeriveKey(conn.meta.Salt)
+	return conn.sess.DeriveKey(conn.getMeta().Salt)
 }
 
 // encryptName 加密单段名称（文件名加密开启时），并视 isFile 追加扩展名。
@@ -164,7 +165,7 @@ func (s *State) deriveKey(conn *connState) ([protocol.KeyLen]byte, error) {
 // 且文件本来只在一个地方加密一次，不需要确定性。
 func (s *State) encryptName(conn *connState, plain string, isFile bool) (string, error) {
 	name := plain
-	if conn.meta.FilenameEnc {
+	if meta := conn.getMeta(); meta != nil && meta.FilenameEnc {
 		key, err := s.deriveKey(conn)
 		if err != nil {
 			return "", err

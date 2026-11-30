@@ -115,7 +115,7 @@ func (s *State) uploadFileVia(ctx context.Context, conn *connState, local, remot
 	enc := &pipeline.Encryptor{
 		Sess:    conn.sess,
 		Workers: opts.MaxWorkers,
-		Salt:    conn.meta.Salt, // 复用密库元信息盐，命中密钥缓存
+		Salt:    conn.getMeta().Salt, // 复用密库元信息盐，命中密钥缓存
 	}
 	if _, err := enc.EncryptFile(ctx, local, tmp, nil); err != nil {
 		tmp.Close()
@@ -163,19 +163,18 @@ func (s *State) prepareOverwrite(ctx context.Context, conn *connState, _ string,
 	return nil
 }
 
-// enqueueTasks 任务入队并落续传记录。入队前二次校验连接未变
-// （UploadPaths 展开期间用户可能已锁库/切库，防止旧库任务挂到新连接上）。
+// enqueueTasks 任务入队并落续传记录。持 s.mu.RLock 校验连接未变且在同锁内走队列代际
+// 原子入队（统一锁序 State.mu → Queue.mu），彻底消除锁库/切库与入队之间的 TOCTOU 竞态。
 func (s *State) enqueueTasks(conn *connState, tasks []*transfer.Task) error {
 	if len(tasks) == 0 {
 		return nil
 	}
 	s.mu.RLock()
-	same := s.conn == conn
+	ok := s.conn == conn && s.cfg.Queue.EnqueueForGen(conn.queueGen, tasks)
 	s.mu.RUnlock()
-	if !same {
+	if !ok {
 		return ErrLocked
 	}
-	s.cfg.Queue.Enqueue(tasks)
 	s.persistPending()
 	s.refreshResumeCount()
 	return nil
