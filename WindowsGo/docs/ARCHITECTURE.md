@@ -65,14 +65,15 @@ WindowsGo/
 │   │                           / instance(命名互斥体单实例锁) —— 唯一 syscall 出口
 │   └── loggingx/               slog + 脱敏 handler + 2MB×3 轮转
 ├── interop/                    冻结黄金向量夹具（testdata/ 入库，参考实现移除前生成，不可再生）
-└── docs/                       本文件 + manual_smoke.md
+└── docs/                       ARCHITECTURE.md / api.md / manual_smoke.md / self_test_guide.md / baidu_guide.md / ui_polish_v1.md
 ```
 
 ### 分层依赖规则（违反即视为设计缺陷）
 
 | 层 | 允许依赖 | 禁止依赖 |
 |---|---|---|
-| `pkg/protocol`、`pkg/cryptox` | 仅标准库 | 项目内任何其它包 |
+| `pkg/protocol` | 仅标准库 | 项目内任何其它包 |
+| `pkg/cryptox` | 标准库、`pkg/protocol` | 项目内其它包 |
 | `pkg/*`（其余） | 标准库、`pkg/protocol`、`pkg/cryptox`、第三方库 | `internal/*` |
 | `internal/platform/win` | 标准库、`x/sys/windows` | `pkg/*`、`internal/*` |
 | `internal/appstate` | `pkg/*`、`internal/*` | `internal/bind` |
@@ -278,7 +279,7 @@ Web 模式意味着「凡是能连上这个端口的人，都能操作这个密�
 | 回环免令牌 | 来源 `127.0.0.1`/`::1` 直接放行 → 本机浏览器、托盘「打开界面」、单实例探测全零改动 |
 | 非回环必须带令牌 | 覆盖静态资源、`/api/*`、SSE、媒体 `/s/ /t/ /d/` 全路径 |
 | fail-closed | 令牌为空时非回环一律拒绝。即使外部把监听地址误配成 `0.0.0.0`，也不会出现无鉴权对外服务 |
-| 本机专属端点 | `/api/app/quit` 与本机目录浏览端点 `/api/fs/drives|dirs|mkdir` 仅回环可用，远端即使令牌正确也 403（拒绝响应对 `/api/` 路径回 `{code,message}` JSON，否则界面只能显示「HTTP 403」） |
+| 本机专属端点 | 共 22 条（`/api/app/quit`、本机目录与直读上传/导出、缓存/同步/自动锁配置、百度凭证授权、局域网与网络管理写操作，完整清单见 `docs/api.md §8.1`）仅受信任回环可用，远端即使令牌正确也 403（拒绝响应对 `/api/` 路径回 `{code,message}` JSON，否则界面只能显示「HTTP 403」） |
 | 令牌呈现 | 首次 `?token=xxx` → 种 `HttpOnly; SameSite=Lax` Cookie → 302 跳到去令牌的干净 URL；同时接受 `Authorization: Bearer` |
 | 常量时间比较 | 两侧先取 SHA-256 再 `subtle.ConstantTimeCompare`，避免长度差泄露令牌长度 |
 | 失败节流 | 同 IP 连续失败 6 次进入 30 秒封禁窗口；回环永不受影响（否则用户会把自己锁在界面外） |

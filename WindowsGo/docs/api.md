@@ -700,16 +700,16 @@ interface StateFrame {
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| localUrl | string | 本机回环地址（`http://127.0.0.1:<localPort>`） |
-| localPort | number | 本机主回环监听端口 |
+| localUrl | string | 本机回环地址（`http://127.0.0.1:<localPort>`；远端来源强制返回空串） |
+| localPort | number | 本机主回环监听端口（远端来源强制返回 `0`） |
 | token | string | 全局访问令牌（远端来源强制返回空串） |
-| activeCount | number | 当前正在监听的非回环地址数 |
+| activeCount | number | 当前正在监听的非回环地址数（旧版 `0.0.0.0` 模式同样计入在线网卡 IP 数） |
 | legacyLan | bool | 是否处于旧版全局 `0.0.0.0` 兼容模式 |
-| allowedHosts | string[] | `config.json` 中额外放行的反代/穿透 Host 列表 |
+| allowedHosts | string[] | `config.json` 中额外放行的反代/穿透 Host 列表（远端来源强制返回 `[]`） |
 | isLocal | bool | 本次请求是否来自受信任本机回环 |
-| interfaces | NicState[] | 全部非回环网卡与离线规则列表（VPN/组网优先排序） |
+| interfaces | NicState[] | 本机来源返回全部非回环网卡与离线规则（VPN/组网优先排序）；远端来源仅返回当前正在监听的网卡且清空内部错误细节与带令牌链接 |
 
-`web.NicState`：`{iface, kind ("vpn"|"lan"|"virtual"), online, ips: string[], enabled, port, activePort, listening, error, urls: string[], baseUrls: string[]}`（远端来源 `urls` 为 `[]`，仅保留无令牌 `baseUrls`）。
+`web.NicState`：`{iface, kind ("vpn"|"lan"|"virtual"), online, ips: string[], enabled, port, activePort, listening, error, urls: string[], baseUrls: string[]}`（远端来源仅保留 `listening=true` 的项，`urls` 为 `[]`、`error` 为空，仅保留无令牌 `baseUrls`）。
 
 `bind.NicRule`：`{iface: string, enabled: bool, port: number}`（`port=0` 跟随 `localPort`）。
 
@@ -816,12 +816,12 @@ interface StateFrame {
 
 ### 7.5 令牌生命周期
 
-- 注册：媒体/缩略图/下载 URL 签发时注册 entry（同 kind+同远端路径幂等，重复注册返回既有令牌）。
-- 吊销：`POST /api/preview/revoke {token}`（前端从 URL 路径第 2 段取 token）；播放器关闭/离开预览页调用。
-- 锁库：注册表整体 RevokeAll（派生密钥一并清零）。
-- **v1.02 写路径自动吊销**（`RevokeRemote` → `RevokePath`）：上传/重命名/删除完成后，后端吊销该远端路径上的全部注册（三种 Kind 一并扫）——幂等注册冻结了注册时刻的文件头/密钥/大小，覆盖后旧 Entry 会解出乱码，必须让下次预览重新注册。
-- 注册表容量上限 4096；触及上限返回 `too-many-tokens`（调用方忘记回收所致）。
-- 幂等前提是「注册后文件内容不变」——远端文件被覆盖后需先 Revoke 旧令牌再注册。
+- 注册：媒体/缩略图/下载 URL 签发时注册 entry（同 kind+同远端路径幂等，重复注册返回既有令牌并递增服务端引用计数 `refs`）。
+- 吊销：`POST /api/preview/revoke {token}`（前端从 URL 路径第 2 段取 token）；播放器关闭/离开预览页调用。服务端递减 `refs`，仅在引用计数归零时真正移除条目并清零密钥，防止多标签页或多设备共用同一媒体时提前失效。
+- 锁库：注册表整体 `RevokeAll`（忽略引用计数强制清空，派生密钥一并清零）。
+- **v1.02 写路径自动吊销**（`RevokeRemote` → `RevokePath`/`RevokePrefix`）：上传/重命名/删除完成后，后端强制吊销该远端路径（及目录前缀）上的全部注册（三种 Kind 一并扫，忽略引用计数）——幂等注册冻结了注册时刻的文件头/密钥/大小，覆盖后旧 Entry 会解出乱码，必须让下次预览重新注册。
+- 注册表容量上限 4096；触及上限时自动按最久未使用（LRU，`evictOldestLocked`）淘汰最老条目并清零其密钥，避免历史令牌泄漏导致新媒体无法注册。
+- 幂等前提是「注册后文件内容不变」——远端文件被覆盖后需强制吊销旧令牌再注册。
 
 ---
 
@@ -877,12 +877,12 @@ src/
 |- App.vue                根组件：start()/stop() 事件订阅、NavRail、全局 FolderPicker/恢复码模态
 |- types/appstate.ts      与 Go 镜像的 TS 模型（字段改动须两侧同步）
 |- lib/
-|  |- api.ts              ★唯一 API 封装层（8 个域 + ApiCode + unwrap）
+|  |- api.ts              ★唯一 API 封装层（9 个域 + ApiCode + unwrap）
 |  |- events.ts           事件名常量 + StateFrame 载荷类型
-|  |- store.ts            ★唯一响应式全局状态 + 全部动作封装（901 行）
+|  |- store.ts            ★唯一响应式全局状态 + 全部动作封装
 |  |- upload.ts           拖放/文件选择 → {File, rel} 列表
 |  |- theme.ts / toast.ts / modalStack.ts / format.ts / media.ts / docBlob.ts / videoCover.ts / icons.ts
-|- views/                 FilesView / TransfersView / VaultsView / SettingsView / PreviewPanel / GridCard
+|- views/                 FilesView / TransfersView / VaultsView / NetworkView / SettingsView / PreviewPanel / GridCard / wizard/InitWizard
 |- components/            fluent/*（仿 Fluent 控件）、layout/*（FolderPicker/MediaPlayer/ModalShell/...）、DirTree.vue
 |- styles/                theme.css(token) → base.css → components.css → layout.css
 ```
@@ -931,6 +931,7 @@ src/
 | FilesView（文件页） | listDir / enterDir / crumbTo / goUp / uploadFiles（拖放）/ pickUploadFiles / pickUploadFolder（按钮·直读）/ requestUploadByPaths / downloadSel / exportSel / newFolder / renameSel / deleteSel / mediaUrl / thumbUrl / revoke | files/* + transfer/upload + transfer/scanpaths|uploadpaths + transfer/downloadurl + preview/* |
 | GridCard / PreviewPanel | mediaUrl / revoke / thumbUrl / videoCover | preview/* + /s/ /t/ |
 | TransfersView（传输页） | Transfer.Tasks / Retry / CancelAll / ClearFinished + 帧 tasks（**含删除任务**，按 doneItems/totalItems 渲染） | transfer/tasks + retry/cancelall/clearfinished |
+| NetworkView（网络管理页） | Network.Status / Refresh / Apply / RemoveRule / RotateToken | net/* |
 | SettingsView（设置页） | Settings.Get / Set* / CacheInfo / PurgeCache / SyncNow / pickLocalDir / Lan.Status / SetEnabled / RotateToken | settings/* + lan/* |
 | App.vue / NavRail | start / stop / quitApp / clearRecovery / pickLocalDir | app/quit + /api/events |
 
