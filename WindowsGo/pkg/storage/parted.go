@@ -246,6 +246,21 @@ func (p *Parted) DownloadRangeInto(ctx context.Context, path string, start, end 
 		return 0, nil // 越界读 → 0 字节，与后端语义一致
 	}
 	dir, _ := splitParent(strings.Trim(path, "/"))
+	total, rerr := p.readPartsInto(ctx, dir, lay, start, end, dst)
+	if rerr != nil && errors.Is(rerr, ErrNotFound) {
+		// 缓存分卷表可能因外部重传失效：清缓存重查后重试一次（与 readLogical 对齐）
+		p.forget(path)
+		if lay2, err2 := p.resolve(ctx, path); err2 == nil && lay2.parted {
+			if start >= lay2.size {
+				return 0, nil
+			}
+			total, rerr = p.readPartsInto(ctx, dir, lay2, start, end, dst)
+		}
+	}
+	return total, rerr
+}
+
+func (p *Parted) readPartsInto(ctx context.Context, dir string, lay *remoteLayout, start, end int64, dst []byte) (int, error) {
 	total := 0
 	for _, part := range lay.parts {
 		if part.start > end {
@@ -448,11 +463,22 @@ func (p *Parted) cached(path string) (*remoteLayout, bool) {
 	return lay, true
 }
 
-// forget 让某路径的布局缓存立即失效（写路径调用）。
+// forget 让某路径及其全部子路径的布局缓存立即失效（文件/目录写路径共用）。
 func (p *Parted) forget(path string) {
 	path = strings.Trim(path, "/")
 	p.mu.Lock()
+	if path == "" {
+		clear(p.cache)
+		p.mu.Unlock()
+		return
+	}
 	delete(p.cache, path)
+	sub := path + "/"
+	for k := range p.cache {
+		if strings.HasPrefix(k, sub) {
+			delete(p.cache, k)
+		}
+	}
 	p.mu.Unlock()
 }
 

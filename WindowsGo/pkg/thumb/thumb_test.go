@@ -388,3 +388,22 @@ func TestCacheRemovePrefixEvictsNegativeCache(t *testing.T) {
 		t.Fatal("RemovePrefix(album) 不应误删其它目录的负缓存")
 	}
 }
+
+// TestCachePutIfGenSkipsAfterClear 验证单飞期间发生 Clear/Remove 后，过期拉取结果绝不回写缓存。
+func TestCachePutIfGenSkipsAfterClear(t *testing.T) {
+	sess := newSession(t)
+	c := NewCache(sess, t.TempDir())
+	defer c.Close()
+
+	c.mu.Lock()
+	gen := c.clearGen
+	c.mu.Unlock()
+
+	// 模拟在途拉图期间触发了 Clear
+	c.Clear()
+	c.putIfGen("album/pic.cpenc", []byte("stale-jpg"), gen)
+
+	if got := c.Get("album/pic.cpenc"); got != nil {
+		t.Fatalf("Clear 后的过期 putIfGen 不应回写旧缩略图，实得 %d 字节", len(got))
+	}
+}

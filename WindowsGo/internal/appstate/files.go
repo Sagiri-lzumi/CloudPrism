@@ -187,6 +187,20 @@ func (s *State) encryptName(conn *connState, plain string, isFile bool) (string,
 	return name, nil
 }
 
+// hasIllegalNameChar 判断单段文件夹/文件名是否含路径分隔符、冒号或控制字符
+// （与 cleanSubPath 保持一致，防止明文库建出后被 cleanSubPath 永久锁死）。
+func hasIllegalNameChar(name string) bool {
+	if strings.ContainsAny(name, "/\\:") {
+		return true
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // NewFolder 在父目录下创建文件夹（显示名 → 加密后端名）。
 func (s *State) NewFolder(ctx context.Context, parentRemote, displayName string) error {
 	conn, err := s.requireConn()
@@ -199,10 +213,10 @@ func (s *State) NewFolder(ctx context.Context, parentRemote, displayName string)
 	}
 	displayName = trimSpace(displayName)
 	if displayName == "" || displayName == "." || displayName == ".." ||
-		strings.ContainsAny(displayName, "/\\") ||
+		hasIllegalNameChar(displayName) ||
 		strings.EqualFold(displayName, protocol.VaultMarkerName) ||
 		strings.EqualFold(displayName, protocol.SyncIndexName) {
-		return errors.New("文件夹名非法或包含路径分隔符")
+		return errors.New("文件夹名非法或包含禁止字符")
 	}
 	enc, err := s.encryptName(conn, displayName, false)
 	if err != nil {
@@ -232,10 +246,10 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	}
 	newDisplay = trimSpace(newDisplay)
 	if newDisplay == "" || newDisplay == "." || newDisplay == ".." ||
-		strings.ContainsAny(newDisplay, "/\\") ||
+		hasIllegalNameChar(newDisplay) ||
 		strings.EqualFold(newDisplay, protocol.VaultMarkerName) ||
 		strings.EqualFold(newDisplay, protocol.SyncIndexName) {
-		return errors.New("名称非法或包含路径分隔符")
+		return errors.New("名称非法或包含禁止字符")
 	}
 	isFile := strings.HasSuffix(cleanRemote, protocol.FileExtension)
 	enc, err := s.encryptName(conn, newDisplay, isFile)
@@ -538,7 +552,7 @@ func (s *State) DownloadURL(ctx context.Context, remote, displayName string) (st
 // 播放器关闭时调用，释放注册表容量与派生密钥。
 func (s *State) RevokeMedia(token string) {
 	conn, err := s.requireConn()
-	if err != nil {
+	if err != nil || conn.proxy == nil {
 		return
 	}
 	conn.proxy.Revoke(token)

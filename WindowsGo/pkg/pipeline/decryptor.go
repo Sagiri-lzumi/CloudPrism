@@ -55,6 +55,9 @@ func (d *Decryptor) DecryptRangeToBytes(ctx context.Context, remote string, star
 	if d.Sess == nil || d.Backend == nil {
 		return nil, ErrNoSession
 	}
+	if start < 0 {
+		return nil, errors.New("pipeline: 起始偏移不能为负")
+	}
 	header, err := d.fetchHeader(ctx, remote)
 	if err != nil {
 		return nil, err

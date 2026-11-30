@@ -447,7 +447,11 @@ func (m *Manager) OpenWithRecovery(ctx context.Context, recoveryCode, vaultPath 
 	report(onProgress, "正在载入密库文件…")
 	data, err := m.downloadMarker(ctx, vaultPath)
 	if err != nil {
-		return nil, "", ErrBadRecovery // 无密库也归「不存在带恢复码的密库」
+		// 仅无密库归 ErrBadRecovery；网络故障/超时/5xx 如实透传，避免误记为恢复码错触发爆破退避
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, "", ErrBadRecovery
+		}
+		return nil, "", err
 	}
 
 	_, tail := cryptox.SplitRecoveryTail(data)

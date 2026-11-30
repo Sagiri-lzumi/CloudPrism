@@ -153,7 +153,13 @@ func (e *SyncEngine) RemotePath(relPath string) (string, error) {
 	}
 	enc := make([]string, 0, len(parts))
 	for i, s := range parts {
-		name, err := e.encName(s, i == len(parts)-1)
+		isLeaf := i == len(parts)-1
+		// 明文密库下拦截与系统元数据同名的目录段（大小写不敏感），防止产生界面不可见且不可删的幽灵目录
+		if !isLeaf && !e.filenameEnc &&
+			(strings.EqualFold(s, protocol.VaultMarkerName) || strings.EqualFold(s, protocol.SyncIndexName)) {
+			return "", fmt.Errorf("vault: 目录名命中系统保留名称，已拒绝同步：%s", s)
+		}
+		name, err := e.encName(s, isLeaf)
 		if err != nil {
 			return "", err
 		}
@@ -226,8 +232,8 @@ func (e *SyncEngine) decryptWholeFile(ctx context.Context, remotePath string) ([
 		return nil, err
 	}
 	offset := int64(header.HeaderLength)
-	if size <= offset {
-		return nil, errors.New("vault: 密文长度小于文件头")
+	if size <= offset || int64(len(ct)) <= offset || int64(len(ct)) < size {
+		return nil, errors.New("vault: 远端密文长度不足或小于文件头")
 	}
 	key, err := e.sess.DeriveKey(header.Salt)
 	if err != nil {
@@ -237,7 +243,7 @@ func (e *SyncEngine) decryptWholeFile(ctx context.Context, remotePath string) ([
 	if err != nil {
 		return nil, err
 	}
-	plain := make([]byte, size-offset)
+	plain := make([]byte, int64(len(ct))-offset)
 	ctr.XORAt(plain, ct[offset:], 0)
 	return plain, nil
 }

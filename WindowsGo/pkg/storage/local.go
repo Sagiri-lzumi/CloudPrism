@@ -484,6 +484,8 @@ func (b *Local) UploadRange(
 			return fmt.Errorf("%w: 读取本地源文件 %s 失败: %v", ErrBackend, local, rerr)
 		}
 	}
+	// 断点续传命中已完整写入（wrote == length 直接跳过循环）时也保证回调终态进度 1.0
+	emit(1.0)
 	return nil
 }
 

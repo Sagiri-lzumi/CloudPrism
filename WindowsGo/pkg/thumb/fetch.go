@@ -63,22 +63,22 @@ func Fetch(ctx context.Context, sess *session.Session, backend storage.Backend,
 		if negErr, failed := cache.isFailed(remotePath); failed {
 			return nil, negErr
 		}
-		return cache.doSingleFlight(ctx, remotePath, func() ([]byte, error) {
+		return cache.doSingleFlight(ctx, remotePath, func(gen uint64) ([]byte, error) {
 			if hit := cache.Get(remotePath); hit != nil {
 				return hit, nil
 			}
 			if negErr, failed := cache.isFailed(remotePath); failed {
 				return nil, negErr
 			}
-			return fetchUncached(ctx, sess, backend, remotePath, cache)
+			return fetchUncached(ctx, sess, backend, remotePath, cache, gen)
 		})
 	}
-	return fetchUncached(ctx, sess, backend, remotePath, nil)
+	return fetchUncached(ctx, sess, backend, remotePath, nil, 0)
 }
 
 // fetchUncached 执行无缓存命中时的单次拉取、解析头、原地解密与缩放编码。
 func fetchUncached(ctx context.Context, sess *session.Session, backend storage.Backend,
-	remotePath string, cache *Cache) ([]byte, error) {
+	remotePath string, cache *Cache, gen uint64) ([]byte, error) {
 	if sess == nil || backend == nil {
 		return nil, errors.New("缩略图源会话或后端未就绪")
 	}
@@ -103,14 +103,14 @@ func fetchUncached(ctx context.Context, sess *session.Session, backend storage.B
 	if plainTotal < 0 {
 		err = fmt.Errorf("缩略图源容器损坏（大小 %d < 头）", size)
 		if cache != nil {
-			cache.markFailed(remotePath, err)
+			cache.markFailedIfGen(remotePath, err, gen)
 		}
 		return nil, err
 	}
 	if plainTotal == 0 {
 		err = errors.New("缩略图源为空")
 		if cache != nil {
-			cache.markFailed(remotePath, err)
+			cache.markFailedIfGen(remotePath, err, gen)
 		}
 		return nil, err
 	}
@@ -130,7 +130,7 @@ func fetchUncached(ctx context.Context, sess *session.Session, backend storage.B
 	if err != nil {
 		err = fmt.Errorf("缩略图源容器头无效: %w", err)
 		if cache != nil {
-			cache.markFailed(remotePath, err)
+			cache.markFailedIfGen(remotePath, err, gen)
 		}
 		return nil, err
 	}
@@ -138,7 +138,7 @@ func fetchUncached(ctx context.Context, sess *session.Session, backend storage.B
 	if hl >= int64(len(raw)) {
 		err = errors.New("缩略图源为空")
 		if cache != nil {
-			cache.markFailed(remotePath, err)
+			cache.markFailedIfGen(remotePath, err, gen)
 		}
 		return nil, err
 	}
@@ -163,12 +163,12 @@ func fetchUncached(ctx context.Context, sess *session.Session, backend storage.B
 	if err != nil {
 		err = fmt.Errorf("缩略图生成失败（数据不足或格式不支持）: %w", err)
 		if cache != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, storage.ErrBackend) {
-			cache.markFailed(remotePath, err)
+			cache.markFailedIfGen(remotePath, err, gen)
 		}
 		return nil, err
 	}
 	if cache != nil {
-		cache.Put(remotePath, thumb)
+		cache.putIfGen(remotePath, thumb, gen)
 	}
 	return thumb, nil
 }

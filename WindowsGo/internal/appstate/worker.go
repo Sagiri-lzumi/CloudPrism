@@ -10,6 +10,7 @@ import (
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/paths"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/pipeline"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/protocol"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/storage"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/transfer"
 )
@@ -230,6 +231,11 @@ func (s *State) UploadPaths(ctx context.Context, localPaths []string, remoteDir 
 			return enc, nil
 		}
 		parentRel, name := splitRelTail(rel)
+		// 明文库下拦截与系统元数据同名的目录（大小写不敏感），防止产生界面不可见、不可删除的幽灵目录
+		if meta := conn.getMeta(); (meta == nil || !meta.FilenameEnc) &&
+			(strings.EqualFold(name, protocol.VaultMarkerName) || strings.EqualFold(name, protocol.SyncIndexName)) {
+			return "", fmt.Errorf("目录名命中系统保留名称: %s", name)
+		}
 		parentEnc, err := resolveDir(parentRel)
 		if err != nil {
 			return "", err

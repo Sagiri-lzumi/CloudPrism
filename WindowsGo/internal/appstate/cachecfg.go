@@ -132,6 +132,8 @@ func (s *State) CacheInfo() CacheInfo {
 	}
 	if conn, err := s.requireConn(); err == nil && conn.mediaCache != nil {
 		info.Enabled = true
+		// 展示当前连接实际生效的缓存根目录，避免设置页改路径未重连时出现「新目录 + 旧统计」混用
+		info.Dir = conn.mediaCache.RootDir()
 		info.Scope = conn.mediaCache.ScopeDir()
 		info.Bytes, info.Entries = conn.mediaCache.Stats()
 		info.ChunkMB = int(conn.mediaCache.ChunkSize() >> 20)
@@ -209,14 +211,17 @@ func invalidateCachesDir(conn *connState, prefixes ...string) {
 // 作用域目录——标记校验确保只删本程序创建的缓存目录，绝不碰用户数据。
 func (s *State) PurgeCache() error {
 	conn, err := s.requireConn()
-	if err == nil && conn.mediaCache != nil {
-		if err := conn.mediaCache.Purge(); err != nil {
-			return err
+	if err == nil {
+		if conn.mediaCache != nil {
+			if perr := conn.mediaCache.Purge(); perr != nil {
+				return perr
+			}
 		}
+		// 无论 mediaCache 是否启用，均同步清空当前密库专属的内存 LRU 与磁盘缩略图目录，
+		// 不跨目录误删新配置路径下其他密库的 thumbs/。
 		if conn.cache != nil {
-			conn.cache.Clear() // 同步清空内存 LRU 与当前密库磁盘缩略图
+			conn.cache.Clear()
 		}
-		_ = os.RemoveAll(s.thumbCacheDir())
 		return nil
 	}
 	root, ok := s.resolveCacheRoot()

@@ -675,13 +675,20 @@ func (s *Store) removeLocked(e *entry) {
 	}
 	if e.meta.Chunked {
 		_ = os.RemoveAll(filepath.Join(s.dir, e.dirName))
-	}
-	for _, c := range e.meta.Chunks {
-		_ = os.Remove(filepath.Join(s.dir, c.File))
-		_ = os.Remove(filepath.Join(s.dir, c.File+partSuffix))
+	} else {
+		// 仅未分块条目直接落在 s.dir 下；分块条目的分块位于 e.dirName 子目录，绝不可按 c.File 误删根目录同名文件
+		for _, c := range e.meta.Chunks {
+			_ = os.Remove(filepath.Join(s.dir, c.File))
+			_ = os.Remove(filepath.Join(s.dir, c.File+partSuffix))
+		}
 	}
 	_ = os.Remove(s.metaPath(e.remote))
 	delete(s.entries, e.remote)
+}
+
+// RootDir 返回当前分块缓存实际生效的缓存根目录（<root>/media 的上级目录）。
+func (s *Store) RootDir() string {
+	return filepath.Dir(s.root)
 }
 
 // Invalidate 丢弃某个远端路径的全部分块缓存（幂等；路径未缓存时无操作）。

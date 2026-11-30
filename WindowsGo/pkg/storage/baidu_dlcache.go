@@ -306,15 +306,31 @@ func (c *baiduEntryCache) seedDir(dirAbs string, entries []baiduEntry) {
 	}
 }
 
-// remove 使路径缓存失效（改名/删除/上传后调用）。进行中的两类回源航班
-// （e:/d:）也被摘除：它们完成时 store 发现 calls 中已无本航班登记，
-// 不会回填旧内容。
+// remove 使路径及其全部子路径缓存失效（文件/目录改名、删除、上传共用）。
+// 进行中的两类回源航班（e:/d:）也一并摘除，防止完成后回填陈旧目录项或 dlink。
 func (c *baiduEntryCache) remove(path string) {
 	key := baiduAbs(path)
 	c.mu.Lock()
+	if key == "/" {
+		clear(c.items)
+		clear(c.calls)
+		c.mu.Unlock()
+		return
+	}
+	sub := key + "/"
 	delete(c.items, key)
+	for k := range c.items {
+		if strings.HasPrefix(k, sub) {
+			delete(c.items, k)
+		}
+	}
 	delete(c.calls, "e:"+key)
 	delete(c.calls, "d:"+key)
+	for ck := range c.calls {
+		if strings.HasPrefix(ck, "e:"+sub) || strings.HasPrefix(ck, "d:"+sub) {
+			delete(c.calls, ck)
+		}
+	}
 	c.mu.Unlock()
 }
 

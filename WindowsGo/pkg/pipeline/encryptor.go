@@ -155,6 +155,9 @@ func encryptParallel(ctx context.Context, srcPath string, dst io.WriterAt, ctr *
 	if workers > len(shards) {
 		workers = len(shards)
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	sem := make(chan struct{}, workers)
 	var (
 		wg   sync.WaitGroup
@@ -162,15 +165,16 @@ func encryptParallel(ctx context.Context, srcPath string, dst io.WriterAt, ctr *
 		errs = make(chan error, len(shards)) // 每片至多一个错误
 	)
 	for i := range shards {
-		if err := ctx.Err(); err != nil {
-			break // 已取消：不启动新片，等待在途片结束后返回
+		if err := runCtx.Err(); err != nil {
+			break // 已取消或已有分片报错：不启动新片，等待在途片结束后返回
 		}
 		sem <- struct{}{}
 		wg.Add(1)
 		go func(s Shard) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := encryptOneShard(ctx, src, dst, ctr, hl, s, size, &done, report); err != nil {
+			if err := encryptOneShard(runCtx, src, dst, ctr, hl, s, size, &done, report); err != nil {
+				cancel() // 首片失败立即取消其余并行分片，避免无效磁盘 I/O 与加密消耗
 				errs <- err
 			}
 		}(shards[i])
@@ -180,7 +184,7 @@ func encryptParallel(ctx context.Context, srcPath string, dst io.WriterAt, ctr *
 	for err := range errs {
 		return err // 首错即返；其余片错误一并丢弃（同因错误居多）
 	}
-	return ctx.Err()
+	return runCtx.Err()
 }
 
 // encryptOneShard 加密单个分片：读源 → 原地 XOR → 写目标偏移。

@@ -88,6 +88,9 @@ func TestCleanSubPathAndReservedVaultEntry(t *testing.T) {
 	if isReservedVaultEntry("normal.cpenc") {
 		t.Fatal("普通文件不应误判为系统元数据")
 	}
+	if !hasIllegalNameChar("bad:name") || !hasIllegalNameChar("bad\x01name") || hasIllegalNameChar("合法名称-2026.txt") {
+		t.Fatal("hasIllegalNameChar 应拦截冒号与控制字符并放行合法名称")
+	}
 }
 
 // TestTransferActiveClearsOnFailedTask 验证失败任务不会让 Snapshot().TransferActive 永久卡死。

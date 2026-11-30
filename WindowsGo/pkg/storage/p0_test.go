@@ -105,3 +105,76 @@ func TestP0OverwriteSmallLocal(t *testing.T) {
 		t.Fatal("不应残留 .cpnew 临时文件")
 	}
 }
+
+// failRenameBackend 用于复现 OverwriteSmall 回退分支：首次与第二次 Rename 均失败，
+// 验证旧目标被删后绝不会误删唯一完好的 .cpnew 临时副本。
+type failRenameBackend struct {
+	*Local
+	renameErr error
+}
+
+func (f *failRenameBackend) Rename(ctx context.Context, old, new string) error {
+	return f.renameErr
+}
+
+// TestOverwriteSmallPreservesTmpOnSecondRenameFail 验证删旧目标后第二次改名失败时保留 tmpRemote。
+func TestOverwriteSmallPreservesTmpOnSecondRenameFail(t *testing.T) {
+	loc, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "v1.bin")
+	_ = os.WriteFile(src, []byte("old-marker"), 0o600)
+	if err := OverwriteSmall(context.Background(), loc, src, ".cloudprism_vault"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(src, []byte("new-marker"), 0o600)
+	wantErr := errors.New("transient rename error")
+	fb := &failRenameBackend{Local: loc, renameErr: wantErr}
+	err = OverwriteSmall(context.Background(), fb, src, ".cloudprism_vault")
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("期望返回第二次改名错误 %v，实得 %v", wantErr, err)
+	}
+	ok, _ := loc.Exists(context.Background(), ".cloudprism_vault.cpnew")
+	if !ok {
+		t.Fatal("旧目标已删且二次改名失败时，必须保留 .cpnew 作为唯一完好副本")
+	}
+}
+
+// TestPartedForgetAndBaiduCachePrefixAndSignKey 验证目录前缀失效与百度 SignKey 保留。
+func TestPartedForgetAndBaiduCachePrefixAndSignKey(t *testing.T) {
+	loc, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewParted(loc, 4<<20)
+	p.mu.Lock()
+	p.cache["dir/a.cpenc"] = &remoteLayout{parted: true}
+	p.cache["other/b.cpenc"] = &remoteLayout{parted: true}
+	p.mu.Unlock()
+	p.forget("dir")
+	p.mu.Lock()
+	_, hitA := p.cache["dir/a.cpenc"]
+	_, hitB := p.cache["other/b.cpenc"]
+	p.mu.Unlock()
+	if hitA || !hitB {
+		t.Fatalf("Parted.forget(dir) 应清理子路径并保留其他目录: hitA=%v hitB=%v", hitA, hitB)
+	}
+
+	bc := newBaiduEntryCache()
+	bc.seedDir("/dir", []baiduEntry{{Name: "a.cpenc", Size: 10}})
+	bc.seedDir("/other", []baiduEntry{{Name: "b.cpenc", Size: 20}})
+	bc.remove("/dir")
+	bc.mu.Lock()
+	_, bHitA := bc.items["/dir/a.cpenc"]
+	_, bHitB := bc.items["/other/b.cpenc"]
+	bc.mu.Unlock()
+	if bHitA || !bHitB {
+		t.Fatalf("baiduEntryCache.remove(/dir) 应清理子路径并保留其他目录: hitA=%v hitB=%v", bHitA, bHitB)
+	}
+
+	bb := NewBaidu(BaiduCredData{AppKey: "k", SecretKey: "s", SignKey: "keep-sign-key", AccessToken: "t"}, nil)
+	if got := bb.Credentials().SignKey; got != "keep-sign-key" {
+		t.Fatalf("Baidu.Credentials() 必须保留 SignKey，实得 %q", got)
+	}
+}

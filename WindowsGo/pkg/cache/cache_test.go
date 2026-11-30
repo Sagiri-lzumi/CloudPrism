@@ -326,6 +326,42 @@ func TestRefuseForeignDirectory(t *testing.T) {
 	}
 }
 
+// TestChunkedRemoveDoesNotDeleteRootSibling 验证分块条目清理只删子目录，绝不误删根目录同名未分块文件。
+func TestChunkedRemoveDoesNotDeleteRootSibling(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(Options{Root: root, Scope: "s1", ChunkMB: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// 写入一个 >1MB 的分块条目（落在 s.dir/<entry>/ 下的 1 块文件）
+	chunkedData := make([]byte, 2<<20)
+	s.Put("movie.cpenc", "movie.mp4", 2<<20, 0, chunkedData[:1<<20])
+	// 取分块条目第一块文件名，在根目录 s.dir 下放置同名未分块哨兵文件
+	s.mu.Lock()
+	ent := s.entries["movie.cpenc"]
+	var firstChunkFile string
+	for _, cm := range ent.meta.Chunks {
+		firstChunkFile = cm.File
+		break
+	}
+	s.mu.Unlock()
+	rootSibling := filepath.Join(s.dir, firstChunkFile)
+	if err := os.WriteFile(rootSibling, []byte("keep-root-sibling"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s.Invalidate("movie.cpenc")
+
+	if _, err := os.Stat(rootSibling); err != nil {
+		t.Fatalf("分块条目失效绝不得误删缓存根目录下的同名文件 %s: %v", rootSibling, err)
+	}
+	if s.RootDir() != root {
+		t.Fatalf("RootDir() 期望 %q，实得 %q", root, s.RootDir())
+	}
+}
+
 // itoa 是 strconv.Itoa 的小名，避免测试文件引入额外依赖时的命名冲突。
 func itoa(n int) string {
 	if n < 10 {

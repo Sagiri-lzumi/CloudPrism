@@ -392,3 +392,16 @@ func TestRemotePathDirSegmentsAreStable(t *testing.T) {
 		t.Errorf("不同明文目录得到相同密文目录：%q", dirOf(a))
 	}
 }
+
+// TestSyncRemotePathRejectsReservedDirInPlainVault 验证明文库同步拒绝系统保留目录名。
+func TestSyncRemotePathRejectsReservedDirInPlainVault(t *testing.T) {
+	sess := session.New("sync-pw")
+	defer sess.Close()
+	eng := NewSyncEngine(sess, nil, "", false, []byte("fixed-salt-16B!"))
+	if _, err := eng.RemotePath(".CLOUDPRISM_VAULT/a.txt"); err == nil {
+		t.Fatal("明文库同步应拒绝系统保留目录名 .CLOUDPRISM_VAULT")
+	}
+	if _, err := eng.RemotePath("sub/.cloudprism_index/a.txt"); err == nil {
+		t.Fatal("明文库同步应拒绝系统保留目录名 .cloudprism_index")
+	}
+}

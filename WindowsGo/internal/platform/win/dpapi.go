@@ -27,8 +27,10 @@ func Protect(data []byte) ([]byte, error) {
 	}
 	// out 由系统分配，必须 LocalFree；先拷贝出明文副本再释放
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
+	plain := unsafe.Slice(out.Data, int(out.Size))
 	result := make([]byte, int(out.Size))
-	copy(result, unsafe.Slice(out.Data, int(out.Size)))
+	copy(result, plain)
+	clear(plain) // LocalFree 释放系统堆内存前原地擦除解密明文
 	return result, nil
 }
 
@@ -43,7 +45,9 @@ func Unprotect(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("DPAPI 解密失败: %w", err)
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
+	plain := unsafe.Slice(out.Data, int(out.Size))
 	result := make([]byte, int(out.Size))
-	copy(result, unsafe.Slice(out.Data, int(out.Size)))
+	copy(result, plain)
+	clear(plain) // LocalFree 释放系统堆内存前原地擦除解密明文
 	return result, nil
 }

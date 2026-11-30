@@ -484,3 +484,17 @@ func copyFile(src, dst string) error {
 	}
 	return os.WriteFile(dst, data, 0o644)
 }
+
+// TestDecryptRangeToBytesRejectsNegativeStart 验证负偏移不会触发切片越界 panic。
+func TestDecryptRangeToBytesRejectsNegativeStart(t *testing.T) {
+	b, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := session.New("pw")
+	defer sess.Close()
+	dec := &Decryptor{Sess: sess, Backend: b}
+	if _, err := dec.DecryptRangeToBytes(context.Background(), "any.cpenc", -1, 10); err == nil {
+		t.Fatal("负 start 必须返回错误而非 panic")
+	}
+}

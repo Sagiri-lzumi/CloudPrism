@@ -145,6 +145,9 @@ func OverwriteSmall(ctx context.Context, b Backend, local, remote string) error 
 			if derr := b.Delete(ctx, remote); derr == nil {
 				if rerr := b.Rename(ctx, tmpRemote, remote); rerr == nil {
 					return nil
+				} else {
+					// 旧 remote 已被删除：绝不可再删掉 tmpRemote，保留云端唯一完好新副本供恢复，并返回真实改名错误
+					return rerr
 				}
 			}
 		}

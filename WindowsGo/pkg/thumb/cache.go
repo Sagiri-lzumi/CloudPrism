@@ -59,6 +59,7 @@ type Cache struct {
 
 	mu       sync.Mutex
 	key      []byte // 惰性派生（PBKDF2 较重）
+	clearGen uint64 // 失效/清空代际：防单飞在途拉取在删图/清缓存后回写陈旧缩略图
 	mem      map[string][]byte
 	paths    map[string]string       // key -> remotePath（支持目录重命名/删除按前缀失效）
 	order    []string                // LRU 顺序（队尾最新）
@@ -113,6 +114,19 @@ func (c *Cache) Put(remotePath string, data []byte) {
 	c.writeDisk(key, data)
 }
 
+// putIfGen 仅当失效代际仍等于 gen 时写入两级缓存，防止删图/清缓存后在途单飞结果复活旧缩略图。
+func (c *Cache) putIfGen(remotePath string, data []byte, gen uint64) {
+	key := KeyFor(remotePath)
+	c.mu.Lock()
+	if c.clearGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.putMemLocked(key, remotePath, data)
+	c.mu.Unlock()
+	c.writeDisk(key, data)
+}
+
 // Remove 丢弃某个远端路径的缩略图缓存（内存 + 磁盘），幂等。
 //
 // 与分块读缓存同一理由：键只是远端路径本身，没有任何内容校验 ⇒ 远端对象被
@@ -122,6 +136,7 @@ func (c *Cache) Remove(remotePath string) {
 	key := KeyFor(remotePath)
 
 	c.mu.Lock()
+	c.clearGen++
 	delete(c.mem, key)
 	delete(c.paths, key)
 	delete(c.failed, key)
@@ -147,6 +162,7 @@ func (c *Cache) RemovePrefix(prefix string) {
 
 	var keys []string
 	c.mu.Lock()
+	c.clearGen++
 	for k, rp := range c.paths {
 		norm := trimSlashStr(rp)
 		if norm == normPrefix || (len(norm) > len(sub) && norm[:len(sub)] == sub) {
@@ -185,6 +201,7 @@ func trimSlashStr(s string) string {
 // Clear 清空内存 LRU、负缓存与磁盘上的全部缩略图缓存文件（设置页「清空缓存」调用）。
 func (c *Cache) Clear() {
 	c.mu.Lock()
+	c.clearGen++
 	c.mem = make(map[string][]byte, defaultMaxMem)
 	c.paths = make(map[string]string, defaultMaxMem)
 	c.order = c.order[:0]
@@ -201,6 +218,7 @@ func (c *Cache) Clear() {
 func (c *Cache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.clearGen++
 	if c.key != nil {
 		clear(c.key)
 		c.key = nil
@@ -229,6 +247,14 @@ func (c *Cache) isFailed(remotePath string) (error, bool) {
 
 // markFailed 写入失败负缓存（达到上限时先清过期项，必要时重置以保持有界内存）。
 func (c *Cache) markFailed(remotePath string, err error) {
+	c.mu.Lock()
+	gen := c.clearGen
+	c.mu.Unlock()
+	c.markFailedIfGen(remotePath, err, gen)
+}
+
+// markFailedIfGen 仅当失效代际仍匹配 gen 时写入负缓存，并同步清扫 c.paths 中的孤儿键。
+func (c *Cache) markFailedIfGen(remotePath string, err error, gen uint64) {
 	if err == nil {
 		return
 	}
@@ -236,6 +262,9 @@ func (c *Cache) markFailed(remotePath string, err error) {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.clearGen != gen {
+		return
+	}
 	if c.failed == nil {
 		c.failed = make(map[string]negEntry)
 	}
@@ -252,6 +281,12 @@ func (c *Cache) markFailed(remotePath string, err error) {
 			}
 		}
 		if len(c.failed) >= defaultMaxNeg {
+			// 重置负缓存时同步清理仅归属负缓存的 c.paths 孤儿条目，防止映射表无界增长
+			for k := range c.failed {
+				if _, inMem := c.mem[k]; !inMem {
+					delete(c.paths, k)
+				}
+			}
 			c.failed = make(map[string]negEntry)
 		}
 	}
@@ -261,7 +296,8 @@ func (c *Cache) markFailed(remotePath string, err error) {
 }
 
 // doSingleFlight 合并同一 remotePath 的并发缩略图生成请求，避免重复拉取与解码。
-func (c *Cache) doSingleFlight(ctx context.Context, remotePath string, fn func() ([]byte, error)) ([]byte, error) {
+// 采样启动时的 clearGen 传给 fn，防止单飞途中发生删图/清缓存后仍回写陈旧缩略图。
+func (c *Cache) doSingleFlight(ctx context.Context, remotePath string, fn func(gen uint64) ([]byte, error)) ([]byte, error) {
 	key := KeyFor(remotePath)
 	c.mu.Lock()
 	if c.inflight == nil {
@@ -276,11 +312,12 @@ func (c *Cache) doSingleFlight(ctx context.Context, remotePath string, fn func()
 			return nil, ctx.Err()
 		}
 	}
+	gen := c.clearGen
 	fl := &thumbFlight{done: make(chan struct{})}
 	c.inflight[key] = fl
 	c.mu.Unlock()
 
-	data, err := fn()
+	data, err := fn(gen)
 	fl.data = data
 	fl.err = err
 	c.mu.Lock()
@@ -309,6 +346,10 @@ func (c *Cache) touchLocked(key string) {
 func (c *Cache) putMem(key, remotePath string, data []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putMemLocked(key, remotePath, data)
+}
+
+func (c *Cache) putMemLocked(key, remotePath string, data []byte) {
 	if c.paths == nil {
 		c.paths = make(map[string]string, defaultMaxMem)
 	}
@@ -323,7 +364,9 @@ func (c *Cache) putMem(key, remotePath string, data []byte) {
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		delete(c.mem, oldest)
-		delete(c.paths, oldest)
+		if _, inNeg := c.failed[oldest]; !inNeg {
+			delete(c.paths, oldest)
+		}
 	}
 }
 
@@ -350,6 +393,7 @@ func (c *Cache) writeDisk(key string, data []byte) {
 	if err != nil {
 		return
 	}
+	defer clear(keyMaterial) // 用完即清临时派生密钥拷贝
 	aead, err := cryptox.NewGCM12(keyMaterial)
 	if err != nil {
 		return
@@ -383,6 +427,7 @@ func (c *Cache) readDisk(key string) []byte {
 	if err != nil {
 		return nil
 	}
+	defer clear(keyMaterial) // 用完即清临时派生密钥拷贝
 	aead, err := cryptox.NewGCM12(keyMaterial)
 	if err != nil {
 		return nil
