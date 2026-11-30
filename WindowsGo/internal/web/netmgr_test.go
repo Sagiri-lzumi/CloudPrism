@@ -455,12 +455,75 @@ func TestLanStatusRemoteMaskingAndUploadPathGuards(t *testing.T) {
 	if strings.Contains(body, "192.168.1.10") {
 		t.Fatalf("远端 /api/lan/status 不得暴露未启用监听的网卡地址，实得: %s", body)
 	}
+	if strings.Contains(body, "127.0.0.1") {
+		t.Fatalf("远端 /api/lan/status 不得暴露宿主机回环地址，实得: %s", body)
+	}
 
-	// resolveStageRel 必须拒绝 ".." 或 "." 文件名
+	// 远端 /api/net/status 最小暴露：不返回已禁用 WLAN、离线规则、localUrl/localPort 与 allowedHosts
+	remoteSnap := nm.Snapshot(false, []string{"pan.example.com"})
+	if remoteSnap.LocalURL != "" || remoteSnap.LocalPort != 0 || len(remoteSnap.AllowedHosts) != 0 {
+		t.Fatalf("远端 NetworkSnapshot 不得暴露本机回环或反代域名: %+v", remoteSnap)
+	}
+	if len(remoteSnap.Interfaces) != 1 || remoteSnap.Interfaces[0].Iface != "WireGuard" {
+		t.Fatalf("远端 NetworkSnapshot 应仅包含活跃监听网卡，实得: %+v", remoteSnap.Interfaces)
+	}
+
+	// resolveStageRel 必须拒绝 ".." 或 "." 文件名；sanitizeUploadRel 拦截中间冒号（NTFS ADS）
 	if _, err := resolveStageRel(nil, 0, ".."); err == nil {
 		t.Fatal("resolveStageRel 应拒绝文件名 \"..\"")
 	}
 	if _, err := resolveStageRel(nil, 0, "."); err == nil {
 		t.Fatal("resolveStageRel 应拒绝文件名 \".\"")
+	}
+	if _, err := sanitizeUploadRel("dir/file.txt:stream"); err == nil {
+		t.Fatal("sanitizeUploadRel 应拒绝 NTFS ADS 冒号路径")
+	}
+}
+
+// TestGuardProxyClientIPAndFailEviction 验证：
+//  1. trust_proxy_headers=true 下 clientIP 取 X-Forwarded-For 最右侧合法 IP，抵御伪造首段绕过限流；
+//  2. fails 表触顶淘汰保留正在封禁中的攻击源 IP，绝不整表清空洗白封禁。
+func TestGuardProxyClientIPAndFailEviction(t *testing.T) {
+	g := newGuard("secret-tok", 7840, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	g.configureProxy([]string{"pan.example.com"}, true, true)
+
+	// 伪造最左侧 X-Forwarded-For 与 CF-Connecting-IP，但反代在最右侧追加真实源 198.51.100.7
+	req := httptest.NewRequest(http.MethodPost, "/auth/login", nil)
+	req.RemoteAddr = "127.0.0.1:45678"
+	req.Header.Set("CF-Connecting-IP", "1.1.1.1")
+	req.Header.Set("X-Forwarded-For", "9.9.9.9, 198.51.100.7")
+	if got := g.clientIP(req); got != "198.51.100.7" {
+		t.Fatalf("clientIP 应取最右侧可信反代追加的 IP 198.51.100.7，实得 %q", got)
+	}
+
+	// 先把攻击者 198.51.100.7 打到封禁态，再塞满 maxFailEntries+50 个未封禁 IP，确认攻击者仍处于封禁态
+	for i := 0; i < maxFails; i++ {
+		g.recordFail("198.51.100.7")
+	}
+	if !g.blocked("198.51.100.7") {
+		t.Fatal("前置条件：攻击源应进入封禁态")
+	}
+	for i := 0; i < maxFailEntries+50; i++ {
+		g.recordFail(net.IPv4(10, byte(i>>16), byte(i>>8), byte(i)).String())
+	}
+	if !g.blocked("198.51.100.7") {
+		t.Fatal("失败表触顶淘汰绝不得洗白正在封禁中的攻击源 IP")
+	}
+}
+
+// TestLegacyLanActiveCountMatchesListening 验证旧版 0.0.0.0 兼容模式下 activeCount 与监听网卡一致。
+func TestLegacyLanActiveCountMatchesListening(t *testing.T) {
+	srv, _, nm, _ := newTestNetEnv(t)
+	defer nm.Stop()
+	srv.lanActive = true
+	nm.ifaceScan = func() []sysIface {
+		return []sysIface{
+			{name: "WLAN", kind: "lan", ips: []string{"192.168.1.10"}},
+			{name: "WireGuard", kind: "vpn", ips: []string{"10.10.0.2"}},
+		}
+	}
+	snap := nm.Snapshot(true, nil)
+	if !snap.LegacyLan || snap.ActiveCount != 2 {
+		t.Fatalf("旧版 0.0.0.0 兼容模式下 ActiveCount 应为 2，实得 %+v", snap)
 	}
 }

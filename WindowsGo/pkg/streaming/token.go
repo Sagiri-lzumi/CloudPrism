@@ -76,6 +76,7 @@ type Entry struct {
 	ContentType string                // 缩略图 Content-Type
 	Created     time.Time
 	LastUsed    time.Time // 最近一次命中/访问时间，用于注册表满时 LRU 淘汰
+	refs        int       // 服务端引用计数（受 Registry.mu 保护），防多标签/多设备互相吊销
 }
 
 // URLPath 返回本端点在代理上的相对 URL（不含 host 前缀）。
@@ -139,6 +140,7 @@ func (r *Registry) Add(e *Entry) (*Entry, error) {
 	defer r.mu.Unlock()
 	if tok, ok := r.byKey[key]; ok {
 		existing := r.byToken[tok]
+		existing.refs++
 		existing.LastUsed = now
 		// 丢弃新 entry 前清零其临时拷贝的派生密钥
 		e.dispose()
@@ -151,6 +153,7 @@ func (r *Registry) Add(e *Entry) (*Entry, error) {
 		e.Created = now
 	}
 	e.LastUsed = now
+	e.refs = 1
 	r.byToken[e.Token] = e
 	r.byKey[key] = e.Token
 	return e, nil
@@ -201,23 +204,32 @@ func (r *Registry) Lookup(token string) (Entry, bool) {
 	return *e, true
 }
 
-// find 按 (kind, path) 幂等查找；不存在返回 nil。
-func (r *Registry) find(kind Kind, path string) *Entry {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+// acquire 按 (kind, path) 幂等查找并递增引用计数；不存在返回 nil。
+// 用于 RegisterStream/Thumb/Download 幂等快路径，使跨标签页/多设备共享同令牌时不会互相吊销。
+func (r *Registry) acquire(kind Kind, path string) *Entry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	tok, ok := r.byKey[tokenKey(kind, path)]
 	if !ok {
 		return nil
 	}
-	return r.byToken[tok]
+	e := r.byToken[tok]
+	e.refs++
+	e.LastUsed = time.Now()
+	return e
 }
 
-// Revoke 吊销一个令牌（清除密钥与入口）。
+// Revoke 递减令牌引用计数；仅当最后一个持有者释放（refs <= 0）时才删除入口并清零密钥。
+// 写路径覆盖与锁库仍走 RevokePath/RevokePrefix/RevokeAll 强制无条件清除。
 func (r *Registry) Revoke(token string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.byToken[token]
 	if !ok {
+		return
+	}
+	e.refs--
+	if e.refs > 0 {
 		return
 	}
 	delete(r.byToken, token)

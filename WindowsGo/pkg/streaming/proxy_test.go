@@ -427,7 +427,7 @@ func TestLargeFileCapAndStitch(t *testing.T) {
 
 func TestRegisterIdempotentAndRevoke(t *testing.T) {
 	e := newEnv(t, testPlain(1))
-	// 同路径重复注册 → 同 token（幂等）
+	// 同路径重复注册 → 同 token（幂等且递增引用计数，供多标签/多设备共享）
 	again, err := e.srv.RegisterStream(context.Background(), "media/video.cpenc", "别的名字.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -435,11 +435,17 @@ func TestRegisterIdempotentAndRevoke(t *testing.T) {
 	if again.Token != e.entry.Token {
 		t.Errorf("幂等注册应返回同 token，实得 %s != %s", again.Token, e.entry.Token)
 	}
-	// Revoke 后令牌失效
+	// 仅释放第一个持有者时，第二个持有者的令牌必须保持有效（200/206）
 	e.srv.Revoke(e.entry.Token)
-	status, _, _ := get(t, e.url(), nil)
+	status, _, _ := get(t, e.url(), map[string]string{"Range": "bytes=0-0"})
+	if status != http.StatusPartialContent {
+		t.Fatalf("仍有其他引用持有者时首次 Revoke 不应使令牌失效，实得 %d", status)
+	}
+	// 最后一个持有者释放后令牌失效 → 404 且注册表清空
+	e.srv.Revoke(again.Token)
+	status, _, _ = get(t, e.url(), nil)
 	if status != http.StatusNotFound {
-		t.Fatalf("Revoke 后应 404，实得 %d", status)
+		t.Fatalf("全部引用释放后应 404，实得 %d", status)
 	}
 	if e.srv.Registry().Len() != 0 {
 		t.Errorf("注册表应清空，实得 %d", e.srv.Registry().Len())

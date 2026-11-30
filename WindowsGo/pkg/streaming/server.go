@@ -131,8 +131,8 @@ func (s *Server) RegisterStream(ctx context.Context, remotePath, displayName str
 	if s.sess == nil || s.backend == nil {
 		return nil, errors.New("streaming: 代理未绑定 Session/Backend")
 	}
-	// 幂等快路径
-	if e := s.reg.find(KindStream, remotePath); e != nil {
+	// 幂等快路径（同时递增服务端引用计数，防多标签/多设备互相吊销）
+	if e := s.reg.acquire(KindStream, remotePath); e != nil {
 		return e, nil
 	}
 
@@ -196,7 +196,7 @@ func (s *Server) cacheHead(remotePath, displayName string, cipherSize int64, hea
 //
 // 幂等语义同 RegisterStream。payload 非明文（缩略图），Revoke 时不清零。
 func (s *Server) RegisterThumb(remotePath, displayName string, payload []byte, contentType string) (*Entry, error) {
-	if e := s.reg.find(KindThumb, remotePath); e != nil {
+	if e := s.reg.acquire(KindThumb, remotePath); e != nil {
 		return e, nil
 	}
 	token, err := newToken()
@@ -223,7 +223,7 @@ func (s *Server) RegisterDownload(ctx context.Context, remotePath, displayName s
 	if s.sess == nil || s.backend == nil {
 		return nil, errors.New("streaming: 代理未绑定 Session/Backend")
 	}
-	if e := s.reg.find(KindDownload, remotePath); e != nil {
+	if e := s.reg.acquire(KindDownload, remotePath); e != nil {
 		return e, nil
 	}
 	head, err := s.backend.DownloadRange(ctx, remotePath, 0, headFetchLen-1)

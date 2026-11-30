@@ -588,6 +588,8 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
 		if !isLocal {
 			out["token"] = ""
+			out["localUrl"] = ""
+			out["port"] = 0
 			var activeIPs map[string]bool
 			if !s.LanActive() && s.netMgr != nil {
 				activeIPs = s.netMgr.activeIPSet()
@@ -1073,6 +1075,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		apiMethodOK(w, r)
 		return
 	}
+	// multipart 流式落盘期间豁免自动锁并刷新活跃时间，避免远端弱网大文件传一半被自动锁杀掉
+	if s.st != nil {
+		s.st.BeginUploadActivity()
+		defer s.st.EndUploadActivity()
+	}
 	mr, err := r.MultipartReader()
 	if err != nil {
 		s.writeJSON(w, nil, fmt.Errorf("解析上传表单失败: %w", err))
@@ -1244,7 +1251,7 @@ func resolveStageRel(rels []string, i int, filename string) (string, error) {
 		return rel, nil
 	}
 	base := filepath.Base(filepath.Clean(filename))
-	if base == "." || base == ".." || base == string(filepath.Separator) || base == "" {
+	if base == "." || base == ".." || base == string(filepath.Separator) || base == "" || strings.ContainsRune(base, ':') {
 		return "", errors.New("无法从文件名推出可用名称")
 	}
 	return base, nil
@@ -1253,8 +1260,8 @@ func resolveStageRel(rels []string, i int, filename string) (string, error) {
 // sanitizeUploadRel 清洗浏览器上报的相对路径。
 //
 // 这是**不可信输入**：可能来自被篡改的客户端，可能含 `..`、绝对路径、盘符、
-// NUL。任何一段非法都返回错误，由调用方整体拒绝本次上传——宁可报错也不能
-// 静默丢掉目录结构（那正是 v38 前的老毛病）。
+// NTFS 备用数据流冒号、NUL。任何一段非法都返回错误，由调用方整体拒绝本次上传——
+// 宁可报错也不能静默丢掉目录结构（那正是 v38 前的老毛病）。
 //
 // 返回 POSIX 风格（/ 分隔）的相对路径；空串表示"无可用的路径信息"，调用方
 // 按文件名平铺处理。
@@ -1273,9 +1280,9 @@ func sanitizeUploadRel(raw string) (string, error) {
 	if strings.HasPrefix(p, "/") {
 		return "", errors.New("路径为绝对路径")
 	}
-	// 盘符（C:/…）与 UNC（//server/share）都以「根」起始，一律拒绝
-	if len(p) >= 2 && p[1] == ':' {
-		return "", errors.New("路径含盘符")
+	// 禁止路径任意位置出现冒号（同时拦截 Windows 盘符 C:/... 与 NTFS ADS 如 file.txt:stream）
+	if strings.ContainsRune(p, ':') {
+		return "", errors.New("路径含非法冒号（盘符或 ADS 流）")
 	}
 
 	segs := make([]string, 0, 8)

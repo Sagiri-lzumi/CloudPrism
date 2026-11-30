@@ -489,9 +489,15 @@ func (m *netManager) ActiveCount() int {
 func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapshot {
 	ifaces := m.ifaceScan()
 	port := m.srv.Port()
+	legacyLan := m.srv.LanActive()
 	localURL := ""
-	if port > 0 {
+	localPort := port
+	if isLocal && port > 0 {
 		localURL = formatOriginURL("127.0.0.1", port)
+	} else if !isLocal {
+		// 远端不暴露宿主机回环入口、本机端口与额外反代域名清单
+		localPort = 0
+		allowedHosts = nil
 	}
 	// 远端设备仅允许查看干净地址，不暴露明文令牌与带 ?token= 的直达链接
 	tok := ""
@@ -519,6 +525,7 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 
 	seenIface := map[string]bool{}
 	list := make([]NicState, 0, len(ifaces)+len(rulesCopy))
+	legacyCount := 0
 	for _, ifc := range ifaces {
 		seenIface[ifc.name] = true
 		r := rulesCopy[ifc.name]
@@ -544,11 +551,12 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 					st.URLs = append(st.URLs, base+"/?token="+tok)
 				}
 			}
-		} else if m.srv.LanActive() && port > 0 {
-			// 旧版全局 0.0.0.0 兼容展示
+		} else if legacyLan && port > 0 {
+			// 旧版全局 0.0.0.0 兼容展示：同步计入 activeCount，消除抬头「仅本机」与卡片「监听中」矛盾
 			st.Listening = true
 			st.ActivePort = port
 			for _, ip := range ifc.ips {
+				legacyCount++
 				base := formatOriginURL(ip, port)
 				st.BaseURLs = append(st.BaseURLs, base)
 				if tok != "" {
@@ -556,25 +564,37 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 				}
 			}
 		}
+		if !isLocal {
+			// 远端最小暴露：隐藏已禁用网卡与本机诊断错误，仅展示当前实际开放的活跃入口
+			if !st.Listening {
+				continue
+			}
+			st.Error = ""
+		}
 		list = append(list, st)
 	}
+	if legacyLan && activeCount == 0 {
+		activeCount = legacyCount
+	}
 
-	// 已保存但当前离线（例如 WireGuard 暂未连接）的网卡规则仍保留展示，便于管理
-	for name, r := range rulesCopy {
-		if seenIface[name] {
-			continue
+	// 已保存但当前离线（例如 WireGuard 暂未连接）的网卡规则仅对本机展示，避免向远端泄露宿主机拓扑
+	if isLocal {
+		for name, r := range rulesCopy {
+			if seenIface[name] {
+				continue
+			}
+			list = append(list, NicState{
+				Iface:    name,
+				Kind:     classifyIface(name),
+				Online:   false,
+				IPs:      []string{},
+				Enabled:  r.Enabled,
+				Port:     r.Port,
+				Error:    errCopy[name],
+				URLs:     []string{},
+				BaseURLs: []string{},
+			})
 		}
-		list = append(list, NicState{
-			Iface:    name,
-			Kind:     classifyIface(name),
-			Online:   false,
-			IPs:      []string{},
-			Enabled:  r.Enabled,
-			Port:     r.Port,
-			Error:    errCopy[name],
-			URLs:     []string{},
-			BaseURLs: []string{},
-		})
 	}
 
 	// 排序：已开启优先 → VPN/WireGuard 优先 → 局域网次之 → 虚拟网卡在后 → 按名排序
@@ -604,10 +624,10 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 
 	return NetworkSnapshot{
 		LocalURL:     localURL,
-		LocalPort:    port,
+		LocalPort:    localPort,
 		Token:        tok,
 		ActiveCount:  activeCount,
-		LegacyLan:    m.srv.LanActive(),
+		LegacyLan:    legacyLan,
 		AllowedHosts: nonNilStrings(allowedHosts),
 		IsLocal:      isLocal,
 		Interfaces:   list,

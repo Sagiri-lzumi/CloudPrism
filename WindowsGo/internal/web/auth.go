@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -410,15 +411,39 @@ func (g *guard) clearFail(ip string) {
 }
 
 func (g *guard) pruneLocked() {
-	if len(g.fails) > maxFailEntries {
-		g.fails = map[string]*failRecord{}
-		return
-	}
-	cut := time.Now().Add(-failTTL)
+	now := time.Now()
+	cut := now.Add(-failTTL)
 	for k, rec := range g.fails {
-		if rec.seen.Before(cut) && time.Now().After(rec.blockTill) {
+		if rec.seen.Before(cut) && now.After(rec.blockTill) {
 			delete(g.fails, k)
 		}
+	}
+	// 表仍满时绝不整表清空（防攻击者发 2049 个伪造来源瞬间洗白正在封禁的 IP），
+	// 而是优先淘汰最旧的未封禁记录（必要时再按最久未见淘汰 25% 腾出空间）。
+	if len(g.fails) < maxFailEntries {
+		return
+	}
+	type kv struct {
+		ip      string
+		seen    time.Time
+		blocked bool
+	}
+	items := make([]kv, 0, len(g.fails))
+	for k, rec := range g.fails {
+		items = append(items, kv{ip: k, seen: rec.seen, blocked: now.Before(rec.blockTill)})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].blocked != items[j].blocked {
+			return !items[i].blocked // 未封禁者优先淘汰，保留处于封禁期的攻击源
+		}
+		return items[i].seen.Before(items[j].seen)
+	})
+	drop := len(items) / 4
+	if drop < 1 {
+		drop = 1
+	}
+	for i := 0; i < drop; i++ {
+		delete(g.fails, items[i].ip)
 	}
 }
 
@@ -577,23 +602,32 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// clientIP 方法支持在可信代理模式下从代理头提取真实客户端 IP 做限流。
+// clientIP 方法支持在可信本地反代模式下提取真实客户端 IP 做限流。
+// 优先取 X-Forwarded-For 最右侧合法 IP（由受信任的本机反代直接追加），
+// 绝不采信最左侧（客户端可随意伪造 X-Forwarded-For 首段或自造头绕过封禁）。
 func (g *guard) clientIP(r *http.Request) string {
 	g.bindMu.RLock()
 	trust := g.trustProxyHeaders
 	g.bindMu.RUnlock()
 	if trust && isLoopback(r) {
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-			return cf
-		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if first, _, ok := strings.Cut(xff, ","); ok {
-				return strings.TrimSpace(first)
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
+				if ip := net.ParseIP(cand); ip != nil {
+					return ip.String()
+				}
 			}
-			return xff
 		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
+		if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil {
+				return ip.String()
+			}
+		}
+		if cf := strings.Trim(strings.TrimSpace(r.Header.Get("CF-Connecting-IP")), "[]"); cf != "" {
+			if ip := net.ParseIP(cf); ip != nil {
+				return ip.String()
+			}
 		}
 	}
 	return clientIP(r)
