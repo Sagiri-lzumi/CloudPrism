@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/pipeline"
@@ -15,6 +16,14 @@ import (
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/thumb"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/transfer"
 )
+
+// thumbOpTimeout 是缩略图单次服务端拉取与生成的硬超时（25s），
+// 避免弱网/休眠切换期间长时挂起占满缩略图并发池（maxConcurrentFetch = 6）。
+const thumbOpTimeout = 25 * time.Second
+
+// overwriteTmpSuffix 是安全覆盖上传期间远端临时暂存对象的后缀：
+// 仍以 .cpenc 结尾以便 Parted 透明分卷与 Rename，但在 ListDir 与统计中对用户不可见。
+const overwriteTmpSuffix = ".cp-tmp" + protocol.FileExtension
 
 // FileEntry 是目录列表条目（前端直接展示与操作）。
 //
@@ -87,7 +96,9 @@ func (s *State) ListDir(ctx context.Context, remote string) ([]FileEntry, error)
 	if err != nil {
 		return nil, err
 	}
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 
 	// 子目录密库：UI 传入的 remote 以密库根为基准，拼上 vault 前缀
@@ -102,8 +113,10 @@ func (s *State) ListDir(ctx context.Context, remote string) ([]FileEntry, error)
 	}
 	out := make([]FileEntry, 0, len(entries))
 	for _, e := range entries {
-		if strings.EqualFold(e.Name, protocol.VaultMarkerName) || strings.EqualFold(e.Name, protocol.SyncIndexName) {
-			continue // 系统内部文件不上界面（兼容大小写不敏感文件系统）
+		if strings.EqualFold(e.Name, protocol.VaultMarkerName) ||
+			strings.EqualFold(e.Name, protocol.SyncIndexName) ||
+			strings.HasSuffix(e.Name, overwriteTmpSuffix) {
+			continue // 系统内部文件及覆盖上传临时对象不上界面
 		}
 		fe := FileEntry{
 			Name:   e.Name,
@@ -223,11 +236,14 @@ func (s *State) NewFolder(ctx context.Context, parentRemote, displayName string)
 		return err
 	}
 	remote := joinRemote(cleanParent, enc)
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 	if err := conn.backend.Mkdir(opCtx, joinRemote(conn.vaultPath, remote)); err != nil {
 		return err
 	}
+	s.bumpDirSeq()
 	return nil
 }
 
@@ -264,7 +280,9 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	if dest == cleanRemote {
 		return nil // 名字未变
 	}
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 	oldFull := joinRemote(conn.vaultPath, cleanRemote)
 	newFull := joinRemote(conn.vaultPath, dest)
@@ -277,6 +295,7 @@ func (s *State) RenameRemote(ctx context.Context, remote, newDisplay string) err
 	} else {
 		invalidateCachesDir(conn, oldFull, newFull)
 	}
+	s.bumpDirSeq()
 	return nil
 }
 
@@ -448,8 +467,11 @@ func (s *State) ExportRemote(ctx context.Context, remote, localDir string) (stri
 	display := sanitizeLocalSegment(s.decryptName(conn, name))
 	dest := uniqueLocalPath(filepath.Join(localDir, display))
 	opts := s.cfg.Queue.Options()
+	// 合并会话级 connCtx：锁库或退出时立即中断大文件解密导出，防止后台继续落盘明文
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
 	dec := &pipeline.Decryptor{Sess: conn.sess, Backend: conn.backend, Workers: opts.MaxWorkers}
-	err = dec.DownloadAndDecrypt(ctx, joinRemote(conn.vaultPath, cleanRemote), dest, nil)
+	err = dec.DownloadAndDecrypt(mctx, joinRemote(conn.vaultPath, cleanRemote), dest, nil)
 	return dest, err
 }
 
@@ -484,7 +506,11 @@ func (s *State) ThumbURL(ctx context.Context, remote string) (string, error) {
 	}
 	// 缓存键与注册键都用完整密文路径（含密库前缀），避免不同密库同名冲突
 	full := joinRemote(conn.vaultPath, cleanRemote)
-	payload, err := thumb.Fetch(ctx, conn.sess, conn.backend, full, conn.cache)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, thumbOpTimeout)
+	defer cancel()
+	payload, err := thumb.Fetch(opCtx, conn.sess, conn.backend, full, conn.cache)
 	if err != nil {
 		return "", err
 	}
@@ -511,7 +537,11 @@ func (s *State) MediaURL(ctx context.Context, remote, displayName string) (strin
 		return "", errors.New("目标路径非法")
 	}
 	full := joinRemote(conn.vaultPath, cleanRemote)
-	entry, err := conn.proxy.RegisterStream(ctx, full, displayName)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
+	defer cancel()
+	entry, err := conn.proxy.RegisterStream(opCtx, full, displayName)
 	if err != nil {
 		return "", err
 	}
@@ -534,7 +564,11 @@ func (s *State) DownloadURL(ctx context.Context, remote, displayName string) (st
 		return "", errors.New("目标路径非法")
 	}
 	full := joinRemote(conn.vaultPath, cleanRemote)
-	entry, err := conn.proxy.RegisterDownload(ctx, full, displayName)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
+	defer cancel()
+	entry, err := conn.proxy.RegisterDownload(opCtx, full, displayName)
 	if err != nil {
 		return "", err
 	}

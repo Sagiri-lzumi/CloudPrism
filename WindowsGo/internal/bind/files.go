@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"context"
 	"strings"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/appstate"
@@ -33,6 +34,18 @@ func (f *Files) List(remote string) ([]appstate.FileEntry, error) {
 // ListSilent 后台静默刷新目录：不续期自动锁计时，防止页面定时刷新导致自动锁永远失效。
 func (f *Files) ListSilent(remote string) ([]appstate.FileEntry, error) {
 	entries, err := f.st.ListDir(f.ctx.Context(), remote)
+	if err != nil {
+		return nil, Wrap(err)
+	}
+	return entries, nil
+}
+
+// ListCtx 支持透传 HTTP 请求取消信号的列目录入口，前端断开或切换目录时立即中止后端拉取。
+func (f *Files) ListCtx(ctx context.Context, remote string, silent bool) ([]appstate.FileEntry, error) {
+	if !silent {
+		f.st.Activity()
+	}
+	entries, err := f.st.ListDir(ctx, remote)
 	if err != nil {
 		return nil, Wrap(err)
 	}

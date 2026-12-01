@@ -98,26 +98,58 @@ func loadMeta(path string) (*metaJSON, bool) {
 	return &m, true
 }
 
-// saveMeta 原子写元信息：先写同目录临时文件再 rename 覆盖。
+// 平台文件操作钩子（由装配层 app.go 注入 internal/platform/win 实现，
+// 保持 pkg/cache 纯跨平台且零 internal/* / Windows syscall 依赖）。
+var (
+	// AtomicReplaceFunc 原子替换已存在文件（Windows 下走 MoveFileExW，避免先删后改崩溃空窗）。
+	AtomicReplaceFunc func(src, dst string) error
+	// SetSparseFunc 为新创建的缓存块文件设置稀疏属性（Windows NTFS 下走 FSCTL_SET_SPARSE）。
+	SetSparseFunc func(f *os.File) error
+)
+
+// atomicReplaceFile 优先使用注入的原子替换函数，否则回退 os.Rename（Windows 失败时兜底删旧）。
+func atomicReplaceFile(src, dst string) error {
+	if AtomicReplaceFunc != nil {
+		return AtomicReplaceFunc(src, dst)
+	}
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(src, dst)
+}
+
+// saveMeta 原子写元信息：先写同目录临时文件、Sync 落盘，再原子替换目标文件。
 //
-// 元信息在每次填充后被频繁改写，直接就地写会留下截断的 JSON；截断
-// 元信息虽然只会被 loadMeta 判为「无缓存」而不致错，但会白白丢掉
-// 已下载的块覆盖记录，故仍走原子写。
+// 元信息在每次填充后被频繁改写，直接就地写会留下截断的 JSON；
+// 改为原子替换后消除「先 Remove 再 Rename」两步间崩溃丢元信息的空窗。
 func saveMeta(path string, m *metaJSON) error {
 	data, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
 		return err
 	}
-	// Windows 上 rename 到已存在的目标会失败，先删目标
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := atomicReplaceFile(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // listMetas 读取作用域目录下全部元信息，返回 remote → 元信息 的映射。

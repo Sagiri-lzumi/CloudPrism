@@ -239,11 +239,22 @@ type apiParams struct {
 	uploadName string     // 简单上传时文件名（superfile2 恒 "chunk"）
 }
 
-// api 是带 token 的接口请求内核：errno=111 自动刷新重试一次、429 指数退避。
+// isBaiduRateLimitErrno 判断百度接口返回码是否属于可退避重试的频控/限流码。
+func isBaiduRateLimitErrno(errno int) bool {
+	switch errno {
+	case 31034, 31326, 31360, -62, 429:
+		return true
+	default:
+		return false
+	}
+}
+
+// api 是带 token 的接口请求内核：errno=111 自动刷新重试一次、HTTP 429/503 与业务频控码（31034 等）指数退避。
 // 对照 baidu_backend.py:200-231。
 func (b *Baidu) api(ctx context.Context, p apiParams) (map[string]any, error) {
 	retried := false
-	for attempt := 0; ; attempt++ {
+	rateBackoff := 0
+	for {
 		token := b.currentToken()
 		out, errno, err := b.apiOnce(ctx, p, token)
 		if err != nil {
@@ -256,6 +267,15 @@ func (b *Baidu) api(ctx context.Context, p apiParams) (map[string]any, error) {
 			}
 			retried = true
 			continue
+		case isBaiduRateLimitErrno(errno) && rateBackoff < 3:
+			delay := time.Duration(1<<uint(rateBackoff)) * b.retryDelay
+			rateBackoff++
+			select {
+			case <-time.After(delay):
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		case errno != 0:
 			msg := truncateJSON(out)
 			return nil, &baiduAPIError{Errno: errno, Msg: msg}
@@ -265,7 +285,7 @@ func (b *Baidu) api(ctx context.Context, p apiParams) (map[string]any, error) {
 	}
 }
 
-// apiOnce 发单次请求并解析 errno。HTTP 429/503 限流按 1s/2s/4s 退避重试。
+// apiOnce 发单次请求并解析 errno。HTTP 429/503 限流按 1s/2s/4s 退避重试，响应体读取受空闲看门狗保护。
 func (b *Baidu) apiOnce(ctx context.Context, p apiParams, token string) (map[string]any, int, error) {
 	var (
 		lastBody []byte
@@ -275,18 +295,22 @@ func (b *Baidu) apiOnce(ctx context.Context, p apiParams, token string) (map[str
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		req, err := b.buildRequest(ctx, p, token)
+		reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+		req, err := b.buildRequest(reqCtx, p, token)
 		if err != nil {
+			stop()
 			return nil, 0, err
 		}
 		resp, err := b.client.Do(req)
 		if err != nil {
+			stop()
 			return nil, 0, fmt.Errorf("%w: 百度接口 %s 请求失败: %v", ErrBackend, p.endpoint, sanitizeHTTPErr(err))
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			// 限流退避：1s/2s/4s 最多三次（百度侧没有文档化的 Retry-After）
 			resp.Body.Close()
+			stop()
 			if backoff >= 2 {
 				return nil, 0, statusErr("BAIDU", p.endpoint, resp.StatusCode)
 			}
@@ -300,8 +324,9 @@ func (b *Baidu) apiOnce(ctx context.Context, p apiParams, token string) (map[str
 		}
 
 		code = resp.StatusCode
-		lastBody, err = io.ReadAll(resp.Body)
+		lastBody, err = io.ReadAll(newWatchdogReader(resp.Body, feed, nil))
 		resp.Body.Close()
+		stop()
 		if err != nil {
 			return nil, 0, fmt.Errorf("%w: 读取百度接口响应失败: %v", ErrBackend, err)
 		}
@@ -624,8 +649,10 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 		if err != nil {
 			return nil, fmt.Errorf("%w: 解析 dlink 失败: %v", ErrBackend, err)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+		reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
 		if err != nil {
+			stop()
 			return nil, fmt.Errorf("%w: 构造 dlink 下载请求失败: %v", ErrBackend, sanitizeHTTPErr(err))
 		}
 		// 百度要求携带固定 User-Agent，否则拒绝下载（baidu_backend.py:330）
@@ -634,12 +661,14 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 
 		resp, err := b.client.Do(req)
 		if err != nil {
+			stop()
 			return nil, fmt.Errorf("%w: dlink 下载 %s (fsid=%d) 失败: %v", ErrBackend, path, fsid, sanitizeHTTPErr(err))
 		}
 
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			resp.Body.Close()
+			stop()
 			b.cache.remove(path)
 			if attempt == 0 {
 				if resp.StatusCode == http.StatusUnauthorized {
@@ -650,12 +679,14 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 			return nil, fmt.Errorf("%w: dlink 下载失败：HTTP %d", ErrBackend, resp.StatusCode)
 		case http.StatusNotFound:
 			resp.Body.Close()
+			stop()
 			// dlink 指向的文件被删除：条目缓存已失效，稳妥起见移除缓存
 			b.cache.remove(path)
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 		case http.StatusPartialContent:
-			data, err := io.ReadAll(resp.Body)
+			data, err := io.ReadAll(newWatchdogReader(resp.Body, feed, nil))
 			resp.Body.Close()
+			stop()
 			if err != nil {
 				return nil, fmt.Errorf("%w: 读取 %s 206 响应失败: %v", ErrBackend, path, sanitizeHTTPErr(err))
 			}
@@ -663,8 +694,9 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 		case http.StatusOK:
 			// 与 WebDAV 后端同款性能修正：只读 end+1 字节而非整文件
 			need := end + 1
-			data, err := io.ReadAll(io.LimitReader(resp.Body, need))
+			data, err := io.ReadAll(newWatchdogReader(io.LimitReader(resp.Body, need), feed, nil))
 			resp.Body.Close()
+			stop()
 			if err != nil {
 				return nil, fmt.Errorf("%w: 读取 %s 下载响应失败: %v", ErrBackend, path, err)
 			}
@@ -683,6 +715,7 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 		default:
 			code := resp.StatusCode
 			resp.Body.Close()
+			stop()
 			return nil, fmt.Errorf("%w: dlink 下载失败：HTTP %d", ErrBackend, code)
 		}
 	}

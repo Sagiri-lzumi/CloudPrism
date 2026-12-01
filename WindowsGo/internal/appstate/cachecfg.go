@@ -96,33 +96,60 @@ func (s *State) thumbCacheDirFor(conn *connState) string {
 	return filepath.Join(base, scope)
 }
 
-// ApplyCachePrefs 热更新当前连接的媒体分块缓存上限与分块大小，无需重连密库。
+// ApplyCachePrefs 热更新当前连接的媒体分块缓存与缩略图磁盘配额，无需重连密库。
 func (s *State) ApplyCachePrefs() {
 	s.mu.RLock()
 	conn := s.conn
 	s.mu.RUnlock()
-	if conn == nil || conn.mediaCache == nil {
+	if conn == nil {
 		return
 	}
 	chunkMB := s.cfg.Store.Int(settings.KeyCacheChunkMB, cache.DefaultChunkMB)
 	limitMB := s.cfg.Store.Int(settings.KeyCacheLimitMB, 512)
-	conn.mediaCache.SetLimits(chunkMB, limitMB)
+	if conn.mediaCache != nil {
+		conn.mediaCache.SetLimits(chunkMB, limitMB)
+	}
+	if conn.cache != nil {
+		// 缩略图配额取总缓存上限的 1/4（下限 32MiB、上限 256MiB），防止缩略图无上限膨胀
+		thumbMB := limitMB / 4
+		if thumbMB < 32 {
+			thumbMB = 32
+		}
+		if thumbMB > 256 {
+			thumbMB = 256
+		}
+		conn.cache.SetMaxDiskBytes(int64(thumbMB) << 20)
+	}
 }
 
 // thumbCacheDir 返回缩略图加密缓存目录（<缓存根>/thumbs）。
-//
-// 与分块缓存共用同一个可配置根目录：设置页只需要一个「缓存目录」，
-// 避免用户面对两个位置概念。
+// 与分块缓存共用同一个可配置根目录；不可用时退回 data/thumb-cache，绝不碰系统临时目录。
 func (s *State) thumbCacheDir() string {
 	if root, ok := s.resolveCacheRoot(); ok {
 		return paths.ThumbCacheDir(root)
 	}
-	// 缓存在配置位置不可用时仍要能出缩略图：退回程序目录旁的 data/thumb-cache，
-	// 依旧不碰系统临时目录（红线）。
 	return filepath.Join(paths.DataDir(), "thumb-cache")
 }
 
-// CacheInfo 汇总缓存状态（设置页「缓存」分组展示）。
+// dirDiskUsage 递归汇总目录下普通文件的字节数与数量（用于跨密库缓存与缩略图盘缓统计）。
+func dirDiskUsage(root string) (bytes int64, entries int) {
+	if root == "" {
+		return 0, 0
+	}
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			bytes += info.Size()
+			entries++
+		}
+		return nil
+	})
+	return bytes, entries
+}
+
+// CacheInfo 汇总缓存状态（设置页「缓存」分组展示，包含媒体分块缓存与缩略图磁盘缓存占用）。
 func (s *State) CacheInfo() CacheInfo {
 	root, usable := s.resolveCacheRoot()
 	info := CacheInfo{
@@ -131,13 +158,80 @@ func (s *State) CacheInfo() CacheInfo {
 		LimitMB: s.cfg.Store.Int(settings.KeyCacheLimitMB, 512),
 		Enabled: usable,
 	}
-	if conn, err := s.requireConn(); err == nil && conn.mediaCache != nil {
-		info.Enabled = true
-		// 展示当前连接实际生效的缓存根目录，避免设置页改路径未重连时出现「新目录 + 旧统计」混用
-		info.Dir = conn.mediaCache.RootDir()
-		info.Scope = conn.mediaCache.ScopeDir()
-		info.Bytes, info.Entries = conn.mediaCache.Stats()
-		info.ChunkMB = int(conn.mediaCache.ChunkSize() >> 20)
+	if conn, err := s.requireConn(); err == nil {
+		if conn.mediaCache != nil {
+			info.Enabled = true
+			// 展示当前连接实际生效的缓存根目录，避免设置页改路径未重连时出现「新目录 + 旧统计」混用
+			info.Dir = conn.mediaCache.RootDir()
+			info.Scope = conn.mediaCache.ScopeDir()
+			info.Bytes, info.Entries = conn.mediaCache.Stats()
+			info.ChunkMB = int(conn.mediaCache.ChunkSize() >> 20)
+		}
+		if conn.cache != nil {
+			tb, te := conn.cache.DiskStats()
+			info.Bytes += tb
+			info.Entries += te
+		}
+		// 计入同缓存根下其他历史密库的作用域占用，防止设置页低估真实磁盘占用
+		if info.Dir != "" {
+			curScope := filepath.Clean(info.Scope)
+			mediaRoot := paths.MediaCacheDir(info.Dir)
+			if ents, rerr := os.ReadDir(mediaRoot); rerr == nil {
+				for _, ent := range ents {
+					if !ent.IsDir() {
+						continue
+					}
+					d := filepath.Join(mediaRoot, ent.Name())
+					if curScope != "" && filepath.Clean(d) == curScope {
+						continue
+					}
+					if _, serr := os.Stat(filepath.Join(d, ".meta", "scope.json")); serr != nil {
+						continue
+					}
+					ob, oe := dirDiskUsage(d)
+					info.Bytes += ob
+					info.Entries += oe
+				}
+			}
+			curThumb := filepath.Clean(s.thumbCacheDirFor(conn))
+			thumbRoot := paths.ThumbCacheDir(info.Dir)
+			if ents, rerr := os.ReadDir(thumbRoot); rerr == nil {
+				for _, ent := range ents {
+					if !ent.IsDir() {
+						continue
+					}
+					d := filepath.Join(thumbRoot, ent.Name())
+					if filepath.Clean(d) == curThumb {
+						continue
+					}
+					tb, te := dirDiskUsage(d)
+					info.Bytes += tb
+					info.Entries += te
+				}
+			}
+		}
+		return info
+	}
+	// 未连接态同样统计该缓存根下已落盘的带标记媒体缓存与缩略图缓存
+	if usable {
+		tb, te := dirDiskUsage(paths.ThumbCacheDir(root))
+		info.Bytes += tb
+		info.Entries += te
+		media := paths.MediaCacheDir(root)
+		if ents, rerr := os.ReadDir(media); rerr == nil {
+			for _, ent := range ents {
+				if !ent.IsDir() {
+					continue
+				}
+				d := filepath.Join(media, ent.Name())
+				if _, serr := os.Stat(filepath.Join(d, ".meta", "scope.json")); serr != nil {
+					continue
+				}
+				mb, me := dirDiskUsage(d)
+				info.Bytes += mb
+				info.Entries += me
+			}
+		}
 	}
 	return info
 }
@@ -197,25 +291,33 @@ func invalidateCachesDir(conn *connState, prefixes ...string) {
 	}
 }
 
-// PurgeCache 清空本地缓存（缩略图 + 媒体分块 + 内存缩略图代理令牌）。
-//
-// 已连接时清当前密库作用域；未连接时清理 media/ 下所有「带占用标记的」
-// 作用域目录——标记校验确保只删本程序创建的缓存目录，绝不碰用户数据。
+// PurgeCache 清空本地缓存（当前密库与同缓存根下历史密库的带标记缓存、缩略图盘缓及缩略图代理令牌）。
 func (s *State) PurgeCache() error {
 	conn, err := s.requireConn()
 	if err == nil {
+		activeRoot := ""
+		activeScope := ""
 		if conn.mediaCache != nil {
+			activeRoot = conn.mediaCache.RootDir()
+			activeScope = filepath.Clean(conn.mediaCache.ScopeDir())
 			if perr := conn.mediaCache.Purge(); perr != nil {
 				return perr
 			}
 		}
-		// 无论 mediaCache 是否启用，均同步清空当前密库专属的内存 LRU、磁盘缩略图目录
-		// 以及代理内存中的 KindThumb 令牌，不跨目录误删新配置路径下其他密库的 thumbs/。
 		if conn.cache != nil {
 			conn.cache.Clear()
 		}
 		if conn.proxy != nil {
 			conn.proxy.RevokeKind(streaming.KindThumb)
+		}
+		// 同步清扫同缓存根下已断开的历史密库孤儿缓存（严格校验 .meta/scope.json 防误删用户目录）
+		if activeRoot == "" {
+			if r, ok := s.resolveCacheRoot(); ok {
+				activeRoot = r
+			}
+		}
+		if activeRoot != "" {
+			s.purgeOtherScopes(activeRoot, activeScope, filepath.Clean(s.thumbCacheDirFor(conn)))
 		}
 		return nil
 	}
@@ -224,22 +326,41 @@ func (s *State) PurgeCache() error {
 		return nil
 	}
 	_ = os.RemoveAll(paths.ThumbCacheDir(root))
-	media := paths.MediaCacheDir(root)
-	ents, err := os.ReadDir(media)
-	if err != nil {
-		return nil // 目录不存在即无缓存可清
-	}
-	for _, ent := range ents {
-		if !ent.IsDir() {
-			continue
-		}
-		dir := filepath.Join(media, ent.Name())
-		if _, err := os.Stat(filepath.Join(dir, ".meta", "scope.json")); err != nil {
-			continue // 无占用标记：不是本程序创建的目录，跳过
-		}
-		_ = os.RemoveAll(dir)
-	}
+	s.purgeOtherScopes(root, "", "")
 	return nil
+}
+
+// purgeOtherScopes 清理 root 下非活跃密库的带标记媒体缓存目录与历史缩略图子目录。
+func (s *State) purgeOtherScopes(root, skipMediaScope, skipThumbDir string) {
+	media := paths.MediaCacheDir(root)
+	if ents, err := os.ReadDir(media); err == nil {
+		for _, ent := range ents {
+			if !ent.IsDir() {
+				continue
+			}
+			dir := filepath.Join(media, ent.Name())
+			if skipMediaScope != "" && filepath.Clean(dir) == skipMediaScope {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".meta", "scope.json")); err != nil {
+				continue // 无占用标记：不是本程序创建的目录，跳过
+			}
+			_ = os.RemoveAll(dir)
+		}
+	}
+	thumbs := paths.ThumbCacheDir(root)
+	if ents, err := os.ReadDir(thumbs); err == nil {
+		for _, ent := range ents {
+			if !ent.IsDir() {
+				continue
+			}
+			dir := filepath.Join(thumbs, ent.Name())
+			if skipThumbDir != "" && filepath.Clean(dir) == skipThumbDir {
+				continue
+			}
+			_ = os.RemoveAll(dir)
+		}
+	}
 }
 
 // logWarn 带 nil 校验的告警日志（Config.Log 在测试中可能缺省）。

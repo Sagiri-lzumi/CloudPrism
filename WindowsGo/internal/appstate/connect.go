@@ -180,6 +180,10 @@ func (s *State) applyConnection(conn *connState, expectedLockSeq int64, expected
 	// 切库清场不广播 st:locked：仅静默清理旧连接资源，避免前端收到异步锁库事件把刚切入新库的界面强踢回密库页
 	s.lockVaultLocked(false)
 
+	conn.connCtx, conn.connCancel = context.WithCancel(context.Background())
+	conn.createdDirs = make(map[string]bool)
+	conn.retryEnc = make(map[int64]retryCipherEntry)
+
 	meta := conn.getMeta()
 	// 传输队列绑定：注入密库元信息盐，上传加密复用命中密钥缓存，并记录队列代际号供原子入队校验
 	s.cfg.Queue.Bind(conn.sess, conn.backend, meta.Salt)
@@ -215,6 +219,9 @@ func (s *State) applyConnection(conn *connState, expectedLockSeq int64, expected
 	s.conn = conn
 	s.resumeCount = len(s.matchingPendingRecordsLocked(conn))
 	s.mu.Unlock()
+
+	// 按当前设置同步缩略图磁盘配额与分块上限
+	s.ApplyCachePrefs()
 
 	// 自动锁按设置重启：applyConnection 只做装配，锁库 Lock() 会 stop 心跳，
 	// 此处按用户保存的档位重新武装（新连接重新计时，>0 才启动）
@@ -305,9 +312,13 @@ func (s *State) lockVaultLocked(emitEvent bool) {
 	}
 
 	// 顺序红线：
-	//  1. 先按明确归属 conn 持久化未完成任务（续传记录）；
-	//  2. 记录全部暂存上传路径后先调 Queue.Clear() 取消/停止在飞 worker（避免边读边删）；
-	//  3. 最后统一回收暂存上传明文文件，防泄漏。
+	//  1. 立即取消会话级 connCtx（打断 ExportRemote / ThumbURL / MediaURL 等在途操作）；
+	//  2. 先按明确归属 conn 持久化未完成及失败可续传任务（续传记录）；
+	//  3. 记录全部暂存上传路径后调用 Queue.ClearAndWait 等待在飞 worker 退出释放句柄；
+	//  4. 清理失败重试加密容器与暂存上传明文文件，防泄漏。
+	if conn.connCancel != nil {
+		conn.connCancel()
+	}
 	s.persistPendingFor(conn)
 	var stagedPaths []string
 	for _, t := range s.cfg.Queue.AllTasks() {
@@ -315,7 +326,8 @@ func (s *State) lockVaultLocked(emitEvent bool) {
 			stagedPaths = append(stagedPaths, t.LocalPath)
 		}
 	}
-	s.cfg.Queue.Clear()
+	s.cfg.Queue.ClearAndWait(1500 * time.Millisecond)
+	conn.clearAllRetryEnc()
 	for _, p := range stagedPaths {
 		reapStagedUpload(p)
 	}
@@ -360,7 +372,9 @@ func (s *State) ListOtherVaults(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 	vaults, err := vault.NewManager(conn.backend).ListVaults(opCtx)
 	if err != nil {
@@ -395,7 +409,9 @@ func (s *State) ConnectOtherVault(ctx context.Context, vaultPath, masterPassword
 	}
 	startLockSeq := s.currentLockSeq()
 	backend := conn.backend
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 
 	mgr := vault.NewManager(backend)
@@ -515,7 +531,9 @@ func (s *State) persistPendingFor(conn *connState) {
 			records = append(records, rec)
 		}
 	}
-	for _, t := range s.cfg.Queue.UnfinishedTasks() {
+	// 持久化 waiting / running / failed 的本机可续传任务（排除删除与即将回收的浏览器暂存文件），
+	// 确保弱网失败任务锁库重启后仍保留续传入口，直至显式清空或上传成功。
+	for _, t := range s.cfg.Queue.ResumableTasks() {
 		if transfer.IsDirDelete(t.Direction) {
 			continue
 		}
@@ -526,6 +544,7 @@ func (s *State) persistPendingFor(conn *connState) {
 		records = append(records, map[string]any{
 			"local":       t.LocalPath,
 			"remote":      t.RemotePath,
+			"remote_dir":  t.RemoteDir,
 			"name":        t.DisplayName,
 			"direction":   t.Direction,
 			"vault_scope": scope,
@@ -586,6 +605,7 @@ func (s *State) ResumePending() (int, error) {
 		}
 		task := transfer.NewTask(local, remote, direction)
 		task.DisplayName = name
+		task.RemoteDir = strOf(rec["remote_dir"])
 		task.TotalBytes = size
 		tasks = append(tasks, task)
 	}

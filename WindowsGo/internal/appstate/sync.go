@@ -124,6 +124,11 @@ func (s *State) StartSync(parent context.Context) (int, error) {
 // 同步索引；被取消/锁库时中断并保留失败计数。状态变化按代际号写入 State，不污染新连接。
 func (s *State) runSyncBatch(ctx context.Context, cancel context.CancelFunc, conn *connState, seq int64, localDir string, plan *vault.SyncPlan) {
 	defer cancel()
+	defer func() {
+		if rec := recover(); rec != nil && s.cfg.Log != nil {
+			s.cfg.Log.Error("同步批次协程异常恢复", "panic", rec)
+		}
+	}()
 	start := time.Now()
 	var (
 		success = map[string]vault.FileState{}
@@ -195,6 +200,7 @@ func (s *State) runSyncBatch(ctx context.Context, cancel context.CancelFunc, con
 				status.Errors = append(status.Errors, "更新同步索引失败: "+err.Error())
 			}
 		}
+		s.bumpDirSeq()
 	}
 
 	s.mu.Lock()

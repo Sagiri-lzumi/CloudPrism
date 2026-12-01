@@ -30,18 +30,27 @@ import (
 func (s *State) bindTaskCallbacks() {
 	q := s.cfg.Queue
 	q.OnTaskFinished = func(t *transfer.Task, success bool) {
+		snap := t.Snapshot()
+		if success {
+			s.bumpDirSeq()
+		}
 		// 浏览器上传暂存明文回收策略：
-		//   - 成功或已取消：立即回收暂存文件；
-		//   - 失败（StateFailed）：暂留暂存文件以便用户在传输页点「重试」，
+		//   - 成功或已取消：立即回收暂存文件及同会话重试加密容器；
+		//   - 失败（StateFailed）：暂留暂存文件与已加密容器以便用户在传输页点「重试」，
 		//     在「清空已完成 / 取消全部 / 锁库 / 下次启动」时统一兜底清理。
-		if t.Direction == transfer.DirUpload {
-			st := t.Snapshot().State
-			if success || st == transfer.StateCancelled {
-				reapStagedUpload(t.LocalPath)
+		if snap.Direction == transfer.DirUpload {
+			if success || snap.State == transfer.StateCancelled {
+				reapStagedUpload(snap.LocalPath)
+				s.mu.RLock()
+				conn := s.conn
+				s.mu.RUnlock()
+				if conn != nil {
+					conn.removeRetryEnc(snap.ID)
+				}
 			}
 		}
 		// 删除任务不进入续传记录，跳过无意义的设置文件落盘
-		if !transfer.IsDirDelete(t.Direction) {
+		if !transfer.IsDirDelete(snap.Direction) {
 			s.persistPending() // 终态即落续传检查点（不驱动当次会话的恢复横幅）
 		}
 	}
@@ -97,18 +106,211 @@ func (s *State) runDownloadTask(ctx context.Context, conn *connState, task *tran
 	return dec.DownloadAndDecrypt(ctx, task.RemotePath, task.LocalPath, report)
 }
 
-// runUploadTask 上传执行：加密到 data/tmp 临时文件，再分块上传远端。
+// getRetryEnc 查询同会话失败任务留存的已加密暂存容器（校验源文件未变动且临时文件仍在）。
+func (c *connState) getRetryEnc(id int64, srcSize, srcMtimeNS int64) (retryCipherEntry, bool) {
+	if c == nil {
+		return retryCipherEntry{}, false
+	}
+	c.retryMu.Lock()
+	ent, ok := c.retryEnc[id]
+	c.retryMu.Unlock()
+	if !ok || ent.cipherPath == "" || ent.srcSize != srcSize || ent.srcMtimeNS != srcMtimeNS {
+		return retryCipherEntry{}, false
+	}
+	if st, err := os.Stat(ent.cipherPath); err != nil || st.IsDir() {
+		return retryCipherEntry{}, false
+	}
+	return ent, true
+}
+
+func (c *connState) setRetryEnc(id int64, ent retryCipherEntry) {
+	if c == nil {
+		return
+	}
+	c.retryMu.Lock()
+	if c.retryEnc == nil {
+		c.retryEnc = make(map[int64]retryCipherEntry)
+	}
+	if old, ok := c.retryEnc[id]; ok && old.cipherPath != "" && old.cipherPath != ent.cipherPath {
+		_ = os.Remove(old.cipherPath)
+	}
+	c.retryEnc[id] = ent
+	c.retryMu.Unlock()
+}
+
+func (c *connState) removeRetryEnc(id int64) {
+	if c == nil {
+		return
+	}
+	c.retryMu.Lock()
+	ent, ok := c.retryEnc[id]
+	if ok {
+		delete(c.retryEnc, id)
+	}
+	c.retryMu.Unlock()
+	if ok && ent.cipherPath != "" {
+		_ = os.Remove(ent.cipherPath)
+	}
+}
+
+func (c *connState) clearAllRetryEnc() {
+	if c == nil {
+		return
+	}
+	c.retryMu.Lock()
+	old := c.retryEnc
+	c.retryEnc = nil
+	c.retryMu.Unlock()
+	for _, ent := range old {
+		if ent.cipherPath != "" {
+			_ = os.Remove(ent.cipherPath)
+		}
+	}
+}
+
+// ensureUploadParentDirs 懒建上传目标的各级远端父目录（带每连接缓存防重复 Mkdir），
+// 使深层目录树不再受 UploadPaths 60s 同步 HTTP 超时制约。
+func (s *State) ensureUploadParentDirs(ctx context.Context, conn *connState, fullDir string) error {
+	fullDir = trimSlash(fullDir)
+	if fullDir == "" {
+		return nil
+	}
+	conn.dirMu.Lock()
+	if conn.createdDirs != nil && conn.createdDirs[fullDir] {
+		conn.dirMu.Unlock()
+		return nil
+	}
+	conn.dirMu.Unlock()
+
+	parts := strings.Split(fullDir, "/")
+	cur := ""
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		cur = joinRemote(cur, seg)
+		conn.dirMu.Lock()
+		done := conn.createdDirs != nil && conn.createdDirs[cur]
+		conn.dirMu.Unlock()
+		if done {
+			continue
+		}
+		if err := conn.backend.Mkdir(ctx, cur); err != nil {
+			return err
+		}
+		conn.dirMu.Lock()
+		if conn.createdDirs == nil {
+			conn.createdDirs = make(map[string]bool)
+		}
+		conn.createdDirs[cur] = true
+		conn.dirMu.Unlock()
+	}
+	return nil
+}
+
+// runUploadTask 上传执行：懒建父目录 → 加密（同会话失败重试复用已加密容器与 IV）→
+// 安全覆盖上传（已存在目标先传临时名再原子替换，失败不损毁云端旧文件）。
 func (s *State) runUploadTask(ctx context.Context, conn *connState, task *transfer.Task, report func(float64)) error {
 	dir, ok := paths.TempDir(true)
 	if !ok {
 		return fmt.Errorf("无法创建自管临时目录 %s（拒绝回退系统临时目录）", dir)
 	}
-	return s.uploadFileVia(ctx, conn, task.LocalPath, task.RemotePath, dir, report)
+	if err := s.ensureUploadParentDirs(ctx, conn, parentRemote(task.RemotePath)); err != nil {
+		return err
+	}
+	srcInfo, err := os.Stat(task.LocalPath)
+	if err != nil {
+		return err
+	}
+	srcSize := srcInfo.Size()
+	srcMtime := srcInfo.ModTime().UnixNano()
+
+	opts := s.cfg.Queue.Options()
+	ent, reused := conn.getRetryEnc(task.ID, srcSize, srcMtime)
+	if !reused {
+		tmp, cerr := os.CreateTemp(dir, "cloudprism-upload-*.cpenc")
+		if cerr != nil {
+			return cerr
+		}
+		tmpName := tmp.Name()
+		enc := &pipeline.Encryptor{
+			Sess:    conn.sess,
+			Workers: opts.MaxWorkers,
+			Salt:    conn.getMeta().Salt, // 复用密库元信息盐，命中密钥缓存
+		}
+		if _, eerr := enc.EncryptFile(ctx, task.LocalPath, tmp, nil); eerr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return eerr
+		}
+		if cerr := tmp.Close(); cerr != nil {
+			_ = os.Remove(tmpName)
+			return cerr
+		}
+		// 判断远端是否已存在同名文件：已存在走临时目标安全覆盖，保护旧版本不被半途断网删毁
+		tmpRemote := ""
+		if exists, eerr := conn.backend.Exists(ctx, task.RemotePath); eerr == nil && exists {
+			tmpRemote = task.RemotePath + overwriteTmpSuffix
+		} else if eerr != nil && !errors.Is(eerr, storage.ErrNotFound) {
+			_ = os.Remove(tmpName)
+			return eerr
+		}
+		ent = retryCipherEntry{
+			cipherPath: tmpName,
+			tmpRemote:  tmpRemote,
+			srcSize:    srcSize,
+			srcMtimeNS: srcMtime,
+		}
+		conn.setRetryEnc(task.ID, ent)
+	}
+
+	target := task.RemotePath
+	if ent.tmpRemote != "" {
+		target = ent.tmpRemote
+	}
+	if !reused && ent.tmpRemote == "" {
+		// 首次直传目标路径前确保无残余同名对象/分卷
+		if err := s.prepareOverwrite(ctx, conn, ent.cipherPath, target); err != nil {
+			return err
+		}
+	}
+	if err := conn.backend.UploadChunked(ctx, ent.cipherPath, target, opts.Chunk, report); err != nil {
+		if ctx.Err() != nil {
+			conn.removeRetryEnc(task.ID)
+			if ent.tmpRemote != "" {
+				// 取消时尽力清理临时目标，保留原文件完整
+				_ = conn.backend.Delete(context.Background(), ent.tmpRemote)
+			}
+		}
+		return err
+	}
+	if ent.tmpRemote != "" {
+		if err := s.commitSafeOverwrite(ctx, conn, ent.tmpRemote, task.RemotePath); err != nil {
+			return err
+		}
+	}
+	conn.removeRetryEnc(task.ID)
+	invalidateCaches(conn, task.RemotePath)
+	return nil
 }
 
-// uploadFileVia 单文件上传管线（传输与文件夹同步共用）：
-// 加密阶段无进度回调（本地加密显著快于上传，Python 端同样只在分块上传
-// 阶段报进度），上传阶段转发分块进度。
+// commitSafeOverwrite 将已完整上传的临时远端对象替换到最终路径；
+// 若后端 Rename 不支持覆盖已存在目标（如百度网盘 errno=-8），回退为先删旧后改名。
+func (s *State) commitSafeOverwrite(ctx context.Context, conn *connState, tmpRemote, finalRemote string) error {
+	if err := conn.backend.Rename(ctx, tmpRemote, finalRemote); err == nil {
+		return nil
+	}
+	if err := conn.backend.Delete(ctx, finalRemote); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return err
+	}
+	if err := conn.backend.Rename(ctx, tmpRemote, finalRemote); err != nil {
+		return err
+	}
+	return nil
+}
+
+// uploadFileVia 单文件上传管线（供文件夹同步批次使用）：
+// 对已存在目标采用安全临时名上传再替换，避免中途断网损失云端旧版本。
 func (s *State) uploadFileVia(ctx context.Context, conn *connState, local, remote, tmpDir string, report func(float64)) error {
 	tmp, err := os.CreateTemp(tmpDir, "cloudprism-upload-*.cpenc")
 	if err != nil {
@@ -130,14 +332,28 @@ func (s *State) uploadFileVia(ctx context.Context, conn *connState, local, remot
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := s.prepareOverwrite(ctx, conn, tmpName, remote); err != nil {
+	exists, err := conn.backend.Exists(ctx, remote)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return err
 	}
-	if err := conn.backend.UploadChunked(ctx, tmpName, remote, opts.Chunk, report); err != nil {
-		return err
+	if exists {
+		tmpRemote := remote + overwriteTmpSuffix
+		if err := s.prepareOverwrite(ctx, conn, tmpName, tmpRemote); err != nil {
+			return err
+		}
+		if err := conn.backend.UploadChunked(ctx, tmpName, tmpRemote, opts.Chunk, report); err != nil {
+			_ = conn.backend.Delete(context.Background(), tmpRemote)
+			return err
+		}
+		if err := s.commitSafeOverwrite(ctx, conn, tmpRemote, remote); err != nil {
+			return err
+		}
+	} else {
+		if err := conn.backend.UploadChunked(ctx, tmpName, remote, opts.Chunk, report); err != nil {
+			return err
+		}
 	}
-	// 远端内容已变，派生缓存（分块读 + 缩略图）必须同步失效：它们的键是
-	// 远端路径，同尺寸覆盖既不换路径也不换大小，留着就会继续吐旧内容。
+	// 远端内容已变，派生缓存（分块读 + 缩略图）必须同步失效
 	invalidateCaches(conn, remote)
 	return nil
 }
@@ -190,44 +406,40 @@ func (s *State) enqueueTasks(conn *connState, tasks []*transfer.Task) error {
 }
 
 // UploadPaths 上传本地路径（文件或目录；目录递归展开）到远端目录。
-//
-// 展开在调用方 goroutine 同步完成（本地 walk，快）：目录先幂等 Mkdir，
-// 随后构造任务整体入队。远端文件名按加密配置变换，目录结构保留明文
-// 逻辑名（对照 app.py _upload_paths / _expand_dir_tasks）。
-//
-// 这是**唯一的两条上传通路共用的终点**：浏览器 multipart 那条先落暂存目录
-// 再把暂存根交进来，直读那条直接把用户选的绝对路径交进来。展开规则同源于
-// expandLocalPaths，两条通路保留目录结构的行为因此必然一致。
 func (s *State) UploadPaths(ctx context.Context, localPaths []string, remoteDir string) error {
+	_, err := s.UploadPathsWithIDs(ctx, localPaths, remoteDir)
+	return err
+}
+
+// syncMkdirLimit 目录数在此阈值内时在入队期同步建树（保证少量目录与空目录立即可见）；
+// 超过阈值时改由队列 worker 按路径缓存懒建树 + 后台补建空目录，彻底摆脱 60s HTTP 超时限制。
+const syncMkdirLimit = 12
+
+// UploadPathsWithIDs 上传本地路径到远端目录，返回本次入队的全部任务 ID（供前端精准绑定占位）。
+func (s *State) UploadPathsWithIDs(ctx context.Context, localPaths []string, remoteDir string) ([]int64, error) {
 	conn, err := s.requireConn()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cleanRemoteDir, err := cleanSubPath(remoteDir)
 	if err != nil {
-		return fmt.Errorf("上传目标目录非法: %w", err)
+		return nil, fmt.Errorf("上传目标目录非法: %w", err)
 	}
 	remoteDir = cleanRemoteDir
 
 	// maxFiles=0：真正入队不截断（清单预览才需要上限）。
 	files, dirs, _, err := expandLocalPaths(localPaths, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 
-	// ---- 目录解析：逻辑目录 → **唯一**密文目录 ----
-	//
-	// 目录名加密自 v1.02 起是确定性的（同一逻辑目录恒得同一密文名），所以
-	// Mkdir 建出的目录与文件父目录段天然一致。但历史密库里的目录名是随机加密
-	// 的——同一个逻辑目录可能已有多个密文名并存（正是「上传一个文件夹生成多个
-	// 文件夹」的残留），因此建目录前先看一眼远端：**已有解密后同名的目录就复用**，
-	// 而不是再造一个新的。这样重传会落回既有那棵树，而不是越传越裂。
-	//
-	// 列目录按父路径缓存，每个父目录只 ListDir 一次（走 ListDir 是为了拿到
-	// 已解密的展示名，顺带复用它「解不开就回退密文名」的容错）。
+	lazyMkdir := len(dirs) > syncMkdirLimit
+
 	dirCache := map[string]string{ // 逻辑相对路径 → 密文相对路径
 		"": "", // remoteDir 自身
 	}
@@ -250,64 +462,115 @@ func (s *State) UploadPaths(ctx context.Context, localPaths []string, remoteDir 
 		}
 		parentRemote := joinRemote(trimSlash(remoteDir), parentEnc)
 
-		idx, ok := childDirs[parentRemote]
-		if !ok {
-			idx = s.listChildDirs(opCtx, conn, parentRemote)
-			childDirs[parentRemote] = idx
-		}
-		nameEnc, existing := idx[name]
-		if !existing {
+		var nameEnc string
+		var existing bool
+		// 小目录树对每一层查已有目录（复用历史随机 nonce 目录）；大目录树仅在顶层查一次，
+		// 深层直接走确定性 EncryptDirName 本地计算，避免数百次串行 ListDir 撑爆 60s HTTP 超时。
+		if !lazyMkdir || parentRel == "" {
+			idx, ok := childDirs[parentRemote]
+			if !ok {
+				idx = s.listChildDirs(opCtx, conn, parentRemote)
+				childDirs[parentRemote] = idx
+			}
+			nameEnc, existing = idx[name]
+			if !existing {
+				nameEnc, err = s.encryptName(conn, name, false)
+				if err != nil {
+					return "", err
+				}
+				idx[name] = nameEnc
+			}
+		} else {
 			nameEnc, err = s.encryptName(conn, name, false)
 			if err != nil {
 				return "", err
 			}
-			idx[name] = nameEnc
 		}
 		enc := joinRemote(parentEnc, nameEnc)
-		// 远端目录先建（幂等；空目录不产生任务，与 Python 行为一致）。
-		// 命中既有目录时这一次 Mkdir 是纯幂等操作——Local/WebDAV/百度三后端
-		// 都把它当成功，无需先探测存在性。
-		if mErr := conn.backend.Mkdir(opCtx, joinRemote(conn.vaultPath, joinRemote(trimSlash(remoteDir), enc))); mErr != nil {
-			return "", mErr
+		fullDir := joinRemote(conn.vaultPath, joinRemote(trimSlash(remoteDir), enc))
+		if !lazyMkdir {
+			if mErr := conn.backend.Mkdir(opCtx, fullDir); mErr != nil {
+				return "", mErr
+			}
+			conn.dirMu.Lock()
+			if conn.createdDirs == nil {
+				conn.createdDirs = make(map[string]bool)
+			}
+			conn.createdDirs[trimSlash(fullDir)] = true
+			conn.dirMu.Unlock()
 		}
 		dirCache[rel] = enc
 		return enc, nil
 	}
 
+	var deferredDirs []string
 	for _, d := range dirs {
-		if _, err := resolveDir(d); err != nil {
-			return err
+		enc, derr := resolveDir(d)
+		if derr != nil {
+			return nil, derr
+		}
+		if lazyMkdir {
+			deferredDirs = append(deferredDirs, joinRemote(conn.vaultPath, joinRemote(trimSlash(remoteDir), enc)))
 		}
 	}
 
 	tasks := make([]*transfer.Task, 0, len(files))
+	ids := make([]int64, 0, len(files))
 	for _, f := range files {
-		// 父目录先用同一个解析器落地（保证与 Mkdir 用的是同一个密文名），
-		// 末段文件名再单独加密一次并加 .cpenc
 		parentRel, base := splitRelTail(f.rel)
-		parentEnc, err := resolveDir(parentRel)
-		if err != nil {
-			return err
+		parentEnc, derr := resolveDir(parentRel)
+		if derr != nil {
+			return nil, derr
 		}
-		leaf, err := s.encryptName(conn, base, true)
-		if err != nil {
-			return err
+		leaf, eerr := s.encryptName(conn, base, true)
+		if eerr != nil {
+			return nil, eerr
 		}
-		// 与 Mkdir/下载一致：先拼 vaultPath 前缀（子库密库时上传目标在库内）。
-		// 自底向上拼，避开 parentEnc 为空串（文件直接落在 remoteDir 下）时
-		// joinRemote 会多出一个尾斜杠。
-		remote := joinRemote(conn.vaultPath,
-			joinRemote(trimSlash(remoteDir), joinRemote(parentEnc, leaf)))
+		uiParentDir := joinRemote(trimSlash(remoteDir), parentEnc)
+		remote := joinRemote(conn.vaultPath, joinRemote(uiParentDir, leaf))
 		t := transfer.NewTask(f.local, remote, transfer.DirUpload)
-		t.RemoteDir = trimSlash(remoteDir) // UI 目录 remote（根=空串）：前端刷新判定用
+		// 记录文件真实父目录（UI 相对密库根路径），使深层目录多端协同刷新更精准
+		t.RemoteDir = uiParentDir
 		t.DisplayName = base
-		// 预先记录本地大小，避免后续入队阶段重复 os.Stat
 		if st, sErr := os.Stat(f.local); sErr == nil {
 			t.TotalBytes = st.Size()
 		}
 		tasks = append(tasks, t)
+		ids = append(ids, t.ID)
 	}
-	return s.enqueueTasks(conn, tasks)
+	if err := s.enqueueTasks(conn, tasks); err != nil {
+		return nil, err
+	}
+	if len(dirs) > 0 && !lazyMkdir {
+		s.bumpDirSeq()
+	}
+	if len(deferredDirs) > 0 {
+		// 大目录树后台补建所有目录（含空目录），绑定会话 connCtx，锁库即中止
+		bgCtx := conn.connCtx
+		if bgCtx == nil {
+			bgCtx = context.Background()
+		}
+		go func(list []string) {
+			defer func() {
+				if rec := recover(); rec != nil && s.cfg.Log != nil {
+					s.cfg.Log.Error("后台目录建树异常恢复", "panic", rec)
+				}
+			}()
+			createdAny := false
+			for _, fd := range list {
+				if bgCtx.Err() != nil {
+					return
+				}
+				if err := s.ensureUploadParentDirs(bgCtx, conn, fd); err == nil {
+					createdAny = true
+				}
+			}
+			if createdAny {
+				s.bumpDirSeq()
+			}
+		}(deferredDirs)
+	}
+	return ids, nil
 }
 
 // splitRelTail 把逻辑相对路径拆成（父逻辑路径, 末段）。
@@ -378,19 +641,44 @@ func (s *State) RetryTask(id int64) error {
 	return nil
 }
 
+// CancelTask 取消单个等待中或进行中的任务（清理其重试加密容器并更新续传记录）。
+func (s *State) CancelTask(id int64) bool {
+	ok := s.cfg.Queue.CancelTask(id)
+	s.mu.RLock()
+	conn := s.conn
+	s.mu.RUnlock()
+	if conn != nil {
+		conn.removeRetryEnc(id)
+	}
+	s.persistPending()
+	return ok
+}
+
 // CancelAll 取消全部进行中/等待中的任务（运行中任务在分块边界停止）。
 func (s *State) CancelAll() {
 	s.cfg.Queue.CancelAll()
+	s.mu.RLock()
+	conn := s.conn
+	s.mu.RUnlock()
+	if conn != nil {
+		conn.clearAllRetryEnc()
+	}
 	s.persistPending()
 }
 
-// ClearFinished 清空终态任务（done/failed/cancelled）的记录，并回收失败上传留存的暂存文件。
+// ClearFinished 清空终态任务（done/failed/cancelled）的记录，并回收失败上传留存的暂存文件与重试容器。
 func (s *State) ClearFinished() {
+	s.mu.RLock()
+	conn := s.conn
+	s.mu.RUnlock()
 	for _, t := range s.cfg.Queue.AllTasks() {
 		snap := t.Snapshot()
 		if snap.Direction == transfer.DirUpload &&
 			(snap.State == transfer.StateDone || snap.State == transfer.StateFailed || snap.State == transfer.StateCancelled) {
 			reapStagedUpload(snap.LocalPath)
+			if conn != nil {
+				conn.removeRetryEnc(snap.ID)
+			}
 		}
 	}
 	s.cfg.Queue.RemoveFinished()

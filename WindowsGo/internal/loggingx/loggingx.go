@@ -254,3 +254,44 @@ func (r *rotator) Close() error {
 	r.file = nil
 	return err
 }
+
+// ReadTail 读取 dataDir/logs/cloudprism.log 末尾最多 maxBytes 字节（日志文件写入时已全量脱敏），
+// 供本机「设置 → 关于」界面查看诊断信息；返回 (内容, 日志文件路径, 错误)。
+func ReadTail(dataDir string, maxBytes int) (string, string, error) {
+	if maxBytes <= 0 || maxBytes > 256<<10 {
+		maxBytes = 64 << 10
+	}
+	logPath := filepath.Join(dataDir, "logs", FileName)
+	f, err := os.Open(logPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", logPath, nil
+		}
+		return "", logPath, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", logPath, err
+	}
+	size := st.Size()
+	start := int64(0)
+	if size > int64(maxBytes) {
+		start = size - int64(maxBytes)
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "", logPath, err
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+	if err != nil {
+		return "", logPath, err
+	}
+	text := string(buf)
+	// 从中间截断时跳过残缺首行，保持行对齐与 UTF-8 整洁
+	if start > 0 {
+		if idx := strings.IndexByte(text, '\n'); idx >= 0 && idx+1 < len(text) {
+			text = text[idx+1:]
+		}
+	}
+	return text, logPath, nil
+}

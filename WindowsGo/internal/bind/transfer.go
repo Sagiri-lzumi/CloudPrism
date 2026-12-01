@@ -41,6 +41,23 @@ func (t *Transfer) Retry(id int64) error {
 	return nil
 }
 
+// UploadWithIDs 上传本地文件/目录到远端目录，返回入队任务 ID 列表供前端精准绑定占位。
+func (t *Transfer) UploadWithIDs(localPaths []string, remoteDir string) ([]int64, error) {
+	t.st.Activity()
+	ids, err := t.st.UploadPathsWithIDs(t.ctx.Context(), localPaths, remoteDir)
+	if err != nil {
+		return nil, Wrap(err)
+	}
+	return ids, nil
+}
+
+// Cancel 取消单个等待中或进行中的任务。
+func (t *Transfer) Cancel(id int64) error {
+	t.st.Activity()
+	t.st.CancelTask(id)
+	return nil
+}
+
 // CancelAll 取消全部在飞/等待任务（已完成的保留供清理）。
 func (t *Transfer) CancelAll() error {
 	t.st.Activity()

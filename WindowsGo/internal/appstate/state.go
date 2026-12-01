@@ -55,6 +55,15 @@ type Config struct {
 	Emit func(name string, data any)
 }
 
+// retryCipherEntry 记录同会话上传任务失败后保留的已加密暂存容器与临时远端目标，
+// 使自动重试或手动重试跳过重复加密并沿已传字节/分卷断点续传。
+type retryCipherEntry struct {
+	cipherPath string // data/tmp 下的加密容器临时路径
+	tmpRemote  string // 覆盖上传使用的临时远端路径（空表示直传目标路径）
+	srcSize    int64
+	srcMtimeNS int64
+}
+
 // connState 一次成功连接的全部上下文（nil 表示未连接）。
 type connState struct {
 	sess      *session.Session
@@ -67,6 +76,18 @@ type connState struct {
 	kind      string // local / webdav / baidu
 	connected time.Time
 	queueGen  uint64 // 连接绑定时对应的传输队列代际号，供原子入队防跨库污染
+
+	// connCtx 绑定本次密库连接生命周期：锁库/切库立即取消，打断在飞的 ExportRemote / ThumbURL / MediaURL。
+	connCtx    context.Context
+	connCancel context.CancelFunc
+
+	// dirMu/createdDirs 缓存本连接已建好的远端目录，支撑队列 worker 懒建树避免 60s HTTP 超时。
+	dirMu       sync.Mutex
+	createdDirs map[string]bool
+
+	// retryMu/retryEnc 缓存同会话失败上传任务的已加密临时容器，供重试复用（锁库/清理时必删）。
+	retryMu  sync.Mutex
+	retryEnc map[int64]retryCipherEntry
 
 	engine *vault.SyncEngine // 文件夹同步引擎（随连接创建）
 
@@ -144,6 +165,10 @@ type State struct {
 	lastActive    time.Time
 	autoLockStop  chan struct{}
 	activeUploads atomic.Int32
+
+	// dirSeq 单调递增的目录变更序号：建目录/重命名/上传完成/删除完成/同步落库时递增，
+	// 随 Snapshot 广播，驱动多端/多标签协同静默刷新目录列表与已展开目录树。
+	dirSeq atomic.Uint64
 
 	// 解锁防爆破限流器（authlimit.go）：控制并发 PBKDF2 槽位与连续输错退避。
 	unlockLim *unlockLimiter
@@ -256,10 +281,16 @@ type Snapshot struct {
 
 	Sync SyncStatus `json:"sync"`
 
-	StatsDone   bool  `json:"statsDone"`
-	StatsTotal  int64 `json:"statsTotal"`
-	StatsFiles  int64 `json:"statsFiles"`
-	StatsFailed bool  `json:"statsFailed"`
+	StatsDone   bool   `json:"statsDone"`
+	StatsTotal  int64  `json:"statsTotal"`
+	StatsFiles  int64  `json:"statsFiles"`
+	StatsFailed bool   `json:"statsFailed"`
+	DirSeq      uint64 `json:"dirSeq"` // 目录变更单调序号（多端协同刷新信号）
+}
+
+// bumpDirSeq 递增目录变更序号，驱动前端多端协同刷新目录列表与目录树。
+func (s *State) bumpDirSeq() {
+	s.dirSeq.Add(1)
 }
 
 // Snapshot 取当前全局状态（轻量拼接，10Hz 调用无压力）。
@@ -275,6 +306,7 @@ func (s *State) Snapshot() Snapshot {
 		StatsTotal:  s.statsTotal,
 		StatsFiles:  s.statsFiles,
 		StatsFailed: s.statsFailed,
+		DirSeq:      s.dirSeq.Load(),
 	}
 	if c := s.conn; c != nil {
 		meta := c.getMeta()
@@ -376,6 +408,23 @@ func contextWithTimeout(parent context.Context, d time.Duration) (context.Contex
 		parent = context.Background()
 	}
 	return context.WithTimeout(parent, d)
+}
+
+// mergeConnCtx 合并调用方 ctx 与密库会话级 connCtx：任意一方取消（如锁库、进程退出或客户端断连）
+// 都会立即中断操作，防止 ExportRemote / ThumbURL / MediaURL 在锁库后继续运行。
+func mergeConnCtx(parent context.Context, conn *connState) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if conn != nil && conn.connCtx != nil {
+		stop := context.AfterFunc(conn.connCtx, cancel)
+		return ctx, func() {
+			stop()
+			cancel()
+		}
+	}
+	return ctx, cancel
 }
 
 func hexPrefix(b []byte) string {

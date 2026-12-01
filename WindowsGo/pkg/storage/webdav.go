@@ -65,13 +65,14 @@ func NewWebDAV(baseURL, user, pass string) (*WebDAV, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("%w: WebDAV 地址 %q 无法解析: %v", ErrBackend, baseURL, err)
+		return nil, fmt.Errorf("%w: WebDAV 地址无法解析: %v", ErrBackend, err)
 	}
+	redacted := u.Redacted()
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("%w: WebDAV 地址 %q 必须为 http(s)://", ErrBackend, baseURL)
+		return nil, fmt.Errorf("%w: WebDAV 地址 %q 必须为 http(s)://", ErrBackend, redacted)
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("%w: WebDAV 地址 %q 缺少主机名", ErrBackend, baseURL)
+		return nil, fmt.Errorf("%w: WebDAV 地址 %q 缺少主机名", ErrBackend, redacted)
 	}
 
 	return &WebDAV{
@@ -130,10 +131,10 @@ func (b *WebDAV) remoteURL(path string) string {
 }
 
 // newRequest 构造带认证与取消信号的请求。
-func (b *WebDAV) newRequest(ctx context.Context, method, url string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+func (b *WebDAV) newRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: 构造 %s 请求 %s 失败: %v", ErrBackend, method, url, err)
+		return nil, fmt.Errorf("%w: 构造 %s 请求 %s 失败: %v", ErrBackend, method, redactURLString(rawURL), err)
 	}
 	if b.user != "" {
 		req.SetBasicAuth(b.user, b.pass)
@@ -141,9 +142,9 @@ func (b *WebDAV) newRequest(ctx context.Context, method, url string, body io.Rea
 	return req, nil
 }
 
-// statusErr 包装非预期 HTTP 状态码为 ErrBackend。
-func statusErr(method, url string, code int) error {
-	return fmt.Errorf("%w: %s %s 失败：HTTP %d", ErrBackend, method, url, code)
+// statusErr 包装非预期 HTTP 状态码为 ErrBackend（自动脱敏 URL 凭据）。
+func statusErr(method, rawURL string, code int) error {
+	return fmt.Errorf("%w: %s %s 失败：HTTP %d", ErrBackend, method, redactURLString(rawURL), code)
 }
 
 // ---------------------------------------------------------------------------
@@ -184,7 +185,10 @@ func (b *WebDAV) ListDir(ctx context.Context, path string) ([]Entry, error) {
 		`<D:prop><D:resourcetype/><D:getcontentlength/><D:displayname/></D:prop>` +
 		`</D:propfind>`
 
-	req, err := b.newRequest(ctx, "PROPFIND", url, strings.NewReader(body))
+	reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+	defer stop()
+
+	req, err := b.newRequest(reqCtx, "PROPFIND", url, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +197,7 @@ func (b *WebDAV) ListDir(ctx context.Context, path string) ([]Entry, error) {
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: PROPFIND %s 失败: %v", ErrBackend, url, err)
+		return nil, fmt.Errorf("%w: PROPFIND %s 失败: %v", ErrBackend, redactURLString(url), err)
 	}
 	defer resp.Body.Close()
 
@@ -201,7 +205,7 @@ func (b *WebDAV) ListDir(ctx context.Context, path string) ([]Entry, error) {
 		return nil, statusErr("PROPFIND", url, resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(newWatchdogReader(resp.Body, feed, nil))
 	if err != nil {
 		return nil, fmt.Errorf("%w: 读取 PROPFIND 响应失败: %v", ErrBackend, err)
 	}
@@ -294,7 +298,7 @@ func (b *WebDAV) GetSize(ctx context.Context, path string) (int64, error) {
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("%w: HEAD %s 失败: %v", ErrBackend, url, err)
+		return 0, fmt.Errorf("%w: HEAD %s 失败: %v", ErrBackend, redactURLString(url), err)
 	}
 	resp.Body.Close()
 
@@ -327,8 +331,11 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 	if start < 0 || end < start {
 		return nil, fmt.Errorf("%w: [%d, %d]", ErrRange, start, end)
 	}
+	reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+	defer stop()
+
 	url := b.remoteURL(path)
-	req, err := b.newRequest(ctx, http.MethodGet, url, nil)
+	req, err := b.newRequest(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +343,7 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: GET Range %s 失败: %v", ErrBackend, url, err)
+		return nil, fmt.Errorf("%w: GET Range %s 失败: %v", ErrBackend, redactURLString(url), err)
 	}
 	defer resp.Body.Close()
 
@@ -344,7 +351,7 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 	case http.StatusNotFound:
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	case http.StatusPartialContent:
-		data, err := io.ReadAll(resp.Body)
+		data, err := io.ReadAll(newWatchdogReader(resp.Body, feed, nil))
 		if err != nil {
 			return nil, fmt.Errorf("%w: 读取 %s 响应失败: %v", ErrBackend, path, err)
 		}
@@ -355,7 +362,7 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 		// 一段。Go 端只读到 end+1 字节即止 —— 结果语义完全一致
 		// （长度不足照样报错），内存占用从 O(文件) 降到 O(请求段)。
 		need := end + 1
-		data, err := io.ReadAll(io.LimitReader(resp.Body, need))
+		data, err := io.ReadAll(newWatchdogReader(io.LimitReader(resp.Body, need), feed, nil))
 		if err != nil {
 			return nil, fmt.Errorf("%w: 读取 %s 响应失败: %v", ErrBackend, path, err)
 		}
@@ -459,16 +466,33 @@ func (b *WebDAV) UploadChunked(
 		partLen := min64(int64(chunk), total-pos)
 		end := pos + partLen - 1
 		partStart := pos
-		req, rerr := b.newRequest(ctx, http.MethodPut, url, io.NewSectionReader(f, partStart, partLen))
+		// 单次 PUT 挂接空闲喂狗看门狗 + 字节级流式进度上报：即使单文件 <=64/256MiB
+		// 整块 PUT，界面进度条也会实时平滑推进（上限留 0.99 直至服务端回 2xx 才落定）。
+		reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+		onBytes := func(sent int64) {
+			if sent > partLen {
+				sent = partLen
+			}
+			v := float64(partStart+sent) / float64(total)
+			capV := float64(partStart+partLen) / float64(total)
+			if v >= capV && capV >= 1.0 {
+				v = 0.99
+			}
+			emit(v)
+		}
+		bodyReader := newWatchdogReader(io.NewSectionReader(f, partStart, partLen), feed, onBytes)
+		req, rerr := b.newRequest(reqCtx, http.MethodPut, url, bodyReader)
 		if rerr != nil {
+			stop()
 			return rerr
 		}
 		req.ContentLength = partLen
 		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(io.NewSectionReader(f, partStart, partLen)), nil
+			return io.NopCloser(newWatchdogReader(io.NewSectionReader(f, partStart, partLen), feed, onBytes)), nil
 		}
 		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", pos, end, total))
 		resp, perr := b.client.Do(req)
+		stop()
 		if perr != nil {
 			return fmt.Errorf("%w: PUT 分块 [%d-%d] 失败: %v", ErrBackend, pos, end, perr)
 		}
@@ -545,16 +569,31 @@ func (b *WebDAV) UploadRange(
 		want := min64(int64(DefaultChunk), length-pos)
 		end := pos + want - 1
 		partOff := off + pos
-		req, rerr2 := b.newRequest(ctx, http.MethodPut, url, io.NewSectionReader(src, partOff, want))
+		partPos := pos
+		reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+		onBytes := func(sent int64) {
+			if sent > want {
+				sent = want
+			}
+			v := float64(partPos+sent) / float64(length)
+			if v >= 1.0 {
+				v = 0.99
+			}
+			emit(v)
+		}
+		req, rerr2 := b.newRequest(reqCtx, http.MethodPut, url,
+			newWatchdogReader(io.NewSectionReader(src, partOff, want), feed, onBytes))
 		if rerr2 != nil {
+			stop()
 			return rerr2
 		}
 		req.ContentLength = want
 		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(io.NewSectionReader(src, partOff, want)), nil
+			return io.NopCloser(newWatchdogReader(io.NewSectionReader(src, partOff, want), feed, onBytes)), nil
 		}
 		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", pos, end, length))
 		resp, perr := b.client.Do(req)
+		stop()
 		if perr != nil {
 			return fmt.Errorf("%w: PUT 分卷 [%d-%d] 失败: %v", ErrBackend, pos, end, perr)
 		}
@@ -579,7 +618,7 @@ func (b *WebDAV) Mkdir(ctx context.Context, path string) error {
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: MKCOL %s 失败: %v", ErrBackend, url, err)
+		return fmt.Errorf("%w: MKCOL %s 失败: %v", ErrBackend, redactURLString(url), err)
 	}
 	resp.Body.Close()
 	switch resp.StatusCode {
@@ -604,7 +643,7 @@ func (b *WebDAV) Rename(ctx context.Context, old, new string) error {
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: MOVE %s 失败: %v", ErrBackend, src, err)
+		return fmt.Errorf("%w: MOVE %s 失败: %v", ErrBackend, redactURLString(src), err)
 	}
 	resp.Body.Close()
 	switch resp.StatusCode {
@@ -625,7 +664,7 @@ func (b *WebDAV) Delete(ctx context.Context, path string) error {
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: DELETE %s 失败: %v", ErrBackend, url, err)
+		return fmt.Errorf("%w: DELETE %s 失败: %v", ErrBackend, redactURLString(url), err)
 	}
 	resp.Body.Close()
 	switch resp.StatusCode {
@@ -647,7 +686,7 @@ func (b *WebDAV) Exists(ctx context.Context, path string) (bool, error) {
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("%w: HEAD %s 失败: %v", ErrBackend, url, err)
+		return false, fmt.Errorf("%w: HEAD %s 失败: %v", ErrBackend, redactURLString(url), err)
 	}
 	resp.Body.Close()
 	switch {

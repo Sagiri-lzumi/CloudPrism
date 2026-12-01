@@ -455,15 +455,27 @@ func (s *Store) writeChunks(e *entry, start int64, data []byte) int64 {
 			continue
 		}
 		relFrom := from - base
-		if !writeAt(s.writePath(e, chunk), data[from-start:to-start+1], relFrom) {
+		partPath := s.writePath(e, chunk)
+		beforeDisk := fileSize(partPath)
+		wroteOK, sparseOK := writeAt(partPath, data[from-start:to-start+1], relFrom)
+		if !wroteOK {
 			s.warn("写入缓存块失败", nil, e.remote)
 			continue
 		}
 		before := coveredBytes(chunk.Cov)
 		chunk.Cov = mergeInterval(chunk.Cov, interval{Start: relFrom, End: to - base + 1})
 		after := coveredBytes(chunk.Cov)
-		if after > before {
-			added += after - before
+		delta := after - before
+		// 若底层未启用稀疏文件（如 exFAT 或未注入稀疏钩子），磁盘实际可能被写实到最大偏移，
+		// 取 max(覆盖净增量, 文件实际增量) 保守记账，防止大视频 Seek 尾部导致严重低估占空。
+		if !sparseOK && relFrom > 0 {
+			afterDisk := fileSize(partPath)
+			if diskDelta := afterDisk - beforeDisk; diskDelta > delta {
+				delta = diskDelta
+			}
+		}
+		if delta > 0 {
+			added += delta
 		}
 		if covers(chunk.Cov, 0, chunk.Len) {
 			// 整块补齐：去掉 .part 后缀转正，元信息不再需要覆盖区间
@@ -861,26 +873,31 @@ func readAt(path string, buf []byte, off int64) bool {
 	return err == nil && n == len(buf)
 }
 
-// writeAt 把 data 写到文件的 off 偏移（不存在则创建，允许稀疏增长）。
-func writeAt(path string, data []byte, off int64) bool {
+// writeAt 把 data 写到文件的 off 偏移（不存在则创建；尽量标记稀疏文件防止 Seek 空洞写实占空）。
+// 返回 (ok, sparseApplied)：当底层文件系统不支持稀疏文件时（如 FAT32/exFAT）由调用方按文件实际长度保守记账。
+func writeAt(path string, data []byte, off int64) (bool, bool) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer f.Close()
+	sparseOK := false
+	if SetSparseFunc != nil {
+		if err := SetSparseFunc(f); err == nil {
+			sparseOK = true
+		}
+	}
 	n, err := f.WriteAt(data, off)
-	return err == nil && n == len(data)
+	return err == nil && n == len(data), sparseOK
 }
 
-// promote 把 ".part" 临时文件转正；失败返回 false（保持未完成状态）。
+// promote 把 ".part" 临时文件原子转正；失败返回 false（保持未完成状态）。
 func promote(path string) bool {
 	part := path + partSuffix
 	if !fileExists(part) {
 		return fileExists(path) // 已经是转正状态
 	}
-	// Windows 上 rename 覆盖已存在目标会失败，先删目标
-	_ = os.Remove(path)
-	return os.Rename(part, path) == nil
+	return atomicReplaceFile(part, path) == nil
 }
 
 func min64(a, b int64) int64 {

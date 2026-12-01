@@ -82,7 +82,9 @@ func main() {
 	}
 
 	app := NewApp()
-	app.holder.Set(context.Background())
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+	app.holder.Set(rootCtx)
 	for _, p := range cfgProblems {
 		app.log.Warn("启动配置回退", "problem", p, "file", paths.LaunchConfigFile())
 	}
@@ -127,8 +129,45 @@ func main() {
 
 	// goroutine 里开始服务（阻塞直到 Shutdown）。
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				app.log.Error("Web 服务协程异常恢复", "panic", rec)
+			}
+		}()
 		if err := srv.Serve(); err != nil && err != http.ErrServerClosed {
 			app.log.Error("Web 服务异常退出", "err", err)
+		}
+	}()
+
+	// 定时刷新系统托盘悬停提示（显示连接状态与活跃传输任务数）。
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				app.log.Error("托盘状态刷新协程异常恢复", "panic", rec)
+			}
+		}()
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		lastTip := ""
+		for {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-t.C:
+				snap := app.st.Snapshot()
+				tip := "CloudPrism · 未连接"
+				if snap.Connected {
+					if snap.TransferActive && snap.TransferTasks > 0 {
+						tip = fmt.Sprintf("CloudPrism · %s（%d 项传输中）", snap.VaultName, snap.TransferTasks)
+					} else {
+						tip = "CloudPrism · 已连接：" + snap.VaultName
+					}
+				}
+				if tip != lastTip {
+					lastTip = tip
+					tray.SetTooltip(tip)
+				}
+			}
 		}
 	}()
 
@@ -154,12 +193,19 @@ func main() {
 	}()
 
 	// 托盘占主 goroutine（Windows 消息循环要求）；HTTP server 已在 goroutine。
-	// onQuit 只负责通知主流程：**结束托盘消息循环是 tray 包的事**（点「退出」即
-	// systray.Quit）。少了那一步 tray.Run 永不返回，下面那句 <-quitCh 就永远执行
-	// 不到 —— 用户看到的就是「点托盘『退出』没反应、进程退不掉」（2026-09-21 修）。
-	tray.Run(
+	// 若仍有在途传输/删除任务，点击托盘「退出」前弹出确认框防止误退出。
+	tray.RunWithConfirm(
 		func() { _ = win.OpenURL(url) }, // 打开界面
 		func() { app.st.LockVault() },   // 锁定密库
+		func() bool {
+			if !app.st.Queue().HasActive() {
+				return true
+			}
+			return win.ConfirmMessage(
+				"确认退出 CloudPrism",
+				"当前仍有传输或删除任务正在进行中，立即退出将中断这些任务。\n\n确定要退出吗？",
+			)
+		},
 		// 退出：托盘消息循环已由 tray 包结束，这里只通知主流程收尾。
 		func() {
 			select {
@@ -172,8 +218,9 @@ func main() {
 	// 主流程阻塞在 quitCh：托盘「退出」/ /api/app/quit / SIGINT 三路任一触发。
 	<-quitCh
 
-	// 优雅收尾：停 HTTP（带超时）→ 锁库 → 关日志 → 移除托盘。
+	// 优雅收尾：先取消根 ctx（立即中断导出/长连接请求）→ 停 HTTP → 锁库等待 worker 退出 → 关日志 → 移除托盘。
 	app.log.Info("CloudPrism 退出中")
+	rootCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)

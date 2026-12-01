@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,13 +21,14 @@ import (
 // 磁盘缓存文件扩展名与 GCM 载荷布局（对照 thumbnail.py:105-115）：
 // 文件 = nonce(12) + tag(16) + 密文；文件名 = <sha256hex>.cthumb。
 const (
-	cacheExt           = ".cthumb"
-	nonceLen           = 12
-	gcmTagLen          = 16
-	defaultMaxMem      = 200             // 内存 LRU 上限（对照 thumbnail.py:53）
-	defaultNegTTL      = 5 * time.Minute // 不可解码/超限图负缓存时长，防列表反复重下
-	defaultMaxNeg      = 512             // 负缓存条目上限
-	maxConcurrentFetch = 6               // 缩略图远端拉取并发上限，避免突发打满带宽
+	cacheExt            = ".cthumb"
+	nonceLen            = 12
+	gcmTagLen           = 16
+	defaultMaxMem       = 200             // 内存 LRU 上限（对照 thumbnail.py:53）
+	defaultMaxDiskBytes = 64 << 20        // 单密库缩略图磁盘缓存默认上限 64 MiB，防无限增长
+	defaultNegTTL       = 5 * time.Minute // 不可解码/超限图负缓存时长，防列表反复重下
+	defaultMaxNeg       = 512             // 负缓存条目上限
+	maxConcurrentFetch  = 6               // 缩略图远端拉取并发上限，避免突发打满带宽
 )
 
 // negEntry 记录某远端路径的失败负缓存（仅缓存格式/超限等确定性失败，不缓存网络故障）。
@@ -57,28 +60,117 @@ type Cache struct {
 	sess *session.Session
 	dir  string
 
-	mu       sync.Mutex
-	key      []byte // 惰性派生（PBKDF2 较重）
-	clearGen uint64 // 失效/清空代际：防单飞在途拉取在删图/清缓存后回写陈旧缩略图
-	mem      map[string][]byte
-	paths    map[string]string       // key -> remotePath（支持目录重命名/删除按前缀失效）
-	order    []string                // LRU 顺序（队尾最新）
-	failed   map[string]negEntry     // 失败负缓存（key=KeyFor(remote)）
-	inflight map[string]*thumbFlight // 并发去重单飞表
-	sem      chan struct{}           // 远端拉取并发闸门
+	mu           sync.Mutex
+	key          []byte // 惰性派生（PBKDF2 较重）
+	clearGen     uint64 // 失效/清空代际：防单飞在途拉取在删图/清缓存后回写陈旧缩略图
+	maxDiskBytes int64  // 磁盘缩略图配额上限（字节，<=0 表示不限）
+	writesSince  int    // 节流触发磁盘淘汰计数，避免每次落盘全扫目录
+	mem          map[string][]byte
+	paths        map[string]string       // key -> remotePath（支持目录重命名/删除按前缀失效）
+	order        []string                // LRU 顺序（队尾最新）
+	failed       map[string]negEntry     // 失败负缓存（key=KeyFor(remote)）
+	inflight     map[string]*thumbFlight // 并发去重单飞表
+	sem          chan struct{}           // 远端拉取并发闸门
 }
 
-// NewCache 构造缓存；dir 为磁盘缓存目录（上层传 data/thumb-cache）。
+// NewCache 构造缓存；dir 为磁盘缓存目录（上层传 data/cache/thumbs/<scope>）。
 func NewCache(sess *session.Session, dir string) *Cache {
 	return &Cache{
-		sess:     sess,
-		dir:      dir,
-		mem:      make(map[string][]byte, defaultMaxMem),
-		paths:    make(map[string]string, defaultMaxMem),
-		order:    make([]string, 0, defaultMaxMem),
-		failed:   make(map[string]negEntry),
-		inflight: make(map[string]*thumbFlight),
-		sem:      make(chan struct{}, maxConcurrentFetch),
+		sess:         sess,
+		dir:          dir,
+		maxDiskBytes: defaultMaxDiskBytes,
+		mem:          make(map[string][]byte, defaultMaxMem),
+		paths:        make(map[string]string, defaultMaxMem),
+		order:        make([]string, 0, defaultMaxMem),
+		failed:       make(map[string]negEntry),
+		inflight:     make(map[string]*thumbFlight),
+		sem:          make(chan struct{}, maxConcurrentFetch),
+	}
+}
+
+// SetMaxDiskBytes 设置磁盘缩略图缓存配额（字节）并按需触发 LRU 淘汰。
+func (c *Cache) SetMaxDiskBytes(limit int64) {
+	c.mu.Lock()
+	c.maxDiskBytes = limit
+	c.mu.Unlock()
+	if limit > 0 {
+		c.enforceDiskLimit()
+	}
+}
+
+// DiskStats 统计当前作用域缩略图目录中 .cthumb 加密文件的总字节数与条目数。
+func (c *Cache) DiskStats() (totalBytes int64, entries int) {
+	c.mu.Lock()
+	dir := c.dir
+	c.mu.Unlock()
+	if dir == "" {
+		return 0, 0
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), cacheExt) {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			totalBytes += info.Size()
+			entries++
+		}
+	}
+	return totalBytes, entries
+}
+
+// enforceDiskLimit 检查磁盘缩略图占用是否超出配额；超出时按 ModTime 最旧优先淘汰至 85% 水位。
+func (c *Cache) enforceDiskLimit() {
+	c.mu.Lock()
+	dir := c.dir
+	limit := c.maxDiskBytes
+	c.mu.Unlock()
+	if dir == "" || limit <= 0 {
+		return
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type diskItem struct {
+		path  string
+		size  int64
+		mtime time.Time
+	}
+	var items []diskItem
+	var total int64
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), cacheExt) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		sz := info.Size()
+		total += sz
+		items = append(items, diskItem{
+			path:  filepath.Join(dir, e.Name()),
+			size:  sz,
+			mtime: info.ModTime(),
+		})
+	}
+	if total <= limit {
+		return
+	}
+	// 按修改时间升序（最久未访问在前）淘汰至 85% 目标水位，减少频繁触发
+	sort.Slice(items, func(i, j int) bool { return items[i].mtime.Before(items[j].mtime) })
+	target := limit * 85 / 100
+	for _, it := range items {
+		if total <= target {
+			break
+		}
+		if os.Remove(it.path) == nil {
+			total -= it.size
+		}
 	}
 }
 
@@ -424,11 +516,20 @@ func (c *Cache) writeDiskIfGen(key string, data []byte, gen uint64, checkGen boo
 		return
 	}
 	_ = os.WriteFile(filepath.Join(c.dir, key+cacheExt), blob, 0o600)
+	c.writesSince++
+	needEvict := c.maxDiskBytes > 0 && c.writesSince >= 20
+	if needEvict {
+		c.writesSince = 0
+	}
+	if needEvict {
+		go c.enforceDiskLimit()
+	}
 }
 
 // readDisk 读盘解密；损坏/篡改/缺失返回 nil（对照 thumbnail.py:119-131）。
 func (c *Cache) readDisk(key string) []byte {
-	blob, err := os.ReadFile(filepath.Join(c.dir, key+cacheExt))
+	fullPath := filepath.Join(c.dir, key+cacheExt)
+	blob, err := os.ReadFile(fullPath)
 	if err != nil {
 		return nil
 	}
@@ -447,6 +548,11 @@ func (c *Cache) readDisk(key string) []byte {
 	plain, err := aead.Open(nil, blob[:nonceLen], blob[nonceLen:], nil)
 	if err != nil {
 		return nil // tag 校验失败：缓存损坏或密钥不匹配
+	}
+	// 命中磁盘缩略图时惰性刷新 mtime（超过 1 小时才写一次），支撑磁盘 LRU 淘汰准确性
+	if st, err := os.Stat(fullPath); err == nil && time.Since(st.ModTime()) > time.Hour {
+		now := time.Now()
+		_ = os.Chtimes(fullPath, now, now)
 	}
 	return plain
 }

@@ -40,12 +40,24 @@ func clickQuit(onQuit func()) {
 	}
 }
 
+// SetTooltip 动态刷新系统托盘悬停提示（显示连接状态与活跃传输任务数）。
+func SetTooltip(text string) {
+	if text != "" {
+		systray.SetTooltip(text)
+	}
+}
+
 // Run 启动托盘消息循环（阻塞直到 Quit 调用）。onReady 里建菜单：
 //
 //	打开界面 → onOpen
 //	锁定密库 → onLock
 //	退出     → onQuit（本包已先结束消息循环，onQuit 只需通知调用方收尾）
 func Run(onOpen, onLock, onQuit func()) {
+	RunWithConfirm(onOpen, onLock, nil, onQuit)
+}
+
+// RunWithConfirm 与 Run 相同，但在点击「退出」前先调 confirmQuit（返回 false 则取消退出）。
+func RunWithConfirm(onOpen, onLock func(), confirmQuit func() bool, onQuit func()) {
 	systray.Run(func() {
 		systray.SetTitle("CloudPrism")
 		systray.SetTooltip("CloudPrism 端到端加密云盘")
@@ -66,6 +78,9 @@ func Run(onOpen, onLock, onQuit func()) {
 						onLock()
 					}
 				case <-mQuit.ClickedCh:
+					if confirmQuit != nil && !confirmQuit() {
+						continue
+					}
 					clickQuit(onQuit)
 					return
 				}

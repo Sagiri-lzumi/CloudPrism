@@ -37,6 +37,11 @@ func (s *State) RequestStats(ctx context.Context) {
 
 	go func() {
 		defer cancel()
+		defer func() {
+			if rec := recover(); rec != nil && s.cfg.Log != nil {
+				s.cfg.Log.Error("云端占用统计协程异常恢复", "panic", rec)
+			}
+		}()
 		total, files, err := walkStats(statsCtx, backend, rootPath)
 		s.mu.Lock()
 		defer s.mu.Unlock()

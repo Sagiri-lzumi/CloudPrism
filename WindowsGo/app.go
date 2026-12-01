@@ -13,6 +13,7 @@ import (
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/bind"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/loggingx"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/platform/win"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cache"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/paths"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/secret"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/settings"
@@ -61,6 +62,11 @@ func (dpapiProtector) Scheme() string                     { return "DPAPI" }
 // 绑定域。不能有窗口/对话框等前台操作（main.go 的 Web 启动路径先于
 // 任何 HTTP 请求执行本函数）。
 func NewApp() *App {
+	// 注入 Windows 平台文件原语（NTFS 稀疏文件标记 + MoveFileExW 原子替换），
+	// 保持 pkg/cache 跨平台且零 internal/* / syscall 依赖。
+	cache.AtomicReplaceFunc = win.AtomicReplace
+	cache.SetSparseFunc = win.SetSparseFile
+
 	paths.EnsureDataDir()
 	// 单实例互斥体已确保此刻没有同 data/ 进程在运行：清扫上次异常退出遗留的暂存文件
 	if tmpDir, ok := paths.TempDir(false); ok {

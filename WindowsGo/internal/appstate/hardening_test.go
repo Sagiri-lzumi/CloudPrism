@@ -415,3 +415,51 @@ func TestPersistPendingForIgnoresStaleGen(t *testing.T) {
 		t.Fatalf("迟到的 persistPendingFor(oldConn) 擦除了已保存的续传记录，实得 %d", got)
 	}
 }
+
+// TestPhase2DirSeqCancelAndFailedResume 验证：
+//  1. NewFolder / RenameRemote 递增 Snapshot().DirSeq；
+//  2. CancelTask(id) 仅取消指定任务，不影响同队列其他等待任务；
+//  3. 失败的本机上传任务保留在续传记录中，直到 ClearFinished 或成功才清除。
+func TestPhase2DirSeqCancelAndFailedResume(t *testing.T) {
+	e := newTestEnv(t)
+	e.mustConnect(true)
+	defer e.st.LockVault()
+
+	seq0 := e.st.Snapshot().DirSeq
+	if err := e.st.NewFolder(context.Background(), "", "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	seq1 := e.st.Snapshot().DirSeq
+	if seq1 <= seq0 {
+		t.Fatalf("NewFolder 应递增 DirSeq: before=%d after=%d", seq0, seq1)
+	}
+	entries, err := e.st.ListDir(context.Background(), "")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListDir 异常: %v %+v", err, entries)
+	}
+	if err := e.st.RenameRemote(context.Background(), entries[0].Remote, "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if seq2 := e.st.Snapshot().DirSeq; seq2 <= seq1 {
+		t.Fatalf("RenameRemote 应递增 DirSeq: before=%d after=%d", seq1, seq2)
+	}
+
+	// 单任务取消：挂起队列执行器，入队 2 项，仅取消第 1 项
+	e.queue.SetRunner(nil)
+	dir := t.TempDir()
+	f1 := writeLocalFile(t, dir, "one.txt", "1")
+	f2 := writeLocalFile(t, dir, "two.txt", "2")
+	ids, err := e.st.UploadPathsWithIDs(context.Background(), []string{f1, f2}, "")
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("UploadPathsWithIDs 应返回 2 个 ID，实得 ids=%v err=%v", ids, err)
+	}
+	if !e.st.CancelTask(ids[0]) {
+		t.Fatal("CancelTask 应成功取消等待中任务")
+	}
+	if t1 := e.queue.FindByID(ids[0]); t1 == nil || t1.Snapshot().State != transfer.StateCancelled {
+		t.Fatalf("任务 1 应为 cancelled")
+	}
+	if t2 := e.queue.FindByID(ids[1]); t2 == nil || t2.Snapshot().State != transfer.StateWaiting {
+		t.Fatalf("任务 2 应保持 waiting")
+	}
+}

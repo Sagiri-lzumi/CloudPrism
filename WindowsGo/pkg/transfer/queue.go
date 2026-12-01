@@ -10,10 +10,12 @@ package transfer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/session"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/storage"
@@ -169,6 +171,7 @@ type Queue struct {
 	runner Runner
 
 	mu        sync.Mutex
+	wg        sync.WaitGroup // 跟踪全部在飞 runOne worker，支撑优雅退出/锁库等待收尾
 	rootCtx   context.Context
 	cancelAll context.CancelFunc
 	tasks     []*Task
@@ -334,6 +337,46 @@ func (q *Queue) Retry(task *Task) bool {
 	return true
 }
 
+// CancelTask 按任务 ID 取消单个等待中或进行中的任务（不影响其余队列任务）。
+func (q *Queue) CancelTask(id int64) bool {
+	q.mu.Lock()
+	gen := q.gen
+	var target *Task
+	for _, t := range q.tasks {
+		t.lock()
+		match := t.ID == id
+		t.unlock()
+		if match {
+			target = t
+			break
+		}
+	}
+	if target == nil {
+		q.mu.Unlock()
+		return false
+	}
+	target.lock()
+	state := target.State
+	if state == StateWaiting {
+		target.State = StateCancelled
+		target.ErrorMsg = ""
+		target.unlock()
+		q.mu.Unlock()
+		q.notifyFinished(target, gen, false)
+		q.emitAggregate()
+		q.kick()
+		return true
+	}
+	target.unlock()
+	cancel, isRunning := q.running[target]
+	q.mu.Unlock()
+	if isRunning && cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
 // CancelAll 取消全部任务：运行中的在分块边界停止，等待中的直接标记终态。
 func (q *Queue) CancelAll() {
 	q.mu.Lock()
@@ -386,6 +429,26 @@ func (q *Queue) Clear() {
 
 	for _, c := range cancels {
 		c()
+	}
+}
+
+// ClearAndWait 清场取消全部任务并等待在飞 worker 退出（最多等待 timeout），
+// 确保锁库/退出时句柄及时关闭、明文暂存清理不撞占用；全部退出返回 true，超时返回 false。
+func (q *Queue) ClearAndWait(timeout time.Duration) bool {
+	q.Clear()
+	if timeout <= 0 {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		q.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 
@@ -454,7 +517,7 @@ func (q *Queue) RemoveFinished() {
 	q.tasks = kept
 }
 
-// UnfinishedTasks 未完成（waiting/running）的任务快照（续传记录持久化用）。
+// UnfinishedTasks 未完成（waiting/running）的任务快照（供活跃态统计）。
 func (q *Queue) UnfinishedTasks() []Task {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -462,6 +525,21 @@ func (q *Queue) UnfinishedTasks() []Task {
 	for _, t := range q.tasks {
 		snap := t.Snapshot()
 		if snap.State == StateWaiting || snap.State == StateRunning {
+			out = append(out, snap)
+		}
+	}
+	return out
+}
+
+// ResumableTasks 返回所有可续传任务快照（含 waiting / running / failed），
+// 确保弱网失败任务在锁库重连后仍可从续传横幅恢复，直至显式清空或成功。
+func (q *Queue) ResumableTasks() []Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := make([]Task, 0, len(q.tasks))
+	for _, t := range q.tasks {
+		snap := t.Snapshot()
+		if snap.State == StateWaiting || snap.State == StateRunning || snap.State == StateFailed {
 			out = append(out, snap)
 		}
 	}
@@ -542,6 +620,7 @@ func (q *Queue) pumpOnce() bool {
 		t.lock()
 		t.State = StateRunning
 		t.unlock()
+		q.wg.Add(1)
 		go q.runOne(ctx, t, gen)
 	}
 	return len(q.running) > 0 || q.hasWaitingLocked()
@@ -563,6 +642,12 @@ func (q *Queue) hasWaitingLocked() bool {
 // 携带启动时的代际号 gen：若期间发生 Clear/Bind 切库，陈旧 worker 的一切状态写回与回调
 // 均被静默忽略，彻底杜绝旧连接任务取消回调穿透到新密库并清空新库续传记录。
 func (q *Queue) runOne(ctx context.Context, task *Task, gen uint64) {
+	defer q.wg.Done()
+	defer func() {
+		if rec := recover(); rec != nil {
+			q.finish(task, gen, false, fmt.Sprintf("传输任务内部异常: %v", rec), false)
+		}
+	}()
 	// 启动前准备：统计总字节；失败（如源文件丢失）直接置 failed，不触发自动重试
 	if err := q.prepare(ctx, task, gen); err != nil {
 		q.finish(task, gen, false, err.Error(), false)

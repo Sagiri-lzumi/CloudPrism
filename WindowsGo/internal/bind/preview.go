@@ -1,6 +1,8 @@
 package bind
 
 import (
+	"context"
+
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/appstate"
 )
 
@@ -44,6 +46,36 @@ func (p *Preview) MediaURL(remote, displayName string) (string, error) {
 func (p *Preview) DownloadURL(remote, displayName string) (string, error) {
 	p.st.Activity()
 	url, err := p.st.DownloadURL(p.ctx.Context(), remote, displayName)
+	if err != nil {
+		return "", Wrap(err)
+	}
+	return url, nil
+}
+
+// ThumbURLCtx 支持透传 HTTP 请求取消信号的缩略图签发入口，快速切目录时自动释放并发槽位。
+func (p *Preview) ThumbURLCtx(ctx context.Context, remote string) (string, error) {
+	p.st.Activity()
+	url, err := p.st.ThumbURL(ctx, remote)
+	if err != nil {
+		return "", Wrap(err)
+	}
+	return url, nil
+}
+
+// MediaURLCtx 支持透传 HTTP 请求取消信号的媒体流签发入口。
+func (p *Preview) MediaURLCtx(ctx context.Context, remote, displayName string) (string, error) {
+	p.st.Activity()
+	url, err := p.st.MediaURL(ctx, remote, displayName)
+	if err != nil {
+		return "", Wrap(err)
+	}
+	return url, nil
+}
+
+// DownloadURLCtx 支持透传 HTTP 请求取消信号的下载端点签发入口。
+func (p *Preview) DownloadURLCtx(ctx context.Context, remote, displayName string) (string, error) {
+	p.st.Activity()
+	url, err := p.st.DownloadURL(ctx, remote, displayName)
 	if err != nil {
 		return "", Wrap(err)
 	}

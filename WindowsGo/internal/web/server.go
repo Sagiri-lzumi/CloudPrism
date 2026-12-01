@@ -33,6 +33,7 @@ import (
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/appstate"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/bind"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/loggingx"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/paths"
 )
 
@@ -441,6 +442,17 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		}()
 		return nil, nil
 	}))
+	// 仅本机：读取脱敏运行日志尾部（最近 64KiB），方便桌面「设置 → 关于」就地诊断排查。
+	mux.HandleFunc("/api/app/logtail", s.wrapErr(func(r *http.Request) (any, error) {
+		content, logPath, err := loggingx.ReadTail(paths.DataDir(), 64<<10)
+		if err != nil {
+			return nil, fmt.Errorf("读取运行日志失败: %w", err)
+		}
+		return map[string]string{
+			"content": content,
+			"path":    logPath,
+		}, nil
+	}))
 
 	// Vault 域
 	mux.HandleFunc("/api/vault/state", s.wrapErr(func(r *http.Request) (any, error) { return s.vault.State(), nil }))
@@ -573,10 +585,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if err := decodeJSON(body, &req); err != nil {
 			return nil, err
 		}
-		if req.Silent {
-			return s.files.ListSilent(req.Remote)
-		}
-		return s.files.List(req.Remote)
+		ctx, cancel := s.reqCtx(r)
+		defer cancel()
+		return s.files.ListCtx(ctx, req.Remote, req.Silent)
 	}))
 	mux.HandleFunc("/api/files/newfolder", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Parent, Name string }
@@ -786,10 +797,14 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if len(req.Paths) == 0 {
 			return nil, fmt.Errorf("未选择任何文件或文件夹")
 		}
-		if err := s.transfer.Upload(req.Paths, req.RemoteDir); err != nil {
+		ids, err := s.transfer.UploadWithIDs(req.Paths, req.RemoteDir)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"enqueued": len(req.Paths)}, nil
+		if ids == nil {
+			ids = []int64{}
+		}
+		return map[string]any{"enqueued": len(ids), "taskIds": ids}, nil
 	}))
 
 	mux.HandleFunc("/api/transfer/tasks", s.wrapErr(func(r *http.Request) (any, error) { return s.transfer.Tasks(), nil }))
@@ -804,7 +819,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if req.Remote == "" {
 			return nil, fmt.Errorf("缺少 remote")
 		}
-		url, err := s.preview.DownloadURL(req.Remote, req.Display)
+		ctx, cancel := s.reqCtx(r)
+		defer cancel()
+		url, err := s.preview.DownloadURLCtx(ctx, req.Remote, req.Display)
 		if err != nil {
 			return nil, bind.Wrap(err)
 		}
@@ -820,6 +837,13 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		}
 		return nil, s.transfer.Retry(req.Id)
 	}))
+	mux.HandleFunc("/api/transfer/cancel", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
+		var req struct{ Id int64 }
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		return nil, s.transfer.Cancel(req.Id)
+	}))
 	mux.HandleFunc("/api/transfer/cancelall", s.wrapErr(func(r *http.Request) (any, error) { return nil, s.transfer.CancelAll() }))
 	mux.HandleFunc("/api/transfer/clearfinished", s.wrapErr(func(r *http.Request) (any, error) { return nil, s.transfer.ClearFinished() }))
 
@@ -829,7 +853,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if err := decodeJSON(body, &req); err != nil {
 			return nil, err
 		}
-		u, err := s.preview.MediaURL(req.Remote, req.Display)
+		ctx, cancel := s.reqCtx(r)
+		defer cancel()
+		u, err := s.preview.MediaURLCtx(ctx, req.Remote, req.Display)
 		if err != nil {
 			return nil, err
 		}
@@ -843,7 +869,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if err := decodeJSON(body, &req); err != nil {
 			return nil, err
 		}
-		u, err := s.preview.ThumbURL(req.Remote)
+		ctx, cancel := s.reqCtx(r)
+		defer cancel()
+		u, err := s.preview.ThumbURLCtx(ctx, req.Remote)
 		if err != nil {
 			return nil, err
 		}
@@ -860,6 +888,21 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		s.preview.Revoke(req.Token)
 		return nil, nil
 	}))
+}
+
+// reqCtx 合并 HTTP 请求上下文与进程根上下文：客户端断开、页面切目录取消或进程退出均可立即中止。
+func (s *Server) reqCtx(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(r.Context())
+	if s.holder != nil {
+		if root := s.holder.Context(); root != nil {
+			stop := context.AfterFunc(root, cancel)
+			return ctx, func() {
+				stop()
+				cancel()
+			}
+		}
+	}
+	return ctx, cancel
 }
 
 // version 返回运行时版本信息（由 main.go 注入 app.Version；测试缺省返回 web-mode）。
@@ -1397,8 +1440,24 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if seenRel[key] {
-			s.writeJSON(w, nil, fmt.Errorf("上传清单包含重复路径，已拒绝覆盖: %s", rel))
-			return
+			// 移动端相册多选常出现同名扁平文件（如多张 image.jpg）：对不含子目录段的扁平上传自动编号去重，
+			// 避免整批拒收；带子目录路径的重复条目仍拒绝覆盖，防静默吞文件。
+			if !strings.Contains(rel, "/") {
+				ext := filepath.Ext(rel)
+				stem := strings.TrimSuffix(rel, ext)
+				for seq := 1; ; seq++ {
+					cand := fmt.Sprintf("%s (%d)%s", stem, seq, ext)
+					ck := strings.ToLower(cand)
+					if !seenRel[ck] {
+						rel = cand
+						key = ck
+						break
+					}
+				}
+			} else {
+				s.writeJSON(w, nil, fmt.Errorf("上传清单包含重复路径，已拒绝覆盖: %s", rel))
+				return
+			}
 		}
 		seenRel[key] = true
 		dstPath := filepath.Join(stageDir, filepath.FromSlash(rel))
@@ -1414,12 +1473,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// 移除空的临时收件目录，防止 UploadPaths 把它当空子目录上传
 	_ = os.Remove(incomingDir)
 
-	if err := s.st.UploadPaths(r.Context(), []string{stageDir}, remoteDir); err != nil {
+	ids, err := s.st.UploadPathsWithIDs(r.Context(), []string{stageDir}, remoteDir)
+	if err != nil {
 		s.writeJSON(w, nil, bind.Wrap(err))
 		return
 	}
 	enqueued = true
-	s.writeJSON(w, map[string]any{"enqueued": len(staged)}, nil)
+	if ids == nil {
+		ids = []int64{}
+	}
+	s.writeJSON(w, map[string]any{"enqueued": len(staged), "taskIds": ids}, nil)
 }
 
 // resolveStageRel 得出第 i 个上传文件的暂存相对路径。
