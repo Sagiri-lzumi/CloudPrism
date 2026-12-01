@@ -61,6 +61,19 @@ export function unwrap(err: unknown): ApiError {
 /* ------------------------------------------------------------- HTTP 层 */
 
 const BASE = '/api'
+const DEFAULT_TIMEOUT_MS = 20_000
+const LONG_TIMEOUT_MS = 65_000
+
+/** 长耗时接口集合（开库/切换库/重建恢复码/百度授权/本地导出/目录扫描/打包下载）。 */
+const LONG_OP_PATHS = new Set([
+  '/vault/open',
+  '/vault/connectother',
+  '/vault/regenrecovery',
+  '/vault/baidusaveauth',
+  '/files/export',
+  '/transfer/scanpaths',
+  '/transfer/downloadzip',
+])
 
 /** 统一解析非 2xx HTTP 响应错误并处理 401 远端失效跳转。 */
 async function throwHttpError(resp: Response): Promise<never> {
@@ -80,12 +93,44 @@ async function throwHttpError(resp: Response): Promise<never> {
   throw unwrap(err)
 }
 
-async function call<T>(path: string, body?: unknown): Promise<T> {
-  const resp = await fetch(`${BASE}${path}`, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
+async function call<T>(path: string, body?: unknown, timeoutMs?: number): Promise<T> {
+  const ms = timeoutMs ?? (LONG_OP_PATHS.has(path) ? LONG_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
+  const ctrl = new AbortController()
+  let timedOut = false
+  let wentOffline = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    ctrl.abort()
+  }, ms)
+  const onOffline = () => {
+    wentOffline = true
+    ctrl.abort()
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('offline', onOffline, {once: true})
+  }
+  let resp: Response
+  try {
+    resp = await fetch(`${BASE}${path}`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctrl.signal,
+    })
+  } catch (e) {
+    if (wentOffline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      throw new ApiError(ApiCode.Backend, '网络已断开，请恢复连接后重试')
+    }
+    if (timedOut || (e instanceof DOMException && e.name === 'AbortError')) {
+      throw new ApiError(ApiCode.Timeout, '请求超时，请检查网络连接后重试')
+    }
+    throw new ApiError(ApiCode.Backend, '无法连接到服务器，请确认网络或服务状态')
+  } finally {
+    clearTimeout(timer)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('offline', onOffline)
+    }
+  }
   if (!resp.ok) await throwHttpError(resp)
   const text = await resp.text()
   if (!text) return undefined as T
@@ -243,7 +288,7 @@ export const Transfer = {
   // ⚠️ 这条通路**只能**用于拖放：浏览器拖放只给 File 对象，没有绝对路径，
   // 内容必须经浏览器读一遍并落到后端暂存目录（在用户机器上就是 C 盘）。
   // 主动点按钮选文件/文件夹请走下面的 UploadPaths。
-  Upload: async (items: UploadItem[], remoteDir: string): Promise<void> => {
+  Upload: async (items: UploadItem[], remoteDir: string): Promise<{enqueued: number; taskIds?: number[]}> => {
     const fd = new FormData()
     // 元数据字段排在 files 之前，便于服务端 MultipartReader 纯流式边读边落盘
     fd.append('remoteDir', remoteDir)
@@ -251,6 +296,78 @@ export const Transfer = {
     for (const it of items) fd.append('files', it.file, it.file.name)
     const resp = await fetch('/api/transfer/upload', {method: 'POST', body: fd})
     if (!resp.ok) await throwHttpError(resp)
+    return (await resp.json()) as {enqueued: number; taskIds?: number[]}
+  },
+  // 单文件 XHR 上传（M2-5 / M3-3）：上报实时 HTTP 上传进度并支持按文件取消，
+  // 避免手机端大文件或大批量上传长期停留在 0% 或单文件失败连累整批。
+  UploadFileXHR: (
+    item: UploadItem,
+    remoteDir: string,
+    opts?: {onProgress?: (ratio: number) => void; signal?: AbortSignal},
+  ): Promise<{enqueued: number; taskIds?: number[]}> => {
+    return new Promise((resolve, reject) => {
+      if (opts?.signal?.aborted) {
+        reject(new ApiError(ApiCode.Timeout, '已取消上传'))
+        return
+      }
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/transfer/upload')
+      xhr.responseType = 'text'
+
+      const onAbort = () => {
+        xhr.abort()
+      }
+      opts?.signal?.addEventListener('abort', onAbort, {once: true})
+
+      const cleanup = () => {
+        opts?.signal?.removeEventListener('abort', onAbort)
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          opts?.onProgress?.(Math.min(1, ev.loaded / ev.total))
+        }
+      }
+      xhr.onload = () => {
+        cleanup()
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {enqueued: 1}
+            resolve(parsed as {enqueued: number; taskIds?: number[]})
+          } catch {
+            resolve({enqueued: 1})
+          }
+          return
+        }
+        if (xhr.status === 401 && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('cp:unauthorized'))
+        }
+        try {
+          reject(unwrap(JSON.parse(xhr.responseText)))
+        } catch {
+          reject(
+            new ApiError(
+              xhr.status === 401 ? ApiCode.Unauthorized : ApiCode.Internal,
+              `HTTP ${xhr.status}`,
+            ),
+          )
+        }
+      }
+      xhr.onerror = () => {
+        cleanup()
+        reject(new ApiError(ApiCode.Backend, '网络中断，文件未能送达服务器'))
+      }
+      xhr.onabort = () => {
+        cleanup()
+        reject(new ApiError(ApiCode.Timeout, '已取消上传'))
+      }
+
+      const fd = new FormData()
+      fd.append('remoteDir', remoteDir)
+      fd.append('paths', JSON.stringify([item.rel]))
+      fd.append('files', item.file, item.file.name)
+      xhr.send(fd)
+    })
   },
   // 直读本机路径：后端自己打开这些文件，内容**完全不经过浏览器**，
   // 因此不在 C 盘留一份等大的暂存副本（用户 2026-09-27 的诉求）。
@@ -259,11 +376,15 @@ export const Transfer = {
   // 远端调用会被 403 挡下。
   ScanPaths: (paths: string[]) => call<UploadPlan>('/transfer/scanpaths', {paths}),
   UploadPaths: (paths: string[], remoteDir: string) =>
-    call<{enqueued: number}>('/transfer/uploadpaths', {paths, remoteDir}),
+    call<{enqueued: number; taskIds?: number[]}>('/transfer/uploadpaths', {paths, remoteDir}),
   // 下载端点 URL：浏览器 <a download> 触发保存（后端 /d/ 流式解密）。
   DownloadURL: (remote: string, display: string) =>
     call<{url: string}>('/transfer/downloadurl', {remote, display}),
+  // 流式无压缩 Store ZIP 打包下载 URL（移动端多选单手势下载，避开多文件下载弹窗拦截）。
+  DownloadZip: (items: {remote: string; display: string}[], name = '') =>
+    call<{url: string}>('/transfer/downloadzip', {items, name}),
   Retry: (id: number) => call<void>('/transfer/retry', {id}),
+  Cancel: (id: number) => call<void>('/transfer/cancel', {id}),
   CancelAll: () => call<void>('/transfer/cancelall'),
   ClearFinished: () => call<void>('/transfer/clearfinished'),
 }
@@ -302,9 +423,13 @@ export interface NicState {
 export interface NetworkSnapshot {
   localUrl: string
   localPort: number
+  configuredPort: number
+  portShifted: boolean
   token: string
   activeCount: number
   allowedHosts: string[]
+  extraHosts: string[]
+  mdnsHost: string
   isLocal: boolean
   interfaces: NicState[]
 }
@@ -315,6 +440,7 @@ export const Network = {
   Refresh: () => call<NetworkSnapshot>('/net/refresh'),
   Apply: (rules: NicRule[]) => call<NetworkSnapshot>('/net/apply', {rules}),
   RemoveRule: (iface: string) => call<NetworkSnapshot>('/net/removerule', {iface}),
+  SetExtraHosts: (hosts: string[]) => call<NetworkSnapshot>('/net/setextrahosts', {hosts}),
   RotateToken: () => call<{token: string}>('/net/rotatetoken'),
 }
 
@@ -329,6 +455,7 @@ export const App = {
   Quit: () => call<void>('/app/quit'),
   Version: () => call<string>('/app/version'),
   Session: () => call<SessionInfo>('/app/session'),
+  LogTail: () => call<{content: string; path: string}>('/app/logtail'),
   Logout: async () => {
     await fetch('/auth/logout', {method: 'POST'})
   },

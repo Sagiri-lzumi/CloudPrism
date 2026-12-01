@@ -26,13 +26,16 @@ const statsLabel = computed(() => {
 const connected = computed(() => !!snap.value?.connected)
 // 连接中：后端阶段文案经忙碌态直通（快照未连接时优先展示）
 const connecting = computed(() => ui.opBusy && !connected.value)
+// SSE 断线重连态：网络抖动/息屏切回时以既有琥珀色呼吸点提示，不改变视觉语言
+const reconnecting = computed(() => !ui.sseOnline)
 </script>
 
 <template>
   <footer class="cp-status">
-    <span class="state" :class="connecting ? 'busy' : connected ? 'on' : 'off'">
+    <span class="state" :class="reconnecting ? 'busy' : connecting ? 'busy' : connected ? 'on' : 'off'">
       <span class="dot" />
-      <span v-if="connecting" class="state-text">{{ ui.opText || '正在连接…' }}</span>
+      <span v-if="reconnecting" class="state-text">重连中…</span>
+      <span v-else-if="connecting" class="state-text">{{ ui.opText || '正在连接…' }}</span>
       <span v-else-if="connected" class="state-text">已连接</span>
       <span v-else class="state-text">未连接</span>
     </span>
@@ -181,6 +184,23 @@ const connecting = computed(() => ui.opBusy && !connected.value)
 
 @media (max-width: 900px) {
   .aux.hint {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .cp-status {
+    gap: 8px;
+    padding: 0 10px;
+  }
+
+  .aux.stat {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .aux.remote-tag {
     display: none;
   }
 }

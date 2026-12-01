@@ -27,6 +27,7 @@ import Icon from '../components/fluent/Icon.vue'
 import LineEdit from '../components/fluent/LineEdit.vue'
 import SpinBox from '../components/fluent/SpinBox.vue'
 import PageHeader from '../components/layout/PageHeader.vue'
+import ModalShell from '../components/layout/ModalShell.vue'
 
 /* -------------------------------------------------------- 选项常量 */
 
@@ -478,6 +479,32 @@ const GUIDE_LINES: GuideLine[] = [
 
 const version = ref('读取运行时信息…')
 
+/* ---- M3-8：本机运行日志尾部查看器（仅本机可用，服务端自动脱敏密钥/令牌） ---- */
+const logOpen = ref(false)
+const logLoading = ref(false)
+const logContent = ref('')
+const logPath = ref('')
+const logErr = ref('')
+
+async function openLogViewer() {
+  logOpen.value = true
+  await refreshLogTail()
+}
+
+async function refreshLogTail() {
+  logLoading.value = true
+  logErr.value = ''
+  try {
+    const res = await App.LogTail()
+    logContent.value = res.content || '（日志文件为空）'
+    logPath.value = res.path || ''
+  } catch (e) {
+    logErr.value = unwrap(e).message
+  } finally {
+    logLoading.value = false
+  }
+}
+
 /**
  * 当前**界面构建指纹**（本 bundle 自己的文件名 + 同批 css）。
  *
@@ -848,6 +875,9 @@ function readBuild() {
             <div class="set-title">CloudPrism</div>
             <div class="set-content">文件加密云端保险库（Go 内嵌 Web 服务版）</div>
           </div>
+          <div v-if="ui.isLocal" class="set-right">
+            <Button icon="document" @click="openLogViewer">查看运行日志</Button>
+          </div>
         </div>
         <!-- 两行只读信息：服务端自报串 + 界面构建指纹。
              「界面构建」与 Release 包里 -Go-MD5.txt 的「前端产物:」一行对照；
@@ -862,6 +892,25 @@ function readBuild() {
         </div>
       </div>
     </div>
+
+    <!-- 本机运行日志尾部查看弹窗（仅本机 127.0.0.1 可用） -->
+    <ModalShell
+      :open="logOpen"
+      title="运行日志（最近 32KB）"
+      :sub="logPath || 'data/logs/cloudprism.log'"
+      icon="document"
+      :width="720"
+      closable
+      @close="logOpen = false"
+    >
+      <div v-if="logErr" class="bf-status err">{{ logErr }}</div>
+      <pre v-else class="log-pre">{{ logLoading && !logContent ? '正在读取日志…' : logContent }}</pre>
+      <template #actions>
+        <Button icon="update" :disabled="logLoading" @click="refreshLogTail">刷新</Button>
+        <Button icon="copy" :disabled="!logContent" @click="copyText(logContent, '日志已复制')">复制</Button>
+        <PrimaryButton @click="logOpen = false">关闭</PrimaryButton>
+      </template>
+    </ModalShell>
   </div>
 </template>
 
@@ -1045,6 +1094,22 @@ function readBuild() {
   padding: 0 4px;
   font-size: 0.786rem;
   color: var(--muted);
+}
+
+.log-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 55vh;
+  overflow: auto;
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-size: 0.786rem;
+  line-height: 1.55;
+  color: var(--text);
+  background: var(--bg-page);
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-ctrl);
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 /* .fade-* 过渡基元已在 styles/base.css 全局定义（此前 6 个文件各抄一份，

@@ -80,6 +80,8 @@ export namespace appstate {
     statsTotal: number
     statsFiles: number
     statsFailed: boolean
+    /** 远端目录结构变更序号（多设备增删改时递增，供前端静默同步目录树） */
+    dirSeq?: number
   }
 
   export interface TaskView {

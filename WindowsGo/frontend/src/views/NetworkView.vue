@@ -12,9 +12,11 @@
 import {computed, onBeforeUnmount, onMounted, reactive, ref} from 'vue'
 import {Network, unwrap, type NetworkSnapshot, type NicRule, type NicState} from '../lib/api'
 import {copyTextCompat} from '../lib/clipboard'
+import {buildQrSvg} from '../lib/qrcode'
 import {ui} from '../lib/store'
 import {showError, showInfo, showSuccess, showWarning} from '../lib/toast'
 import PageHeader from '../components/layout/PageHeader.vue'
+import ModalShell from '../components/layout/ModalShell.vue'
 import Button from '../components/fluent/Button.vue'
 import PrimaryButton from '../components/fluent/PrimaryButton.vue'
 import Switch from '../components/fluent/Switch.vue'
@@ -23,9 +25,13 @@ import Icon from '../components/fluent/Icon.vue'
 const snap = ref<NetworkSnapshot>({
   localUrl: '',
   localPort: 0,
+  configuredPort: 0,
+  portShifted: false,
   token: '',
   activeCount: 0,
   allowedHosts: [],
+  extraHosts: [],
+  mdnsHost: '',
   isLocal: true,
   interfaces: [],
 })
@@ -38,6 +44,45 @@ const loadErr = ref('')
 // 每张网卡端口输入框的草稿值（输入期间不因 5 秒自动刷新而覆盖用户光标）
 const portDrafts = reactive<Record<string, string>>({})
 const dirtyPorts = reactive<Record<string, boolean>>({})
+
+// M1-6：手机扫码弹窗状态（本地离线 SVG 生成，不外传含令牌 URL）
+const qrOpen = ref(false)
+const qrTitle = ref('')
+const qrUrl = ref('')
+const qrBase = ref('')
+const qrSvg = computed(() => (qrUrl.value ? buildQrSvg(qrUrl.value) : null))
+
+function openQr(iface: string, directUrl: string, baseUrl: string) {
+  qrTitle.value = iface ? `手机扫码打开 · ${iface}` : '手机扫码打开'
+  qrUrl.value = directUrl
+  qrBase.value = baseUrl
+  qrOpen.value = true
+}
+
+// M1-7：自定义额外放行域名 / NAT 端口映射草稿（多行或逗号分隔）
+const extraHostsDraft = ref('')
+const extraHostsDirty = ref(false)
+
+async function onSaveExtraHosts() {
+  if (!canEdit.value || busy.value) return
+  const hosts = extraHostsDraft.value
+    .split(/[\r\n,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  busy.value = true
+  ++snapSeq
+  try {
+    const raw = await Network.SetExtraHosts(hosts)
+    extraHostsDirty.value = false
+    ++snapSeq
+    applySnapshot(raw)
+    showSuccess(hosts.length ? `已保存 ${hosts.length} 条自定义放行域名` : '已清空自定义放行域名')
+  } catch (e) {
+    showError('保存放行域名失败：' + unwrap(e).message)
+  } finally {
+    busy.value = false
+  }
+}
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 const AUTO_REFRESH_MS = 5000
@@ -66,9 +111,13 @@ function normalizeSnapshot(raw?: Partial<NetworkSnapshot> | null): NetworkSnapsh
   return {
     localUrl: typeof src.localUrl === 'string' ? src.localUrl : '',
     localPort: typeof src.localPort === 'number' && src.localPort > 0 ? src.localPort : 0,
+    configuredPort: typeof src.configuredPort === 'number' ? src.configuredPort : 0,
+    portShifted: !!src.portShifted,
     token: typeof src.token === 'string' ? src.token : '',
     activeCount: typeof src.activeCount === 'number' ? src.activeCount : 0,
     allowedHosts: Array.isArray(src.allowedHosts) ? src.allowedHosts : [],
+    extraHosts: Array.isArray(src.extraHosts) ? src.extraHosts : [],
+    mdnsHost: typeof src.mdnsHost === 'string' ? src.mdnsHost : '',
     isLocal: src.isLocal !== false,
     interfaces: list.map((nic) => ({
       iface: nic?.iface ?? '',
@@ -100,6 +149,9 @@ function syncDrafts(next: NetworkSnapshot) {
     if (!dirtyPorts[nic.iface]) {
       portDrafts[nic.iface] = nic.port > 0 ? String(nic.port) : ''
     }
+  }
+  if (!extraHostsDirty.value) {
+    extraHostsDraft.value = next.extraHosts.join('\n')
   }
 }
 
@@ -214,6 +266,8 @@ async function onApplyPort(nic: NicState, presetPort?: number) {
       showError(`${nic.iface} 端口绑定失败：${updated.error}`)
     } else if (updated?.listening) {
       showSuccess(`${nic.iface} 已热切换到端口 ${updated.activePort}`)
+    } else if (updated && !updated.enabled) {
+      showInfo(`端口已保存，请打开右上角开关使 ${nic.iface} 生效`)
     } else {
       showInfo(`已保存 ${nic.iface} 端口配置`)
     }
@@ -325,6 +379,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div v-if="snap.portShifted" class="notice-bar">
+          <Icon name="info" :size="15" />
+          <span>
+            本机原配置端口 {{ snap.configuredPort }} 已被占用，已自动顺延至 {{ snap.localPort }}（跟随主端口的网卡将自动使用 {{ snap.localPort }}）。
+          </span>
+        </div>
+
         <div v-if="!canEdit" class="notice-bar">
           <Icon name="info" :size="15" />
           <span>当前为远端访问，出于安全考虑仅可查看状态；请在本机 127.0.0.1 页面修改网卡开关与端口。</span>
@@ -365,7 +426,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="nic-sub" dir="ltr">
                   <template v-if="nic.ips.length">{{ nic.ips.join(' · ') }}</template>
-                  <template v-else>当前网卡未连接或无 IPv4 地址</template>
+                  <template v-else>当前网卡未连接或无可用 IP 地址</template>
                 </div>
               </div>
             </div>
@@ -436,6 +497,14 @@ onBeforeUnmount(() => {
               <span class="url-main" dir="ltr">{{ addr }}</span>
               <Button
                 v-if="nic.urls[idx]"
+                icon="qrcode"
+                title="显示手机扫码直达二维码"
+                @click="openQr(nic.iface, nic.urls[idx], addr)"
+              >
+                扫码
+              </Button>
+              <Button
+                v-if="nic.urls[idx]"
                 icon="copy"
                 @click="copyText(nic.urls[idx], '带令牌直达链接已复制')"
               >
@@ -486,6 +555,33 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- 自定义额外放行域名 / NAT 端口映射（M1-7） -->
+        <div class="group-title">额外放行域名与端口映射（Host 白名单）</div>
+        <div class="net-card">
+          <div class="nic-sub">
+            当手机通过自定义域名、DDNS 或路由器端口映射（如 <code dir="ltr">home.example.com:17840</code>）访问时，请将其加入下方列表，保存后立即生效。
+            <template v-if="snap.mdnsHost">
+              本机局域网 mDNS 主机名：<code dir="ltr">{{ snap.mdnsHost }}</code>（开启对应网卡监听后自动放行）。
+            </template>
+          </div>
+          <div v-if="canEdit" class="extra-hosts-wrap">
+            <textarea
+              v-model="extraHostsDraft"
+              class="extra-hosts-input"
+              rows="2"
+              placeholder="每行或逗号分隔一条，例如：home.example.com:17840"
+              :disabled="busy"
+              @input="extraHostsDirty = true"
+            />
+            <div class="extra-hosts-acts">
+              <PrimaryButton :disabled="busy" @click="onSaveExtraHosts">保存放行域名</PrimaryButton>
+            </div>
+          </div>
+          <div v-else class="nic-sub">
+            {{ snap.extraHosts.length ? snap.extraHosts.join('、') : '未配置额外放行域名（请在本机修改）' }}
+          </div>
+        </div>
+
         <div v-if="snap.allowedHosts.length" class="hint-row">
           当前 config.json 额外放行域名：{{ snap.allowedHosts.join('、') }}
         </div>
@@ -494,6 +590,39 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <!-- 手机扫码直达二维码弹窗（本地纯 SVG 生成，零外部请求） -->
+    <ModalShell
+      :open="qrOpen"
+      :title="qrTitle"
+      sub="手机相机或微信扫码打开（微信内请点右上角在系统浏览器打开）"
+      icon="qrcode"
+      :width="380"
+      closable
+      @close="qrOpen = false"
+    >
+      <div class="qr-box">
+        <div v-if="qrSvg" class="qr-frame">
+          <svg
+            class="qr-svg"
+            :viewBox="qrSvg.viewBox"
+            shape-rendering="crispEdges"
+            role="img"
+            aria-label="带令牌直达链接二维码"
+          >
+            <rect width="100%" height="100%" fill="#ffffff" />
+            <path :d="qrSvg.path" fill="#111111" />
+          </svg>
+        </div>
+        <div v-else class="err-box">链接过长，无法生成二维码，请直接复制直达链接。</div>
+        <div v-if="qrBase" class="qr-base" dir="ltr">{{ qrBase }}</div>
+        <div class="qr-tip">此二维码包含当前全局访问令牌，请勿向他人展示；重置令牌后旧二维码立即失效。</div>
+      </div>
+      <template #actions>
+        <Button icon="copy" @click="copyText(qrUrl, '带令牌直达链接已复制')">复制直达链接</Button>
+        <PrimaryButton @click="qrOpen = false">关闭</PrimaryButton>
+      </template>
+    </ModalShell>
   </div>
 </template>
 
@@ -772,5 +901,81 @@ onBeforeUnmount(() => {
 
 .token-acts {
   justify-content: flex-end;
+}
+
+.extra-hosts-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.extra-hosts-input {
+  width: 100%;
+  min-height: 60px;
+  padding: 8px 10px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--stroke);
+  background: var(--surface);
+  color: var(--text);
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-size: 0.857rem;
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.extra-hosts-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.extra-hosts-acts {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  text-align: center;
+}
+
+.qr-frame {
+  padding: 12px;
+  border-radius: var(--radius-card);
+  background: #ffffff;
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow-card);
+}
+
+.qr-svg {
+  display: block;
+  width: 224px;
+  height: 224px;
+}
+
+.qr-base {
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-size: 0.82rem;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.qr-tip {
+  font-size: 0.786rem;
+  color: var(--text2);
+  line-height: 1.5;
+}
+
+/* M2-2：移动触屏下将输入框字号维持在 16px，避免 iOS Safari 聚焦时自动放大视口 */
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
+  .port-input,
+  .extra-hosts-input {
+    font-size: max(16px, 1rem);
+  }
 }
 </style>

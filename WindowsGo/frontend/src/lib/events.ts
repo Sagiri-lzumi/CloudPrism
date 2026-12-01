@@ -15,8 +15,10 @@ export const EvtLocked = 'st:locked'
 // 帧载荷与 types/appstate.ts 的 appstate 模型对应；此处只用类型断言。
 import type {appstate} from '../types/appstate'
 
-/** 合帧载荷：全局快照 + 活动传输任务明细（Tasks 仅传输活跃时存在）。 */
+/** 合帧载荷：全局快照 + 活动传输任务明细（空闲态 TasksOmitted=true 时省略未变任务）。 */
 export interface StateFrame {
   snap: appstate.Snapshot
   tasks?: appstate.TaskView[]
+  tasksOmitted?: boolean
+  tasksRev?: number
 }

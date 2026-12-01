@@ -24,6 +24,17 @@ import {
   type UploadPlan,
 } from './api'
 import * as evt from './events'
+import {
+  isMobileViewport,
+  popOverlayHistory,
+  pushNavHistory,
+  pushOverlayHistory,
+  readCurrentHistoryState,
+  replaceNavHistory,
+  startHistory,
+  stopHistory,
+} from './history'
+import {closeTopModal, hasOpenModal} from './modalStack'
 import {applyThemeIndex} from './theme'
 import {copyTextCompat} from './clipboard'
 import {showError, showInfo, showSuccess, showWarning} from './toast'
@@ -63,8 +74,10 @@ export interface UploadPlaceholder {
   taskId: number
   /** 任务进度 0~1；null = 未知（未匹配） */
   progress: number | null
-  /** 任务状态；'' = 未匹配 */
+  /** 任务状态；'' = 未匹配，'uploading' = 浏览器正在发 HTTP 流 */
   state: string
+  /** 阶段标记：'uploading' = XHR 发送中，'queued' = 已入服务端队列等待 SSE 对账 */
+  stage?: 'uploading' | 'queued'
 }
 
 /** 圆环进度的显示阈值：只给「够大、传得够久」的文件画圈（用户 2026-09-21 要求
@@ -111,6 +124,11 @@ interface Ui {
 
   // —— 访问来源（true = 本机 127.0.0.1；false = WireGuard/局域网远端设备）——
   isLocal: boolean
+  /** App.Session 是否已成功确认过来源（防启动瞬态抖动误判） */
+  sessionResolved: boolean
+  /** SSE 长连接在线态与重连中标记（供 StatusBar 展示） */
+  sseOnline: boolean
+  sseReconnecting: boolean
   /** 目录树刷新代际：新建/重命名/删除目录或切换密库时递增，触发 DirTree 自动同步 */
   treeVersion: number
 }
@@ -134,6 +152,9 @@ export const ui = reactive<Ui>({
   crumbs: [],
   settings: {},
   isLocal: true,
+  sessionResolved: false,
+  sseOnline: true,
+  sseReconnecting: false,
   treeVersion: 0,
 })
 
@@ -151,46 +172,81 @@ function sortEntriesNatural(list: appstate.FileEntry[]): appstate.FileEntry[] {
 
 let started = false
 
-// 空闲轮询定时器：文件页 + 已连接 + 无传输进行中 + 距上次手动刷新 ≥ 1s → 静默刷一次
+// 空闲轮询定时器：文件页 + 已连接 + 距上次手动刷新 ≥ 1s → 静默刷一次；
+// 传输进行中也按 1/3 频率（约 15s）低频兜底，保证多设备并发改动仍能及时呈现。
 let pollTimer: ReturnType<typeof setInterval> | null = null
 const POLL_MS = 5000
+let pollTickCount = 0
 
 function pollTick() {
   // 页面在后台隐藏时不轮询，避免无意义的云盘 API 空刷
   if (typeof document !== 'undefined' && document.hidden) return
   if (!ui.snap?.connected) return
   if (ui.page !== 'files') return
-  if (ui.snap.transferActive) return
   if (ui.loading) return
   if (Date.now() - lastManualReloadAt < 1000) return
+  pollTickCount++
+  if (ui.snap.transferActive && pollTickCount % 3 !== 0) return
   refreshSilent()
 }
 
-// 上一帧传输态/任务清单：onFrame 用以检测「活动→静止」边界与「任务刚终结」边界
+// 上一帧传输态/任务清单/目录变更序号：onFrame 用以检测状态跃迁与远端目录变化
 let wasTransferActive = false
 let wasTasks: appstate.TaskView[] = []
 let lastManualReloadAt = 0
+let lastDirSeq = -1
+let dirSeqRefreshTimer: ReturnType<typeof setTimeout> | null = null
 
 /** 终态：与 pkg/transfer 的 State* 常量一致（完成任务即撤占位、即刷新列表） */
 const TERMINAL_STATES = new Set(['done', 'failed', 'cancelled'])
 
+/** 合并同批多设备目录变动（dirSeq 推进）的静默刷新，防止高频连刷云盘接口。 */
+function scheduleDirSeqRefresh() {
+  ui.treeVersion++
+  if (ui.page !== 'files' || !ui.snap?.connected) return
+  if (dirSeqRefreshTimer) clearTimeout(dirSeqRefreshTimer)
+  dirSeqRefreshTimer = setTimeout(() => {
+    dirSeqRefreshTimer = null
+    refreshSilent()
+  }, 250)
+}
+
 // 帧事件处理器固定引用（EventsOff 需要同一引用）
 function onFrame(payload: unknown) {
-  const f = payload as {snap?: appstate.Snapshot; tasks?: appstate.TaskView[]}
+  const f = payload as evt.StateFrame | null
   if (!f || !f.snap) return
   const wasConnected = !!ui.snap?.connected
   ui.snap = f.snap
-  ui.tasks = f.tasks ?? []
-  const tasks = f.tasks ?? []
+  // M1-3：空闲帧 TasksOmitted=true 时后端省略未变任务，保留已有 ui.tasks 不清空
+  if (!f.tasksOmitted) {
+    ui.tasks = f.tasks ?? []
+  }
+  const tasks = ui.tasks
   // 快照权威：连接建立瞬间自动收尾 op 忙碌态（防终态事件缺失卡死）
   if (!wasConnected && f.snap.connected && ui.opBusy) endOp()
-  // 锁库/连接态变化时清理遗留的浏览态（仅在断连下降沿或存在残留态时执行，避免未连接态 10Hz 空转分配与递增 coverGen）
+  // 锁库/连接态变化时清理遗留的浏览态（含兜底切回 vaults，防离线期间漏收 st:locked）
   if (!f.snap.connected && (wasConnected || ui.uploads.length > 0 || ui.entries !== null || ui.remote !== '')) {
+    abortAllBrowserUploads()
     ui.uploads = [] // 断开后任务没了对账依据，占位一并清掉
+    lastDirSeq = -1
     resetBrowse()
     // 视频封面缓存是解密流抽出的明文帧，锁库语义下属于敏感态，一并清
     clearCoverCache()
     closeUploadPlan()
+    if (wasConnected && ui.page === 'files') {
+      ui.page = 'vaults'
+      replaceNavHistory('vaults', '', [])
+    }
+  }
+
+  // M3-3：检测后端全局 dirSeq 推进（多设备新建/改名/上传/删除/同步），联动目录树与当前页刷新
+  if (f.snap.connected && typeof f.snap.dirSeq === 'number') {
+    if (lastDirSeq >= 0 && f.snap.dirSeq !== lastDirSeq) {
+      scheduleDirSeqRefresh()
+    }
+    lastDirSeq = f.snap.dirSeq
+  } else if (!f.snap.connected) {
+    lastDirSeq = -1
   }
 
   // —— 上传 / 删除完成就刷新（用户 2026-09-21：不要等 5s 空闲轮询）——
@@ -238,16 +294,25 @@ function onFrame(payload: unknown) {
 
 /* ------------------------------------------------ 上传占位与完成即刷新 */
 
-/** 占位与任务对账：匹配到任务就带上真实进度；任务终结即撤下（done 时顺手刷新）。 */
+/** 占位与任务对账：优先按精确 taskId 匹配，其次按 (dir, name) 兜底；任务终结即撤下。 */
 function reconcileUploads(tasks: appstate.TaskView[]) {
   if (!ui.uploads.length) return
   const kept: UploadPlaceholder[] = []
   let changed = false
   for (const p of ui.uploads) {
-    // 同名同目录即视为同一笔（同名重复上传时会一起收敛，可接受）
-    const t = tasks.find(
-      (x) => x.direction === 'upload' && x.remoteDir === p.dir && x.name === p.name,
-    )
+    // 浏览器 XHR 尚未把文件送达服务端前，保留占位并展示实时 HTTP 传输进度
+    if (p.stage === 'uploading') {
+      if (Date.now() - p.at > UPLOAD_PLACEHOLDER_TTL) {
+        changed = true
+        continue
+      }
+      kept.push(p)
+      continue
+    }
+    const t =
+      p.taskId > 0
+        ? tasks.find((x) => x.id === p.taskId)
+        : tasks.find((x) => x.direction === 'upload' && x.remoteDir === p.dir && x.name === p.name)
     if (t) {
       if (p.taskId !== t.id || p.progress !== t.progress || p.state !== t.state) {
         p.taskId = t.id
@@ -349,11 +414,14 @@ function onOpProgress(msg: unknown) {
 
 function onLocked() {
   // 锁库后后端已 RevokeAll，前端清空明文视频封面缓存、上传占位、清单弹窗与浏览状态
+  abortAllBrowserUploads()
   clearCoverCache()
   ui.uploads = []
+  lastDirSeq = -1
   resetBrowse()
   closeUploadPlan()
   ui.page = 'vaults'
+  replaceNavHistory('vaults', '', [])
   showInfo('密库已锁定')
 }
 
@@ -361,24 +429,99 @@ function onLocked() {
 
 let eventSource: EventSource | null = null
 let lastAuthProbeAt = 0
+let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null
+let sseBackoffMs = 1000
+let sseConnectedOnce = false
 
-/** 订阅后端事件（SSE）。幂等：重复 start 不重复注册。 */
-export function start() {
-  if (started) return
-  started = true
-  eventSource = new EventSource('/api/events')
-  // 远端被踢断（令牌重置/网卡禁用）时 EventSource 无法读取 401 状态码，
-  // 节流探测一次 Session：若返回 401 由 api.ts 自动触发 cp:unauthorized 回登录页。
-  eventSource.onerror = () => {
-    if (!started || reloadingForAuth || ui.isLocal) return
-    const now = Date.now()
-    if (now - lastAuthProbeAt < 3000) return
-    lastAuthProbeAt = now
-    void App.Session().catch(() => {})
+const SSE_BACKOFF_STEPS = [1000, 2000, 5000, 15000]
+
+/** 探测本机/远端身份（M1-9：启动抖动失败时会在 SSE onopen 或唤醒时自动补探）。 */
+async function probeSession() {
+  try {
+    const sess = await App.Session()
+    ui.isLocal = sess.isLocal !== false
+    ui.sessionResolved = true
+  } catch {
+    /* 401 已由 api.ts 触发 cp:unauthorized；短暂断网保持现状等待重试 */
   }
-  // 所有 SSE 载荷先做空值与 JSON 守卫：服务端异常帧（如空 data）不得
-  // 触发全局 unhandledrejection → boot-err 红屏（曾因空帧 JSON.parse 崩溃）。
-  eventSource.addEventListener(evt.EvtFrame, (ev) => {
+}
+
+/** 前台唤醒/切网/重连后主动拉取最新快照与目录状态，避免停留在息屏前的旧界面。 */
+async function reconcileAfterWake() {
+  if (!started || reloadingForAuth) return
+  if (!ui.sessionResolved) void probeSession()
+  try {
+    const snap = await Vault.State()
+    const wasConnected = !!ui.snap?.connected
+    ui.snap = snap
+    if (wasConnected && !snap.connected) {
+      onLocked()
+      return
+    }
+    if (snap.connected && ui.page === 'files') {
+      refreshSilent()
+    }
+  } catch {
+    /* 网络仍未恢复时静默，等待下次 SSE 重连 */
+  }
+}
+
+function scheduleSSEReconnect() {
+  if (!started || reloadingForAuth || sseReconnectTimer) return
+  const wait = sseBackoffMs
+  const nextIdx = SSE_BACKOFF_STEPS.findIndex((ms) => ms > sseBackoffMs)
+  sseBackoffMs = nextIdx >= 0 ? SSE_BACKOFF_STEPS[nextIdx] : SSE_BACKOFF_STEPS[SSE_BACKOFF_STEPS.length - 1]
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null
+    connectSSE()
+  }, wait)
+}
+
+/** 建立/重建 SSE 长连接（本机与远端统一具备 CLOSED 退避重建与切回自愈）。 */
+function connectSSE() {
+  if (!started || reloadingForAuth) return
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer)
+    sseReconnectTimer = null
+  }
+  eventSource?.close()
+  const es = new EventSource('/api/events')
+  eventSource = es
+
+  es.onopen = () => {
+    if (eventSource !== es || !started) return
+    sseBackoffMs = SSE_BACKOFF_STEPS[0]
+    ui.sseOnline = true
+    ui.sseReconnecting = false
+    if (!ui.sessionResolved) void probeSession()
+    if (sseConnectedOnce) {
+      void reconcileAfterWake()
+    }
+    sseConnectedOnce = true
+  }
+
+  // 断线/服务端踢断时标记重连态；若进入 CLOSED（readyState=2，如 Safari 后台回收或
+  // 服务端重启后连接彻底关闭）则按指数退避重建 EventSource，同时节流探测 Session 判 401。
+  es.onerror = () => {
+    if (eventSource !== es || !started || reloadingForAuth) return
+    ui.sseOnline = false
+    ui.sseReconnecting = true
+    if (!ui.isLocal || !ui.sessionResolved) {
+      const now = Date.now()
+      if (now - lastAuthProbeAt >= 3000) {
+        lastAuthProbeAt = now
+        void probeSession()
+      }
+    }
+    if (es.readyState === EventSource.CLOSED) {
+      es.close()
+      eventSource = null
+      scheduleSSEReconnect()
+    }
+  }
+
+  // 所有 SSE 载荷先做空值与 JSON 守卫：服务端异常帧（如空 data）不得触发崩溃
+  es.addEventListener(evt.EvtFrame, (ev) => {
     const raw = ev.data as string
     if (!raw) return
     try {
@@ -387,7 +530,7 @@ export function start() {
       /* 坏帧丢弃 */
     }
   })
-  eventSource.addEventListener(evt.EvtOpProgress, (ev) => {
+  es.addEventListener(evt.EvtOpProgress, (ev) => {
     const raw = ev.data as string
     if (!raw) return
     try {
@@ -396,8 +539,65 @@ export function start() {
       /* 坏帧丢弃 */
     }
   })
-  eventSource.addEventListener(evt.EvtLocked, () => onLocked())
+  es.addEventListener(evt.EvtLocked, () => onLocked())
+}
+
+function onVisibilityWake() {
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (!started || reloadingForAuth) return
+  if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
+    sseBackoffMs = SSE_BACKOFF_STEPS[0]
+    connectSSE()
+  }
+  void reconcileAfterWake()
+}
+
+function onPageShow(ev: PageTransitionEvent) {
+  if (ev.persisted) onVisibilityWake()
+}
+
+const VALID_PAGES = new Set<PageId>(['files', 'transfers', 'vaults', 'network', 'settings'])
+
+/** 订阅后端事件（SSE）并挂载移动端历史返回栈与唤醒自愈。幂等：重复 start 不重复注册。 */
+export function start() {
+  if (started) return
+  started = true
+  sseConnectedOnce = false
+  sseBackoffMs = SSE_BACKOFF_STEPS[0]
+  ui.sseOnline = true
+  ui.sseReconnecting = false
+
+  startHistory({
+    getPage: () => ui.page,
+    getRemote: () => ui.remote,
+    getCrumbs: () => ui.crumbs,
+    isMobilePreviewOpen: () => isMobileViewport() && ui.page === 'files' && ui.sel !== null,
+    closeMobilePreview: () => {
+      ui.sel = null
+      ui.multi = []
+    },
+    hasModal: () => hasOpenModal(),
+    closeTopModal: () => closeTopModal(),
+    applyNavState: (st) => {
+      const targetPage = VALID_PAGES.has(st.page as PageId) ? (st.page as PageId) : 'vaults'
+      ui.page = targetPage
+      if (targetPage === 'files' && ui.snap?.connected) {
+        ui.crumbs = st.crumbs ?? []
+        if (st.remote !== ui.remote || ui.entries === null) {
+          void listDir(st.remote ?? '')
+        } else {
+          ui.sel = null
+          ui.multi = []
+        }
+      }
+    },
+  })
+
+  connectSSE()
   window.addEventListener('cp:unauthorized', onUnauthorized)
+  document.addEventListener('visibilitychange', onVisibilityWake)
+  window.addEventListener('pageshow', onPageShow)
+  window.addEventListener('online', onVisibilityWake)
   if (!pollTimer) pollTimer = setInterval(pollTick, POLL_MS)
   void boot()
 }
@@ -415,11 +615,24 @@ export function stop() {
   if (!started) return
   started = false
   window.removeEventListener('cp:unauthorized', onUnauthorized)
+  document.removeEventListener('visibilitychange', onVisibilityWake)
+  window.removeEventListener('pageshow', onPageShow)
+  window.removeEventListener('online', onVisibilityWake)
+  stopHistory()
+  abortAllBrowserUploads()
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer)
+    sseReconnectTimer = null
+  }
   eventSource?.close()
   eventSource = null
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
+  }
+  if (dirSeqRefreshTimer) {
+    clearTimeout(dirSeqRefreshTimer)
+    dirSeqRefreshTimer = null
   }
   if (upTimer) {
     clearTimeout(upTimer)
@@ -446,18 +659,26 @@ export async function logoutRemote() {
 
 /** 启动引导：探测本机/远端身份 + 同步快照 + 应用设置。 */
 async function boot() {
-  try {
-    const sess = await App.Session()
-    ui.isLocal = sess.isLocal !== false
-  } catch {
-    /* 旧后端缺此端点时保持默认本机态 */
-  }
+  await probeSession()
   try {
     ui.snap = await Vault.State()
-    // 连接态恢复浏览态（重启后仍连接时首屏直接文件页）
+    if (typeof ui.snap.dirSeq === 'number') lastDirSeq = ui.snap.dirSeq
+    const hist = readCurrentHistoryState()
+    // 连接态恢复浏览态（若历史栈已有合法页签则尽量保留，否则直进文件页）
     if (ui.snap.connected) {
-      ui.page = 'files'
-      void listDir('')
+      const targetPage =
+        hist && VALID_PAGES.has(hist.page as PageId) ? (hist.page as PageId) : 'files'
+      ui.page = targetPage
+      if (targetPage === 'files') {
+        const targetRemote = hist?.remote ?? ''
+        ui.crumbs = hist?.crumbs ?? []
+        void listDir(targetRemote)
+        replaceNavHistory('files', targetRemote, ui.crumbs)
+      } else {
+        replaceNavHistory(targetPage, '', [])
+      }
+    } else {
+      replaceNavHistory(ui.page, '', [])
     }
   } catch {
     /* 未连接时 State 返回空快照，无需处理 */
@@ -581,13 +802,22 @@ export function afterVaultSwitch() {
   clearCoverCache()
   resetBrowse()
   ui.page = 'files'
+  replaceNavHistory('files', '', [])
   void listDir('')
 }
 
-/** 单选（普通单击 / 右键目标）：sel 与 multi 同步为该项，长度=1 即非批量态。 */
+/** 单选（普通单击 / 右键目标）：sel 与 multi 同步为该项，长度=1 即非批量态。
+ *  手机端单栏下进入/退出全屏预览面板时同步维护历史哨兵，使返回手势可平滑收回列表。 */
 export function selectEntry(e: appstate.FileEntry | null) {
+  const wasOpen = isMobileViewport() && ui.page === 'files' && ui.sel !== null
+  const willOpen = isMobileViewport() && ui.page === 'files' && e !== null
   ui.sel = e
   ui.multi = e ? [e] : []
+  if (!wasOpen && willOpen) {
+    pushOverlayHistory('preview')
+  } else if (wasOpen && !willOpen) {
+    popOverlayHistory('preview')
+  }
 }
 
 /** 切换多选（Ctrl/Shift+单击）：在集合中加入/移除，sel 恒指向集合最后项。 */
@@ -633,6 +863,7 @@ export function enterDir(e: appstate.FileEntry) {
   if (!ui.snap?.connected || !e.isDir) return
   if (ui.remote === e.remote) return // 同目录幂等（防双击重复压栈）
   ui.crumbs.push({label: e.display, remote: e.remote})
+  pushNavHistory('files', e.remote, ui.crumbs)
   void listDir(e.remote)
 }
 
@@ -640,7 +871,9 @@ export function enterDir(e: appstate.FileEntry) {
 export function crumbTo(i: number) {
   ui.crumbs = ui.crumbs.slice(0, i + 1)
   const last = ui.crumbs[ui.crumbs.length - 1]
-  void listDir(last ? last.remote : '')
+  const nextRemote = last ? last.remote : ''
+  pushNavHistory('files', nextRemote, ui.crumbs)
+  void listDir(nextRemote)
 }
 
 /** 浏览器改模式（list/grid）保持选择语义。 */
@@ -650,50 +883,154 @@ export function setViewMode(m: ViewMode) {
 
 /** 页面导航（锁库事件会强制回密库页）。 */
 export function navigate(p: PageId) {
+  const prev = ui.page
   ui.page = p
+  if (prev !== p) {
+    pushNavHistory(p, p === 'files' ? ui.remote : '', p === 'files' ? ui.crumbs : [])
+  }
   if (p === 'files' && ui.snap?.connected && ui.entries === null) void listDir(ui.remote)
 }
 
 /* ---------------------------------------------------------- 文件动作封装 */
 
+/** 在途浏览器 XHR 上传取消表（key → AbortController），供锁库/单条目取消使用。 */
+const uploadAborts = new Map<string, AbortController>()
+
+function abortAllBrowserUploads() {
+  for (const ctrl of uploadAborts.values()) ctrl.abort()
+  uploadAborts.clear()
+}
+
+/** 取消一条乐观上传占位：XHR 发送中则直接中止 HTTP 流；已入服务端队列则调 /api/transfer/cancel。 */
+export async function cancelUploadPlaceholder(key: string) {
+  const ctrl = uploadAborts.get(key)
+  if (ctrl) {
+    ctrl.abort()
+    uploadAborts.delete(key)
+  }
+  const p = ui.uploads.find((u) => u.key === key)
+  if (p && p.taskId > 0) {
+    try {
+      await Transfer.Cancel(p.taskId)
+    } catch {
+      /* 任务可能已终结，静默 */
+    }
+  }
+  ui.uploads = ui.uploads.filter((u) => u.key !== key)
+}
+
+/** 平铺上传同名自动编号（镜像服务端去重规则，保证手机相册同名照片如 image.jpg 互不覆盖）。 */
+function dedupFlatUploadItems(items: UploadItem[]): UploadItem[] {
+  const seen = new Set<string>()
+  return items.map((it) => {
+    if (it.rel.includes('/')) return it
+    const low = it.rel.toLowerCase()
+    if (!seen.has(low)) {
+      seen.add(low)
+      return it
+    }
+    const dot = it.rel.lastIndexOf('.')
+    const stem = dot > 0 ? it.rel.slice(0, dot) : it.rel
+    const ext = dot > 0 ? it.rel.slice(dot) : ''
+    for (let i = 1; ; i++) {
+      const cand = `${stem} (${i})${ext}`
+      if (!seen.has(cand.toLowerCase())) {
+        seen.add(cand.toLowerCase())
+        return {file: it.file, rel: cand}
+      }
+    }
+  })
+}
+
 /** 选择并上传（工具栏/拖放/右键共用；remoteDir 缺省为当前浏览目录）。
- *  注意：上传/下载结束后**不再**强制跳转传输页 —— 进度由底部 TransferBar
- *  展示，用户想细看再点「详情」。批次收敛后由 onFrame 静默刷新当前目录。
- *
- *  占位策略：发请求**之前**就在当前目录挂上乐观条目（用户要求「上传的时候
- *  文件就在列表里」），随后由 onFrame 的任务对账逐步换成真实进度、终结即撤下。
- *  只给直接落在 remoteDir 的文件占位（rel 带 '/' 会进子目录，占在当前目录是错位）。 */
+ *  M2-5 / M3-3 升级：
+ *   · 浏览器上传按单文件并发（并发度 2）走 XHR，实时回报 HTTP 上传进度；
+ *   · 同名平铺文件自动编号防覆盖；单文件失败仅移除自身占位，不连累整批；
+ *   · 服务端返回精确 taskIds 后直接绑定 placeholder.taskId，杜绝同名错配。 */
 export async function uploadFiles(items: UploadItem[], remoteDir: string = ui.remote) {
   if (!items.length) {
     showInfo('没有可上传的文件')
     return
   }
+  const deduped = dedupFlatUploadItems(items)
   const stamp = Date.now()
-  const batch: UploadPlaceholder[] = items
-    .filter((it) => !it.rel.includes('/'))
-    .map((it, i) => ({
+  const phByIndex = new Map<number, UploadPlaceholder>()
+  const batch: UploadPlaceholder[] = []
+  deduped.forEach((it, i) => {
+    if (it.rel.includes('/')) return
+    const ph: UploadPlaceholder = {
       key: `${stamp}-${i}-${it.rel}`,
       name: it.rel,
       size: it.file.size,
       dir: remoteDir,
       at: stamp,
       taskId: 0,
-      progress: null,
-      state: '',
-    }))
+      progress: 0,
+      state: 'uploading',
+      stage: 'uploading',
+    }
+    phByIndex.set(i, ph)
+    batch.push(ph)
+  })
   if (batch.length) ui.uploads.push(...batch)
-  try {
-    // 加密发生在入队后的传输管线里（上传 = 加密 → 分块上传），
-    // 因此「拖入即加密」在此处只是把文件交给队列，不需要额外步骤。
-    await Transfer.Upload(items, remoteDir)
-    const dirs = new Set(items.map((it) => it.rel).filter((r) => r.includes('/')))
-    const scope = dirs.size ? `（含文件夹，保留目录结构）` : ''
-    showInfo(`已加入加密上传队列：${items.length} 个文件${scope}`)
-  } catch (e) {
-    // 请求本身失败 → 不会产生任务，占位必须立刻撤掉（否则成幽灵条目）
-    const keys = new Set(batch.map((b) => b.key))
-    ui.uploads = ui.uploads.filter((u) => !keys.has(u.key))
-    showError('上传失败：' + unwrap(e).message)
+
+  const hasSubdir = deduped.some((it) => it.rel.includes('/'))
+  const CONCURRENCY = 2
+  let cursor = 0
+  let okCount = 0
+  let failCount = 0
+  let lastErrMsg = ''
+
+  async function worker() {
+    for (;;) {
+      const idx = cursor++
+      if (idx >= deduped.length) return
+      const it = deduped[idx]
+      const ph = phByIndex.get(idx)
+      const ctrl = new AbortController()
+      if (ph) uploadAborts.set(ph.key, ctrl)
+      try {
+        const res = await Transfer.UploadFileXHR(it, remoteDir, {
+          signal: ctrl.signal,
+          onProgress: (ratio) => {
+            if (ph && ph.stage === 'uploading') {
+              // HTTP 送达占前期进度（上限 0.95），入队后交给后端加密上传进度平滑接力
+              ph.progress = Math.min(0.95, Math.round(ratio * 95) / 100)
+            }
+          },
+        })
+        if (ph) {
+          uploadAborts.delete(ph.key)
+          ph.stage = 'queued'
+          ph.state = 'waiting'
+          if (res?.taskIds && res.taskIds.length > 0) {
+            ph.taskId = res.taskIds[0]
+          }
+        }
+        okCount++
+      } catch (e) {
+        if (ph) {
+          uploadAborts.delete(ph.key)
+          ui.uploads = ui.uploads.filter((u) => u.key !== ph.key)
+        }
+        const err = unwrap(e)
+        if (err.message !== '已取消上传') {
+          failCount++
+          lastErrMsg = err.message
+        }
+      }
+    }
+  }
+
+  await Promise.all(Array.from({length: Math.min(CONCURRENCY, deduped.length)}, () => worker()))
+
+  if (okCount > 0 && failCount === 0) {
+    const scope = hasSubdir ? '（含文件夹，保留目录结构）' : ''
+    showInfo(`已加入加密上传队列：${okCount} 个文件${scope}`)
+  } else if (okCount > 0 && failCount > 0) {
+    showWarning(`已入队 ${okCount} 个文件，${failCount} 个发送失败：${lastErrMsg}`)
+  } else if (failCount > 0) {
+    showError('上传失败：' + lastErrMsg)
   }
 }
 
@@ -838,7 +1175,13 @@ export async function confirmUploadByPaths(): Promise<void> {
   if (batch.length) ui.uploads.push(...batch)
 
   try {
-    await Transfer.UploadPaths(submitPaths, targetDir)
+    const res = await Transfer.UploadPaths(submitPaths, targetDir)
+    // 绑定后端返回的精确 taskIds（直传全部落在当前目录且数量一致时一对一映射）
+    if (res?.taskIds && res.taskIds.length === batch.length) {
+      batch.forEach((ph, idx) => {
+        ph.taskId = res.taskIds![idx]
+      })
+    }
     // 明文不由浏览器经手，后端边读边加密；净效果与拖放一致。
     const scope = plan.totalDirs ? '（含文件夹，保留目录结构）' : ''
     showInfo(`已加入加密上传队列：${plan.totalFiles} 个文件${scope}`)
@@ -872,7 +1215,8 @@ function closeUploadPlan() {
 }
 
 /** 远端浏览器原生文件/目录选择器：在手机/WireGuard 远端访问时自动接管上传按钮，
- *  绕开仅限本机的 /api/fs/* 与 /api/transfer/uploadpaths，走 /api/transfer/upload。 */
+ *  绕开仅限本机的 /api/fs/* 与 /api/transfer/uploadpaths，走 /api/transfer/upload。
+ *  补充 window focus 兜底清理：iOS Safari 与部分移动端浏览器取消选择时不派发 cancel 事件。 */
 function pickBrowserInput(directory: boolean): Promise<FileList | null> {
   return new Promise((resolve) => {
     const input = document.createElement('input')
@@ -885,16 +1229,37 @@ function pickBrowserInput(directory: boolean): Promise<FileList | null> {
     input.style.display = 'none'
     document.body.appendChild(input)
     let done = false
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
     const settle = (files: FileList | null) => {
       if (done) return
       done = true
+      if (focusTimer) clearTimeout(focusTimer)
+      window.removeEventListener('focus', onFocus)
       input.remove()
       resolve(files)
     }
+    const onFocus = () => {
+      // 文件选择框关闭后窗口重新获焦，给 change 事件留出 450ms 派发窗口，否则判定已取消
+      if (focusTimer) clearTimeout(focusTimer)
+      focusTimer = setTimeout(() => settle(input.files?.length ? input.files : null), 450)
+    }
     input.addEventListener('change', () => settle(input.files))
     input.addEventListener('cancel', () => settle(null))
+    window.addEventListener('focus', onFocus)
     input.click()
   })
+}
+
+/** 检测当前移动浏览器是否不支持 webkitdirectory 目录选择（iOS/iPadOS 与老旧移动 WebView）。 */
+function isMobileDirPickerUnsupported(): boolean {
+  if (typeof navigator === 'undefined' || typeof document === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  const isIOS =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1)
+  if (isIOS) return true
+  const probe = document.createElement('input')
+  return !('webkitdirectory' in probe)
 }
 
 /**
@@ -922,6 +1287,10 @@ export async function pickUploadFiles(remoteDir: string = ui.remote): Promise<vo
 /** 「上传文件夹」按钮的统一入口：本机走直读递归，远端走浏览器 webkitdirectory 上传。 */
 export async function pickUploadFolder(remoteDir: string = ui.remote): Promise<void> {
   if (!ui.isLocal) {
+    if (isMobileDirPickerUnsupported()) {
+      showWarning('当前移动浏览器暂不支持直接选择整个文件夹，请使用「上传文件…」多选上传')
+      return
+    }
     const files = await pickBrowserInput(true)
     if (!files?.length) return
     await uploadFromFileList(files, remoteDir)
@@ -938,8 +1307,16 @@ function opEntries(): appstate.FileEntry[] {
   return ui.multi.length > 1 ? ui.multi : ui.sel ? [ui.sel] : []
 }
 
-/** 批量下载选中条目（浏览器 <a download> 触发保存；服务端 /d/ 流式解密）。
- *  目录暂不支持（多选下提示）。 */
+/** 构造批量打包下载的友好归档名。 */
+function defaultZipArchiveName(): string {
+  const cur = ui.crumbs[ui.crumbs.length - 1]?.label || ui.snap?.vaultName || 'CloudPrism'
+  return `${cur}-打包下载.zip`
+}
+
+/** 批量下载选中条目：
+ *  · 单文件直接走 /d/ 流式解密；
+ *  · 多选（≥2 文件）统一走服务端流式 Store ZIP（/d-zip/），单次用户手势仅触发一次下载，
+ *    彻底避开 iOS Safari / Android Chrome 的多文件下载拦截。 */
 export async function downloadSel() {
   const list = opEntries()
   if (!list.length) return
@@ -947,20 +1324,27 @@ export async function downloadSel() {
     showError('暂不支持下载文件夹，请逐个选择文件')
     return
   }
-  let okCount = 0
-  let lastName = ''
-  for (const e of list) {
+  if (list.length === 1) {
+    const e = list[0]
     try {
       const {url} = await Transfer.DownloadURL(e.remote, e.display)
       triggerDownload(url, e.display)
-      okCount++
-      lastName = e.display
+      showInfo(`已开始下载：${e.display}`)
     } catch (err) {
       showError('下载失败：' + unwrap(err).message)
     }
+    return
   }
-  if (okCount > 0) {
-    showInfo(okCount > 1 ? `已开始下载 ${okCount} 项` : `已开始下载：${lastName}`)
+  const zipName = defaultZipArchiveName()
+  try {
+    showInfo(`正在准备打包下载 ${list.length} 个文件…`)
+    const {url} = await Transfer.DownloadZip(
+      list.map((e) => ({remote: e.remote, display: e.display})),
+      zipName,
+    )
+    triggerDownload(url, zipName)
+  } catch (err) {
+    showError('打包下载失败：' + unwrap(err).message)
   }
 }
 
@@ -1017,6 +1401,7 @@ export async function openVault(input: OpenVaultInput): Promise<void> {
   // 锁旧连接时已清浏览态；重置后进入文件页并拉根目录
   resetBrowse()
   ui.page = 'files'
+  replaceNavHistory('files', '', [])
   void listDir('')
 }
 
@@ -1250,24 +1635,22 @@ export async function exportSel() {
     }
     return
   }
-  if (!list.some((e) => !e.isDir)) {
+  const files = list.filter((e) => !e.isDir)
+  if (!files.length) {
     showError('暂不支持导出文件夹，请选择文件')
     return
   }
-  // 多选批量导出（浏览器下载）：仅统计真实发起成功的文件数
-  let okCount = 0
-  for (const e of list) {
-    if (e.isDir) continue
-    try {
-      const {url} = await Transfer.DownloadURL(e.remote, e.display)
-      triggerDownload(url, e.display)
-      okCount++
-    } catch (err) {
-      showError('批量导出失败：' + unwrap(err).message)
-    }
-  }
-  if (okCount > 0) {
-    showInfo(`已开始导出 ${okCount} 项`)
+  // 多选批量导出统一走流式无压缩 ZIP 下载，避免多弹窗下载被拦截
+  const zipName = defaultZipArchiveName()
+  try {
+    showInfo(`正在准备打包导出 ${files.length} 个文件…`)
+    const {url} = await Transfer.DownloadZip(
+      files.map((e) => ({remote: e.remote, display: e.display})),
+      zipName,
+    )
+    triggerDownload(url, zipName)
+  } catch (err) {
+    showError('批量导出失败：' + unwrap(err).message)
   }
 }
 

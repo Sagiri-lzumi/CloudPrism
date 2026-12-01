@@ -32,6 +32,7 @@
 <script setup lang="ts">
 import {computed, nextTick, onBeforeUnmount, ref, watch} from 'vue'
 import {isTopModal, popModal, pushModal} from '../../lib/modalStack'
+import {popOverlayHistory, pushOverlayHistory} from '../../lib/history'
 import Icon from '../fluent/Icon.vue'
 
 const props = withDefaults(
@@ -84,9 +85,37 @@ const active = ref(false) // 本模态当前是否已入栈
 /** 打开前的焦点落点：关闭时归还，避免焦点丢到 body。 */
 let opener: HTMLElement | null = null
 
-const maskStyle = computed(() => ({
-  zIndex: `calc(var(--z-modal) + ${depth.value * 10})`,
-}))
+/** 移动端软键盘弹起时跟随 visualViewport 收缩遮罩高度并贴顶防遮挡（M2-2）。 */
+const vvHeight = ref(0)
+const vvTop = ref(0)
+function syncVisualViewport() {
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null
+  if (!vv) {
+    vvHeight.value = 0
+    vvTop.value = 0
+    return
+  }
+  // 仅当可视视口明显小于布局视口（说明移动软键盘已弹出）时收紧遮罩区域
+  if (window.innerHeight - vv.height > 90) {
+    vvHeight.value = Math.round(vv.height)
+    vvTop.value = Math.round(vv.offsetTop)
+  } else {
+    vvHeight.value = 0
+    vvTop.value = 0
+  }
+}
+
+const maskStyle = computed(() => {
+  const base: Record<string, string> = {
+    zIndex: `calc(var(--z-modal) + ${depth.value * 10})`,
+  }
+  if (vvHeight.value > 0) {
+    base.height = `${vvHeight.value}px`
+    base.top = `${vvTop.value}px`
+    base.bottom = 'auto'
+  }
+  return base
+})
 
 function onWindowKey(e: KeyboardEvent) {
   if (!active.value || !props.esc) return
@@ -127,8 +156,14 @@ function enter() {
   if (active.value) return
   active.value = true
   opener = (document.activeElement as HTMLElement | null) ?? null
-  depth.value = pushModal(id)
+  depth.value = pushModal(id, () => {
+    if (props.esc) emit('close')
+  })
+  pushOverlayHistory('modal')
   window.addEventListener('keydown', onWindowKey)
+  syncVisualViewport()
+  window.visualViewport?.addEventListener('resize', syncVisualViewport)
+  window.visualViewport?.addEventListener('scroll', syncVisualViewport)
   void nextTick(() => {
     // 同一 tick 内快速打开又关闭时放弃抢焦点，避免把已归还的焦点再抢走
     if (!active.value || !panel.value) return
@@ -146,7 +181,12 @@ function leave() {
   if (!active.value) return
   active.value = false
   window.removeEventListener('keydown', onWindowKey)
+  window.visualViewport?.removeEventListener('resize', syncVisualViewport)
+  window.visualViewport?.removeEventListener('scroll', syncVisualViewport)
+  vvHeight.value = 0
+  vvTop.value = 0
   popModal(id)
+  popOverlayHistory('modal')
   // depth 故意不复位：离场过渡期间仍维持原层级，免得淡出时突然掉到最底层
   // 归还焦点：打开者可能已随页面切换卸载，必须确认它仍在文档里
   if (opener && document.contains(opener)) opener.focus()
@@ -216,8 +256,11 @@ onBeforeUnmount(leave)
   display: flex;
   align-items: center;
   justify-content: center;
-  /* 24px 呼吸位：内容接近满高时面板不贴边 */
-  padding: 24px;
+  /* 24px 呼吸位并叠加刘海屏 / Home 指示条安全区 */
+  padding: calc(24px + env(safe-area-inset-top, 0px))
+    calc(24px + env(safe-area-inset-right, 0px))
+    calc(24px + env(safe-area-inset-bottom, 0px))
+    calc(24px + env(safe-area-inset-left, 0px));
   background: var(--veil);
 }
 
@@ -316,6 +359,7 @@ onBeforeUnmount(leave)
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px 22px 16px;
 }
 
@@ -385,6 +429,13 @@ onBeforeUnmount(leave)
 
 /* 手机：页头/条带/体/页脚内边距收窄一档，否则 375px 下正文只剩半行宽 */
 @media (max-width: 640px) {
+  .ms-mask {
+    padding: calc(12px + env(safe-area-inset-top, 0px))
+      calc(12px + env(safe-area-inset-right, 0px))
+      calc(12px + env(safe-area-inset-bottom, 0px))
+      calc(12px + env(safe-area-inset-left, 0px));
+  }
+
   .ms-head {
     padding: 14px 14px 10px;
   }
