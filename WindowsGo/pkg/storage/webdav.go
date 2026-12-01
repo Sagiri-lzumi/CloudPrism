@@ -467,15 +467,17 @@ func (b *WebDAV) UploadChunked(
 		end := pos + partLen - 1
 		partStart := pos
 		// 单次 PUT 挂接空闲喂狗看门狗 + 字节级流式进度上报：即使单文件 <=64/256MiB
-		// 整块 PUT，界面进度条也会实时平滑推进（上限留 0.99 直至服务端回 2xx 才落定）。
+		// 整块 PUT，界面进度条也会每 64KiB 实时平滑推进；块末尾由服务端返回 2xx 后统一落定，
+		// 避免小分块或末块尚未确认就重复上报相同进度值。
 		reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+		var lastReported int64
 		onBytes := func(sent int64) {
-			if sent > partLen {
-				sent = partLen
+			if sent >= partLen || sent-lastReported < 64<<10 {
+				return
 			}
+			lastReported = sent
 			v := float64(partStart+sent) / float64(total)
-			capV := float64(partStart+partLen) / float64(total)
-			if v >= capV && capV >= 1.0 {
+			if v >= 0.99 {
 				v = 0.99
 			}
 			emit(v)
@@ -571,12 +573,14 @@ func (b *WebDAV) UploadRange(
 		partOff := off + pos
 		partPos := pos
 		reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+		var lastReported int64
 		onBytes := func(sent int64) {
-			if sent > want {
-				sent = want
+			if sent >= want || sent-lastReported < 64<<10 {
+				return
 			}
+			lastReported = sent
 			v := float64(partPos+sent) / float64(length)
-			if v >= 1.0 {
+			if v >= 0.99 {
 				v = 0.99
 			}
 			emit(v)
