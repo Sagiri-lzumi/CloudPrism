@@ -81,9 +81,34 @@ async function loadChildren(node: TreeNode, force = false) {
   }
 }
 
-/** 根据已展开路径同步刷新根节点（避免目录增删/改名/切库后树永久停留在旧缓存）。 */
+/** 收集当前所有已展开的子节点路径，供 treeVersion 刷新后同步重拉子树（M3-3）。 */
+function collectExpanded(node: TreeNode, out: Set<string>) {
+  if (!node.children) return
+  for (const c of node.children) {
+    if (c.expanded) {
+      out.add(c.remote)
+      collectExpanded(c, out)
+    }
+  }
+}
+
+/** 递归恢复已展开子树并静默刷新其子目录列表（受 treeGen 代际保护）。 */
+async function restoreExpanded(node: TreeNode, expanded: Set<string>, gen: number) {
+  if (!node.children || gen !== treeGen) return
+  for (const c of node.children) {
+    if (!expanded.has(c.remote)) continue
+    c.expanded = true
+    await loadChildren(c, true)
+    if (gen !== treeGen) return
+    await restoreExpanded(c, expanded, gen)
+  }
+}
+
+/** 根据已展开路径同步刷新根节点及已展开子树（避免多设备增删/改名后树停留在旧缓存）。 */
 function resetTreeAndReload() {
-  treeGen++
+  const expanded = new Set<string>()
+  collectExpanded(root.value, expanded)
+  const gen = ++treeGen
   root.value.loading = false
   root.value.children = null
   root.value.expanded = true
@@ -91,9 +116,12 @@ function resetTreeAndReload() {
   // 若文件页已经把根目录列表加载好了，直接复用，避免挂载时重复发一次 Files.List('')
   if (ui.remote === '' && ui.entries !== null) {
     root.value.children = entriesToDirNodes(ui.entries)
+    if (expanded.size > 0) void restoreExpanded(root.value, expanded, gen)
     return
   }
-  void loadChildren(root.value, true)
+  void loadChildren(root.value, true).then(() => {
+    if (expanded.size > 0) void restoreExpanded(root.value, expanded, gen)
+  })
 }
 
 // 监听目录结构变更代际与密库切换：树节点自动刷新，不再陈旧冻结

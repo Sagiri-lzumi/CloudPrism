@@ -881,7 +881,9 @@ async function onDrop(e: DragEvent) {
     align-items: center;
     width: auto;
     min-width: 0;
-    padding: 4px 6px;
+    padding: 4px calc(6px + env(safe-area-inset-right, 0px))
+      calc(4px + env(safe-area-inset-bottom, 0px))
+      calc(6px + env(safe-area-inset-left, 0px));
     border-right: none;
     border-top: 1px solid var(--divider);
   }

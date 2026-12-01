@@ -34,6 +34,8 @@ const props = defineProps<{
   entry: appstate.FileEntry
   /** 有值 = 该卡是「上传中」占位（见文件头注释） */
   upload?: {ratio: number | null; showRing: boolean}
+  /** 移动端/批量多选模式（M2-4）：常显勾选圈，点选直接切换选中态 */
+  selectMode?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -41,13 +43,59 @@ const emit = defineEmits<{
   open: [e: appstate.FileEntry]
   /** 上下文菜单：单对象载荷避免 Vue 编译器在组件事件上丢掉闭包变量 */
   ctx: [payload: {ev: MouseEvent; entry: appstate.FileEntry}]
+  /** 触屏长按 480ms 进入多选模式 */
+  longpress: [e: appstate.FileEntry]
+  /** 取消本条上传占位 */
+  cancelUpload: []
 }>()
 
 const up = computed(() => props.upload ?? null)
 
+// 触屏长按手势（仅 touch 指针触发，滑动超过 10px 立即取消，不干扰正常滚动）
+let lpTimer: ReturnType<typeof setTimeout> | null = null
+let lpStartX = 0
+let lpStartY = 0
+let suppressNextClick = false
+
+function clearLongPress() {
+  if (lpTimer) {
+    clearTimeout(lpTimer)
+    lpTimer = null
+  }
+}
+
+function onTouchPointerDown(ev: PointerEvent) {
+  if (up.value || ev.pointerType !== 'touch') return
+  if ((ev.target as HTMLElement | null)?.closest?.('button')) return
+  clearLongPress()
+  lpStartX = ev.clientX
+  lpStartY = ev.clientY
+  lpTimer = setTimeout(() => {
+    lpTimer = null
+    suppressNextClick = true
+    try {
+      navigator.vibrate?.(12)
+    } catch {
+      /* ignore */
+    }
+    emit('longpress', props.entry)
+  }, 480)
+}
+
+function onTouchPointerMove(ev: PointerEvent) {
+  if (!lpTimer) return
+  if (Math.hypot(ev.clientX - lpStartX, ev.clientY - lpStartY) > 10) {
+    clearLongPress()
+  }
+}
+
 // 占位态下所有条目动作都不可用（还没有远端对象可操作）
 function onSelect(ev: MouseEvent) {
   if (up.value) return
+  if (suppressNextClick) {
+    suppressNextClick = false
+    return
+  }
   emit('select', ev, props.entry)
 }
 
@@ -191,6 +239,7 @@ function onThumbErr() {
 
 onBeforeUnmount(() => {
   disposed = true
+  clearLongPress()
   observer?.disconnect()
   observer = null
   releaseMedia()
@@ -250,16 +299,34 @@ function onCoverErr() {
     :class="{sel: isSel(entry), up: !!up}"
     @click="onSelect"
     @dblclick="onOpen"
+    @pointerdown="onTouchPointerDown"
+    @pointermove="onTouchPointerMove"
+    @pointerup="clearLongPress"
+    @pointercancel="clearLongPress"
     @contextmenu.prevent.stop="onCtx"
   >
-    <!-- 顶部操作带 22px：⋯ 在此，不压缩略图；勾选角标仅多选态出现。
-         上传占位态两者都不出（没有可操作的对象、也不在多选集里）。 -->
+    <!-- 顶部操作带 22px：⋯ 在此，不压缩略图；多选模式或批量态（≥2）显示勾选角标；
+         上传占位态在右上角提供取消钮。 -->
     <div class="gc-head">
-      <span v-if="!up && isSel(entry) && multiMode" class="gc-check" aria-hidden="true">
-        <Icon name="check" :size="11" class="gc-check-ic" />
+      <span
+        v-if="!up && (selectMode || (isSel(entry) && multiMode))"
+        class="gc-check"
+        :class="{empty: !isSel(entry)}"
+        aria-hidden="true"
+      >
+        <Icon v-if="isSel(entry)" name="check" :size="11" class="gc-check-ic" />
       </span>
       <button
-        v-if="!up"
+        v-if="up"
+        type="button"
+        class="gc-more up-cancel"
+        title="取消上传"
+        @click.stop="emit('cancelUpload')"
+      >
+        <Icon name="cancel" :size="12" />
+      </button>
+      <button
+        v-else
         type="button"
         class="gc-more"
         title="更多操作（与右键菜单一致）"
@@ -441,6 +508,16 @@ function onCoverErr() {
 
 .gc-check-ic {
   color: var(--text-on-accent);
+}
+
+.gc-check.empty {
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  border: 1.5px solid var(--stroke);
+  box-shadow: none;
+}
+
+.gc-more.up-cancel {
+  opacity: 0.85;
 }
 
 /* 更多按钮：header 右上角；hover/选中时显半透 surface 底 */

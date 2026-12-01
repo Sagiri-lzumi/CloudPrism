@@ -109,4 +109,23 @@ const pctText = computed(() => {
   opacity: 0;
   overflow: hidden;
 }
+
+/* M2-16：窄屏（≤640px）收缩标签并隐藏进度轨道，保证「详情」钮永不溢出视口 */
+@media (max-width: 640px) {
+  .cp-transfer {
+    gap: 8px;
+    padding: 0 10px;
+  }
+
+  .label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .track {
+    display: none;
+  }
+}
 </style>

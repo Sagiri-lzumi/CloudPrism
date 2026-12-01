@@ -16,6 +16,7 @@ import {fmtSize} from '../lib/format'
 import {kindOf, KIND_ICON} from '../lib/media'
 import Icon from '../components/fluent/Icon.vue'
 import Button from '../components/fluent/Button.vue'
+import PrimaryButton from '../components/fluent/PrimaryButton.vue'
 import ProgressBar from '../components/fluent/ProgressBar.vue'
 import MediaPlayer, {type SubtitleSource} from '../components/layout/MediaPlayer.vue'
 import ImageLightbox from '../components/ImageLightbox.vue'
@@ -216,6 +217,46 @@ function onImgErr() {
 /* ------------------------------------------------------------------ PDF */
 
 /**
+ * M2-10：判断当前环境是否适合内嵌 iframe 渲染 PDF。
+ * 手机端（Android Chrome / 微信 WebView / iOS Safari）普遍不支持 iframe 内嵌 PDF 多页滚动，
+ * 强塞 iframe 只会呈现空白或下载拦截；此时直接展示干净卡片并提供「在新标签页打开」主操作。
+ */
+const inlinePdfSupported = computed(() => {
+  if (typeof navigator === 'undefined') return true
+  if (navigator.pdfViewerEnabled === false) return false
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    if (window.matchMedia('(hover: none) and (pointer: coarse)').matches) return false
+  }
+  return true
+})
+
+/** 媒体播放失败后原地重新签发预览令牌重试（M2-8）。 */
+async function retryPreview() {
+  const e = sel.value
+  if (!e || isDir.value) return
+  const gen = ++urlGen
+  loadErr.value = ''
+  loading.value = true
+  if (curUrl) void revoke(curUrl).catch(() => {})
+  curUrl = ''
+  url.value = ''
+  try {
+    const u = await mediaUrl(e)
+    if (gen !== urlGen) {
+      void revoke(u).catch(() => {})
+      return
+    }
+    url.value = u
+    curUrl = u
+  } catch (err) {
+    if (gen !== urlGen) return
+    loadErr.value = unwrap(err).message
+  } finally {
+    if (gen === urlGen) loading.value = false
+  }
+}
+
+/**
  * PDF「新窗口打开」：为新标签额外获取一次服务端流令牌引用计数（锁库时由 RevokeAll 统一回收），
  * 防止原标签切换选中其他文件时把新窗口正在阅读的 PDF 令牌提前吊销导致 404。
  */
@@ -343,8 +384,11 @@ const leadText = computed(() => {
           v-else-if="url && (kind === 'video' || kind === 'audio')"
           :url="url"
           :display="sel.display"
+          :kind="kind === 'audio' ? 'audio' : 'video'"
           :remote="sel.remote"
           :subtitle="subtitle"
+          @download="downloadSel"
+          @retry="retryPreview"
         />
 
         <!-- 图片：代理 URL 直显；单击/双击可进入全屏 Lightbox 缩放与同目录切换 -->
@@ -368,12 +412,23 @@ const leadText = computed(() => {
           <div v-else-if="!url && !loading" class="center"><p>无法读取文本</p></div>
         </div>
 
-        <!-- PDF：后端 /s/ 无 Range 直接流式返回 200 OK 全量，同源 iframe 直接渲染 -->
+        <!-- PDF：桌面端支持内嵌 iframe；移动端/无内置阅读器环境走干净卡片，避免空白黑洞（M2-10） -->
         <div v-else-if="url && kind === 'pdf'" class="pdf-wrap">
-          <iframe class="pdf" :src="url" :title="`PDF 预览：${sel.display}`" />
-          <div class="pdf-foot">
-            <Button icon="view" @click="openPdfTab">新窗口打开</Button>
-            <Button icon="download" @click="downloadSel">下载</Button>
+          <template v-if="inlinePdfSupported">
+            <iframe class="pdf" :src="url" :title="`PDF 预览：${sel.display}`" />
+            <div class="pdf-foot">
+              <Button icon="view" @click="openPdfTab">新窗口打开</Button>
+              <Button icon="download" @click="downloadSel">下载</Button>
+            </div>
+          </template>
+          <div v-else class="center">
+            <Icon name="document" :size="56" class="dim" />
+            <p class="lead2">PDF 文档</p>
+            <p class="sub2">移动浏览器推荐使用系统阅读器在新标签页全屏翻阅或直接下载。</p>
+            <div class="actions">
+              <PrimaryButton icon="view" @click="openPdfTab">在新标签页打开</PrimaryButton>
+              <Button icon="download" @click="downloadSel">下载</Button>
+            </div>
           </div>
         </div>
 
@@ -613,7 +668,7 @@ const leadText = computed(() => {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--divider);
 }
 

@@ -748,6 +748,7 @@ async function onOtherConfirm(payload: string | boolean) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   gap: 28px;
   padding: 48px 24px 32px;
 }
@@ -930,6 +931,15 @@ async function onOtherConfirm(payload: string | boolean) {
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
 
+/* M2-12：触屏无 hover，常显最近密库移除钮并适度放大点击区 */
+@media (hover: none) and (pointer: coarse) {
+  .rec-x {
+    opacity: 1;
+    width: 34px;
+    height: 34px;
+  }
+}
+
 /* ---------- 已连接：设置页同款单列卡片 ---------- */
 .v-conn {
   /* 滚动区从 y=0 起（页头是浮层，不再占流），padding-top 让位 ——
@@ -937,6 +947,7 @@ async function onOtherConfirm(payload: string | boolean) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: calc(var(--page-head-h) + 18px) 24px 28px;
 }
 

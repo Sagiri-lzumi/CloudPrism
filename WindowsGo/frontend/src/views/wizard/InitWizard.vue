@@ -317,6 +317,10 @@ const bodyEl = ref<HTMLElement>()
  */
 watch(step, async () => {
   await nextTick()
+  // M2-2：粗指针触屏（手机/平板）翻步不强制聚焦输入框，防止软键盘弹起遮挡向导选项
+  if (typeof window !== 'undefined' && window.matchMedia('(hover: none) and (pointer: coarse)').matches) {
+    return
+  }
   const sel = 'button:not([disabled]),input:not([disabled]),[tabindex]:not([tabindex="-1"])'
   bodyEl.value?.querySelector<HTMLElement>(sel)?.focus()
 })

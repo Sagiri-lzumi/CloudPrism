@@ -69,12 +69,14 @@ watch(
     } else {
       return // 无锚点不定位
     }
-    // 默认基准点下方弹出；空间不足翻到上方
+    // 默认基准点下方弹出；空间不足翻到上方（优先按可视视口高度计算，适配手机动态地址栏）
+    const vh = window.visualViewport?.height ?? innerHeight
+    const vw = window.visualViewport?.width ?? innerWidth
     let top = baseY + baseH + props.gap
-    if (top + mh > innerHeight) top = baseY - props.gap - mh
+    if (top + mh > vh) top = baseY - props.gap - mh
     // 双向钳位：菜单必须完整落在视口内（防底部被裁）
-    top = Math.max(4, Math.min(top, innerHeight - mh - 4))
-    const left = Math.max(4, Math.min(baseX, innerWidth - mw - 4))
+    top = Math.max(4, Math.min(top, vh - mh - 4))
+    const left = Math.max(4, Math.min(baseX, vw - mw - 4))
     pos.value = {left, top}
   },
 )
@@ -186,8 +188,9 @@ const menuStyle = computed(() => ({left: pos.value.left + 'px', top: pos.value.t
   position: fixed;
   z-index: var(--z-menu);
   min-width: 140px;
-  max-height: min(320px, calc(100vh - 24px));
+  max-height: min(320px, calc(100dvh - 24px - env(safe-area-inset-bottom, 0px)));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px;
   /* view 档玻璃：菜单压在文件网格/列表之上，毛玻璃在这里最直观。
      菜单是 Teleport 到 body 的，backdrop-filter 建的 containing block 不会劫持定位。
@@ -255,5 +258,14 @@ const menuStyle = computed(() => ({left: pos.value.left + 'px', top: pos.value.t
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* M2-13：触屏设备增大菜单项点按高度，降低误触率 */
+@media (hover: none) and (pointer: coarse) {
+  .item {
+    height: 42px;
+    padding: 0 12px;
+    font-size: 0.929rem;
+  }
 }
 </style>

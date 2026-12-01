@@ -151,4 +151,20 @@ defineExpose({focus: () => input.value?.focus(), select: () => input.value?.sele
 .suffix-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
+
+/* M2-2：移动触屏输入框维持 16px 字号，彻底避免 iOS Safari 聚焦时页面自动放大 */
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
+  .cp-line-edit {
+    height: 38px;
+  }
+
+  .field {
+    font-size: max(16px, 1rem);
+  }
+
+  .suffix-btn {
+    width: 34px;
+    height: 34px;
+  }
+}
 </style>

@@ -195,4 +195,19 @@ function onWheel(e: WheelEvent) {
   height: 10px;
   overflow: visible;
 }
+
+/* M2-2 / M2-13：移动端防止 iOS 聚焦放大并加大步进钮触控面积 */
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
+  .cp-spinbox {
+    height: 38px;
+  }
+
+  .field {
+    font-size: max(16px, 1rem);
+  }
+
+  .steppers {
+    width: 30px;
+  }
+}
 </style>

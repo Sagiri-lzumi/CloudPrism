@@ -27,12 +27,13 @@ import {
   toggleMulti,
   rangeMulti,
   clearMulti,
+  cancelUploadPlaceholder,
   copyEntryName,
   copyEntryPath,
   UPLOAD_RING_MIN,
   type UploadPlaceholder,
 } from '../lib/store'
-import {fmtSize} from '../lib/format'
+import {extOf, fmtSize} from '../lib/format'
 import {kindOf, KIND_ICON} from '../lib/media'
 import Button from '../components/fluent/Button.vue'
 import PrimaryButton from '../components/fluent/PrimaryButton.vue'
@@ -51,30 +52,118 @@ const connected = computed(() => !!ui.snap?.connected)
 const crumbs = computed(() => ui.crumbs)
 const entries = computed(() => ui.entries ?? [])
 
-/** 大目录渲染上限：超出部分截断，底部给「显示全部」入口。数千条目一次全建
- *  DOM 会长时间卡帧，且每张网格卡挂载即发缩略图令牌请求，会把后端令牌注册表
- *  顶到 ErrTooManyTokens 连带挤掉正常缩略图。500 以内体验无损；超限一键展开。 */
-const RENDER_CAP = 500
-const showAll = ref(false)
-// 换目录即复位（上限是针对「单个目录」的渲染保护）
+/* ------------------------------------------- M2-17 / M3-9：筛选、排序与增量渲染 */
+type SortKey = 'name' | 'size' | 'type'
+const naturalCollator = new Intl.Collator('zh-CN', {numeric: true, sensitivity: 'base'})
+const filterBarOpen = ref(false)
+const searchQuery = ref('')
+const sortKey = ref<SortKey>('name')
+const sortDesc = ref(false)
+
+/** 大目录渲染分批步长：先在完整条目上执行筛选与排序，再增量渲染 500 项，
+ *  保证 500+ 目录中第 501 项之后可直接经由搜索或「加载更多 (+500)」触达。 */
+const RENDER_STEP = 500
+const renderLimit = ref(RENDER_STEP)
+
+const filteredEntries = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  const base = q
+    ? entries.value.filter((e) => e.display.toLowerCase().includes(q))
+    : entries.value
+  // 默认 name 升序：直接复用 store 产出的自然序，零额外开销
+  if (sortKey.value === 'name' && !sortDesc.value) return base
+  const dir = sortDesc.value ? -1 : 1
+  return [...base].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+    if (sortKey.value === 'size') {
+      const diff = a.size - b.size
+      return diff !== 0 ? diff * dir : naturalCollator.compare(a.display, b.display)
+    }
+    if (sortKey.value === 'type') {
+      const ta = extOf(a.display)
+      const tb = extOf(b.display)
+      const cmp = ta.localeCompare(tb)
+      return cmp !== 0 ? cmp * dir : naturalCollator.compare(a.display, b.display)
+    }
+    return naturalCollator.compare(a.display, b.display) * dir
+  })
+})
+
+const visibleEntries = computed(() => filteredEntries.value.slice(0, renderLimit.value))
+const hiddenEntries = computed(() => Math.max(0, filteredEntries.value.length - renderLimit.value))
+
+function loadMoreEntries() {
+  renderLimit.value += RENDER_STEP
+}
+
+function showAllEntries() {
+  renderLimit.value = Math.max(RENDER_STEP, filteredEntries.value.length)
+}
+
+function setSort(k: SortKey) {
+  if (sortKey.value === k) sortDesc.value = !sortDesc.value
+  else {
+    sortKey.value = k
+    sortDesc.value = k === 'size' // 按大小排序时默认大文件在前
+  }
+}
+
+/* ------------------------------------------- M2-4：移动端/批量多选模式 */
+const selectMode = ref(false)
+
+function enterSelectMode(initial?: appstate.FileEntry) {
+  selectMode.value = true
+  if (initial) {
+    if (!multiRemotes.value.has(initial.remote)) {
+      toggleMulti(initial)
+    }
+  }
+}
+
+function exitSelectMode() {
+  selectMode.value = false
+  clearMulti()
+}
+
+function toggleSelectAllVisible() {
+  const list = filteredEntries.value
+  if (!list.length) return
+  if (ui.multi.length >= list.length) {
+    clearMulti()
+  } else {
+    ui.multi = [...list]
+    ui.sel = list[list.length - 1]
+  }
+}
+
+// 换目录即复位增量渲染上限、筛选串与多选模式
 watch(
   () => ui.remote,
   () => {
-    showAll.value = false
+    renderLimit.value = RENDER_STEP
+    searchQuery.value = ''
+    selectMode.value = false
   },
 )
-const visibleEntries = computed(() =>
-  showAll.value ? entries.value : entries.value.slice(0, RENDER_CAP),
-)
-const hiddenEntries = computed(() => Math.max(0, entries.value.length - RENDER_CAP))
+
+// 断开连接时清空筛选与多选模式
+watch(connected, (on) => {
+  if (!on) {
+    selectMode.value = false
+    filterBarOpen.value = false
+    searchQuery.value = ''
+  }
+})
+
 const multiSel = computed(() => ui.multi)
 const hasMulti = computed(() => ui.multi.length > 1)
+const showCheckboxes = computed(() => selectMode.value || hasMulti.value)
 
 /** 当前目录下的上传占位（乐观条目）。列表里排在真条目之前 —— 用户刚点完上传，
  *  眼睛就在列表顶部找它；等任务终结，onFrame 撤占位 + 刷新，它就换成真条目。 */
 const uploadCards = computed(() => ui.uploads.filter((p) => p.dir === ui.remote))
 
-/** 空目录空态：有上传占位时不算空（否则刚点完上传会看到「此目录为空」闪一下） */
+/** 空目录空态：有上传占位或处于筛选无命中时区分语义 */
 const showEmpty = computed(
   () =>
     !ui.loading &&
@@ -82,6 +171,14 @@ const showEmpty = computed(
     ui.entries !== null &&
     ui.entries.length === 0 &&
     !uploadCards.value.length,
+)
+
+const showNoFilterHit = computed(
+  () =>
+    !ui.loading &&
+    !ui.loadError &&
+    entries.value.length > 0 &&
+    filteredEntries.value.length === 0,
 )
 
 /** 占位 → 合成条目：只为让 GridCard/列表行复用既有排版（remote 恒为空串，
@@ -115,6 +212,12 @@ const shiftAnchor = ref<string | null>(null)
 const isCoarsePointer = () => window.matchMedia('(hover: none) and (pointer: coarse)').matches
 
 function onItemClick(ev: MouseEvent, e: appstate.FileEntry) {
+  // 多选模式下单击任何文件/目录均为勾选切换，不弹出全屏预览也不误入目录
+  if (selectMode.value) {
+    toggleMulti(e)
+    shiftAnchor.value = e.remote
+    return
+  }
   // 触摸设备无双击（网格卡的 @dblclick 永不触发）、也无 Ctrl/Shift 修饰键，
   // 目录若是只选中就会拿不到进入入口 → 触摸下目录单击直接进入。
   if (e.isDir && isCoarsePointer()) {
@@ -122,7 +225,7 @@ function onItemClick(ev: MouseEvent, e: appstate.FileEntry) {
     return
   }
   if (ev.shiftKey) {
-    rangeMulti(e, shiftAnchor.value, entries.value)
+    rangeMulti(e, shiftAnchor.value, filteredEntries.value)
     return
   }
   if (ev.ctrlKey || ev.metaKey) {
@@ -131,6 +234,52 @@ function onItemClick(ev: MouseEvent, e: appstate.FileEntry) {
   }
   selectEntry(e) // 普通单击：单选（多选集合重置）
   shiftAnchor.value = e.remote
+}
+
+// 列表行触屏长按 480ms 进入多选模式（与 GridCard 保持完全一致的手感）
+let rowLpTimer: ReturnType<typeof setTimeout> | null = null
+let rowLpStartX = 0
+let rowLpStartY = 0
+let rowSuppressClick = false
+
+function clearRowLongPress() {
+  if (rowLpTimer) {
+    clearTimeout(rowLpTimer)
+    rowLpTimer = null
+  }
+}
+
+function onRowTouchDown(ev: PointerEvent, e: appstate.FileEntry) {
+  if (ev.pointerType !== 'touch') return
+  if ((ev.target as HTMLElement | null)?.closest?.('button')) return
+  clearRowLongPress()
+  rowLpStartX = ev.clientX
+  rowLpStartY = ev.clientY
+  rowLpTimer = setTimeout(() => {
+    rowLpTimer = null
+    rowSuppressClick = true
+    try {
+      navigator.vibrate?.(12)
+    } catch {
+      /* ignore */
+    }
+    enterSelectMode(e)
+  }, 480)
+}
+
+function onRowTouchMove(ev: PointerEvent) {
+  if (!rowLpTimer) return
+  if (Math.hypot(ev.clientX - rowLpStartX, ev.clientY - rowLpStartY) > 10) {
+    clearRowLongPress()
+  }
+}
+
+function onRowClick(ev: MouseEvent, e: appstate.FileEntry) {
+  if (rowSuppressClick) {
+    rowSuppressClick = false
+    return
+  }
+  onItemClick(ev, e)
 }
 
 /** 网格卡 ctx 事件载荷：GridCard emit 单对象 {ev, entry}，此处拆开后调 openCtx。
@@ -175,8 +324,8 @@ const inspW = ref(Number(readLS(INSP_W_KEY)) || 380)
 const viewEl = ref<HTMLElement>()
 const dragging = ref(false)
 
-/** 检查器是否真的占位：偏好开启 + 当前有选中条目 */
-const showInspector = computed(() => inspectorOn.value && !!ui.sel)
+/** 检查器是否真的占位：偏好开启 + 当前有选中条目 + 非多选批量模式（避免手机多选时弹出全屏预览） */
+const showInspector = computed(() => inspectorOn.value && !!ui.sel && !selectMode.value)
 
 function toggleInspector() {
   inspectorOn.value = !inspectorOn.value
@@ -217,6 +366,7 @@ function splitEnd() {
 // （once 监听挂在 window 上，等的是「下一次松手」而非本组件生命周期），
 // 不主动摘掉的话 splitMove 会一直挂在 window 上对每个 mousemove 空跑
 onBeforeUnmount(() => {
+  clearRowLongPress()
   window.removeEventListener('pointermove', splitMove)
   window.removeEventListener('pointerup', splitEnd)
 })
@@ -239,7 +389,11 @@ const barItems = computed<CtxItem[]>(() => {
   }
   if (barMenu.value === 'more') {
     const fileCount = multiSel.value.filter((x) => !x.isDir).length
-    const items: CtxItem[] = [{id: 'refresh', label: '刷新', icon: 'update'}]
+    const items: CtxItem[] = [
+      {id: 'toggleFilter', label: filterBarOpen.value ? '收起筛选与排序' : '筛选与排序…', icon: 'view'},
+      {id: 'toggleSelectMode', label: selectMode.value ? '退出多选模式' : '多选模式', icon: 'check'},
+      {id: 'refresh', label: '刷新', icon: 'update'},
+    ]
     if (ui.isLocal) {
       items.push({divider: true})
       items.push({
@@ -250,7 +404,7 @@ const barItems = computed<CtxItem[]>(() => {
       })
     }
     items.push({divider: true})
-    items.push({id: 'clearMulti', label: '取消选择', icon: 'cancel', disabled: !multiSel.value.length})
+    items.push({id: 'clearMulti', label: '取消选择', icon: 'cancel', disabled: !multiSel.value.length && !selectMode.value})
     return items
   }
   return []
@@ -311,6 +465,8 @@ type CtxAction =
   | 'delete'
   | 'refresh'
   | 'clearMulti'
+  | 'toggleFilter'
+  | 'toggleSelectMode'
 
 interface CtxItem {
   /** 动作标识；纯分隔线无 id */
@@ -478,7 +634,15 @@ async function onCtx(action: CtxAction) {
       reloadDir()
       return
     case 'clearMulti':
-      clearMulti()
+      exitSelectMode()
+      return
+    case 'toggleFilter':
+      filterBarOpen.value = !filterBarOpen.value
+      if (!filterBarOpen.value) searchQuery.value = ''
+      return
+    case 'toggleSelectMode':
+      if (selectMode.value) exitSelectMode()
+      else enterSelectMode()
       return
   }
 }
@@ -592,7 +756,7 @@ function confirmDlg(payload: string | boolean) {
            记忆，现收敛为 2 个带文字主操作 + 1 个分段控件 + 2 个次级图标钮；
            下载/导出/删除只在**有选中**时出现，不再常驻占位。 -->
       <PageHeader>
-        <nav v-if="!multiSel.length" class="crumbs" aria-label="路径">
+        <nav v-if="!multiSel.length && !selectMode" class="crumbs" aria-label="路径">
           <button
             type="button"
             class="crumb root"
@@ -616,18 +780,25 @@ function confirmDlg(payload: string | boolean) {
           </template>
         </nav>
 
-        <!-- 选中态：左区让位给批量摘要（Finder 语义——工具栏整体进入批量模式），
-             「我在哪」由侧栏目录树的选中项继续承担，信息不丢失 -->
+        <!-- 选中态 / 多选模式：左区让位给批量摘要，提供全选与完成出口（M2-4） -->
         <div v-else class="sel-summary">
           <span class="sel-count">已选 {{ multiSel.length }} 项</span>
-          <button type="button" class="sel-clear" title="取消选择" @click="clearMulti">
+          <button
+            v-if="selectMode || hasMulti"
+            type="button"
+            class="sel-pill"
+            @click="toggleSelectAllVisible"
+          >
+            {{ multiSel.length >= filteredEntries.length && filteredEntries.length > 0 ? '全不选' : '全选' }}
+          </button>
+          <button type="button" class="sel-clear" title="完成 / 取消选择" @click="exitSelectMode">
             <Icon name="cancel" :size="12" />
           </button>
         </div>
 
         <template #actions>
           <!-- 常态：两个主操作 -->
-          <template v-if="!multiSel.length">
+          <template v-if="!multiSel.length && !selectMode">
             <PrimaryButton
               icon="send"
               title="上传文件或文件夹到当前目录"
@@ -720,9 +891,65 @@ function confirmDlg(payload: string | boolean) {
           <!-- 条目区：右键空白=上下文菜单；加载/错误/空态分流 -->
           <div
             class="zone"
-            @click.self="clearMulti"
+            @click.self="!selectMode && clearMulti()"
             @contextmenu.prevent="openCtx($event, undefined)"
           >
+            <!-- M2-17 / M3-9：可折叠目录内筛选与排序条（默认隐藏，保持既有清爽界面） -->
+            <div v-if="filterBarOpen" class="filter-bar">
+              <div class="filter-input-wrap">
+                <input
+                  v-model="searchQuery"
+                  type="search"
+                  class="filter-input"
+                  placeholder="在当前目录全部条目中筛选文件名…"
+                  autocomplete="off"
+                />
+                <button
+                  v-if="searchQuery"
+                  type="button"
+                  class="filter-x"
+                  title="清空筛选"
+                  @click="searchQuery = ''"
+                >
+                  <Icon name="cancel" :size="12" />
+                </button>
+              </div>
+              <div class="sort-group" role="group" aria-label="排序方式">
+                <button
+                  type="button"
+                  class="sort-btn"
+                  :class="{on: sortKey === 'name'}"
+                  @click="setSort('name')"
+                >
+                  名称{{ sortKey === 'name' ? (sortDesc ? ' ↓' : ' ↑') : '' }}
+                </button>
+                <button
+                  type="button"
+                  class="sort-btn"
+                  :class="{on: sortKey === 'size'}"
+                  @click="setSort('size')"
+                >
+                  大小{{ sortKey === 'size' ? (sortDesc ? ' ↓' : ' ↑') : '' }}
+                </button>
+                <button
+                  type="button"
+                  class="sort-btn"
+                  :class="{on: sortKey === 'type'}"
+                  @click="setSort('type')"
+                >
+                  类型{{ sortKey === 'type' ? (sortDesc ? ' ↓' : ' ↑') : '' }}
+                </button>
+              </div>
+              <button
+                type="button"
+                class="filter-close"
+                title="收起筛选与排序"
+                @click="filterBarOpen = false; searchQuery = ''"
+              >
+                <Icon name="cancel" :size="13" />
+              </button>
+            </div>
+
             <!-- 加载 -->
             <div v-if="ui.loading && !ui.entries" class="center">
               <div class="loading-bar"><ProgressBar indeterminate /></div>
@@ -744,6 +971,14 @@ function confirmDlg(payload: string | boolean) {
               <p class="sub">点上方「上传」或直接拖入文件以开始</p>
             </div>
 
+            <!-- 筛选无匹配 -->
+            <div v-else-if="showNoFilterHit" class="empty-state empty-dir">
+              <span class="plate"><Icon name="view" :size="32" /></span>
+              <p class="lead">没有匹配的文件</p>
+              <p class="sub">当前目录共 {{ entries.length }} 项，未找到包含「{{ searchQuery }}」的条目</p>
+              <Button icon="cancel" @click="searchQuery = ''">清空筛选</Button>
+            </div>
+
             <!-- 网格/列表：v1.01 起容器间淡切（out-in）。条目自身的入场动画挂在
                  GridCard / .row 的常驻类上（v-for 换键重建即触发，与过渡类寿命
                  无关 —— 挂 *-enter-active 会被 Vue 按根元素过渡时长截断）；
@@ -757,25 +992,29 @@ function confirmDlg(payload: string | boolean) {
                   :entry="uploadEntry(p)"
                   :upload="ringFor(p)"
                   :style="{'--i': pi}"
+                  @cancel-upload="cancelUploadPlaceholder(p.key)"
                 />
                 <GridCard
                   v-for="(e, i) in visibleEntries"
                   :key="e.remote"
                   :entry="e"
+                  :select-mode="selectMode"
                   :style="{'--i': i}"
                   @select="onItemClick"
                   @open="enterDir"
                   @ctx="onCardCtx"
+                  @longpress="enterSelectMode"
                 />
-                <div v-if="hiddenEntries && !showAll" class="cap-note">
-                  <Button @click="showAll = true">还有 {{ hiddenEntries }} 项，显示全部</Button>
+                <div v-if="hiddenEntries" class="cap-note">
+                  <Button @click="loadMoreEntries">加载更多 (+{{ Math.min(RENDER_STEP, hiddenEntries) }})</Button>
+                  <Button @click="showAllEntries">显示全部（剩余 {{ hiddenEntries }} 项）</Button>
+                  <Button v-if="!filterBarOpen" icon="view" @click="filterBarOpen = true">筛选定位</Button>
                 </div>
               </div>
 
               <!-- 列表：行式（目录行尾提供直达钮） -->
               <div v-else key="list" class="list">
-                <!-- 上传占位行：不可点、无⋯（还没有远端对象可操作），
-                     只在大文件上显示圆环（阈值同网格）。 -->
+                <!-- 上传占位行：只在大文件上显示圆环，提供行尾取消按钮 -->
                 <div
                   v-for="(p, pi) in uploadCards"
                   :key="'up-' + p.key"
@@ -783,64 +1022,77 @@ function confirmDlg(payload: string | boolean) {
                   :title="p.name"
                   :style="{'--i': pi}"
                 >
-                <Icon :name="KIND_ICON[kindOf(p.name)]" :size="18" class="row-ic" />
-                <span class="row-name">{{ p.name }}</span>
-                <span class="row-size">{{ fmtSize(p.size) }}</span>
-                <span class="row-tail">
-                  <ProgressRing
-                    v-if="p.size >= UPLOAD_RING_MIN"
-                    :ratio="p.progress"
-                    :size="22"
-                  />
-                </span>
-              </div>
-              <!-- 行右键要 .stop：祖先 .zone 也挂 contextmenu（空白区菜单），
-                   不阻止冒泡会被它覆盖成空白菜单（详见 GridCard.vue 顶部注释）。 -->
-              <div
-                v-for="(e, i) in visibleEntries"
-                :key="e.remote"
-                class="row"
-                :class="{sel: isSel(e)}"
-                :style="{'--i': i}"
-                @click="onItemClick($event, e)"
-                @dblclick="e.isDir && enterDir(e)"
-                @contextmenu.prevent.stop="openCtx($event, e)"
-              >
-                <!-- 行首勾选：仅多选批量态（≥2 项）显示，单选只靠 .row.sel 高亮。
-                     槽位在多选态下对**每行**恒占 16px，勾选与否不改变列宽 ——
-                     详见 .row-check-slot 的样式注释。 -->
-                <span v-if="hasMulti" class="row-check-slot">
-                  <Icon v-if="isSel(e)" name="check" :size="16" class="row-check" />
-                </span>
-                <Icon :name="kindOfRow(e)" :size="18" class="row-ic" :class="{dir: e.isDir}" />
-                <span class="row-name" :title="e.display">{{ e.display }}</span>
-                <span class="row-size">{{ e.isDir ? '文件夹' : fmtSize(e.size) }}</span>
-                <!-- 行尾动作槽：定宽，与行类型无关（详见 .row-acts 的样式注释）。
-                     恒在的 ⋯ 钉在最右端，目录专属的「进入目录」插在它左侧 ——
-                     这样增删一个按钮既不推走「大小」列，也不让 ⋯ 左右跳。 -->
-                <span class="row-acts">
-                  <button
-                    v-if="e.isDir"
-                    type="button"
-                    class="open"
-                    title="进入目录"
-                    @click.stop="enterDir(e)"
-                  >
-                    <Icon name="chevron_right_med" :size="16" />
-                  </button>
-                  <button
-                    type="button"
-                    class="more"
-                    title="更多操作（删除、重命名、下载…）"
-                    @click.stop="openCtx($event, e)"
-                  >
-                    <Icon name="more" :size="16" />
-                  </button>
-                </span>
-              </div>
-              <div v-if="hiddenEntries && !showAll" class="cap-note">
-                <Button @click="showAll = true">还有 {{ hiddenEntries }} 项，显示全部</Button>
-              </div>
+                  <Icon :name="KIND_ICON[kindOf(p.name)]" :size="18" class="row-ic" />
+                  <span class="row-name">{{ p.name }}</span>
+                  <span class="row-size">{{ fmtSize(p.size) }}</span>
+                  <span class="row-tail">
+                    <ProgressRing
+                      v-if="p.size >= UPLOAD_RING_MIN"
+                      :ratio="p.progress"
+                      :size="22"
+                    />
+                    <button
+                      type="button"
+                      class="more up-x"
+                      title="取消上传"
+                      @click.stop="cancelUploadPlaceholder(p.key)"
+                    >
+                      <Icon name="cancel" :size="14" />
+                    </button>
+                  </span>
+                </div>
+                <!-- 行右键要 .stop：祖先 .zone 也挂 contextmenu（空白区菜单），
+                     不阻止冒泡会被它覆盖成空白菜单（详见 GridCard.vue 顶部注释）。 -->
+                <div
+                  v-for="(e, i) in visibleEntries"
+                  :key="e.remote"
+                  class="row"
+                  :class="{sel: isSel(e)}"
+                  :style="{'--i': i}"
+                  @click="onRowClick($event, e)"
+                  @dblclick="!selectMode && e.isDir && enterDir(e)"
+                  @pointerdown="onRowTouchDown($event, e)"
+                  @pointermove="onRowTouchMove"
+                  @pointerup="clearRowLongPress"
+                  @pointercancel="clearRowLongPress"
+                  @contextmenu.prevent.stop="openCtx($event, e)"
+                >
+                  <!-- 行首勾选：多选模式或批量态（≥2 项）显示，槽位恒占 18px 防列抖动 -->
+                  <span v-if="showCheckboxes" class="row-check-slot">
+                    <Icon v-if="isSel(e)" name="check" :size="16" class="row-check" />
+                    <span v-else class="row-check-ring" aria-hidden="true" />
+                  </span>
+                  <Icon :name="kindOfRow(e)" :size="18" class="row-ic" :class="{dir: e.isDir}" />
+                  <span class="row-name" :title="e.display">{{ e.display }}</span>
+                  <span class="row-size">{{ e.isDir ? '文件夹' : fmtSize(e.size) }}</span>
+                  <!-- 行尾动作槽：定宽，与行类型无关（详见 .row-acts 的样式注释）。
+                       恒在的 ⋯ 钉在最右端，目录专属的「进入目录」插在它左侧 ——
+                       这样增删一个按钮既不推走「大小」列，也不让 ⋯ 左右跳。 -->
+                  <span class="row-acts">
+                    <button
+                      v-if="e.isDir && !selectMode"
+                      type="button"
+                      class="open"
+                      title="进入目录"
+                      @click.stop="enterDir(e)"
+                    >
+                      <Icon name="chevron_right_med" :size="16" />
+                    </button>
+                    <button
+                      type="button"
+                      class="more"
+                      title="更多操作（删除、重命名、下载…）"
+                      @click.stop="openCtx($event, e)"
+                    >
+                      <Icon name="more" :size="16" />
+                    </button>
+                  </span>
+                </div>
+                <div v-if="hiddenEntries" class="cap-note">
+                  <Button @click="loadMoreEntries">加载更多 (+{{ Math.min(RENDER_STEP, hiddenEntries) }})</Button>
+                  <Button @click="showAllEntries">显示全部（剩余 {{ hiddenEntries }} 项）</Button>
+                  <Button v-if="!filterBarOpen" icon="view" @click="filterBarOpen = true">筛选定位</Button>
+                </div>
               </div>
             </Transition>
           </div>
@@ -905,11 +1157,107 @@ function confirmDlg(payload: string | boolean) {
   position: relative;
 }
 
-/* 大目录截断提示（渲染上限保护，见 script 的 RENDER_CAP 注释） */
+/* 大目录截断提示（渲染上限保护，见 script 的 RENDER_STEP 注释） */
 .cap-note {
+  grid-column: 1 / -1;
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
+  gap: 8px;
   padding: 12px 0 4px;
+}
+
+/* M2-17 / M3-9：可折叠目录内筛选与排序条 */
+.filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  background: var(--glass-card);
+  border: 1px solid var(--stroke-card);
+  border-radius: var(--radius-card);
+}
+
+.filter-input-wrap {
+  position: relative;
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.filter-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 28px 0 10px;
+  font-family: inherit;
+  font-size: 0.857rem;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-ctrl);
+}
+
+.filter-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.filter-x,
+.filter-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  color: var(--text2);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-ctrl);
+  cursor: pointer;
+}
+
+.filter-x {
+  position: absolute;
+  right: 2px;
+}
+
+.filter-x:hover,
+.filter-close:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text);
+}
+
+.sort-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.sort-btn {
+  height: 28px;
+  padding: 0 8px;
+  font-family: inherit;
+  font-size: 0.786rem;
+  color: var(--text2);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-ctrl);
+  cursor: pointer;
+}
+
+.sort-btn:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.sort-btn.on {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
 }
 
 /* 文件列表 + （可选）拖柄 + 预览检查器。
@@ -971,6 +1319,35 @@ function confirmDlg(payload: string | boolean) {
 .sel-clear:hover {
   background: color-mix(in srgb, var(--text) 8%, transparent);
   color: var(--text);
+}
+
+.sel-pill {
+  height: 26px;
+  padding: 0 8px;
+  font-family: inherit;
+  font-size: 0.786rem;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: none;
+  border-radius: var(--radius-ctrl);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sel-pill:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.row-check-ring {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--stroke);
+  background: transparent;
+}
+
+.more.up-x {
+  opacity: 0.85;
 }
 
 /* 「上传」主按钮尾部的下拉指示：告诉用户点它出菜单而不是直接上传 */
@@ -1144,6 +1521,7 @@ function confirmDlg(payload: string | boolean) {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain; /* M2-14：阻断列表滚动透传到底层页面 */
   /* 滚动区从 y=0 起（页头是浮层，不再占流）：首屏内容以 padding-top 让到页头
      之下，滚动后内容从 56px 玻璃页头底下穿过 —— scroll-under 的全部机关只在
      「让位 padding 写在滚动容器**内部**」这一条上（写在容器外只会把滚动区
@@ -1434,10 +1812,31 @@ function confirmDlg(payload: string | boolean) {
     min-width: 44px;
   }
 
-  /* 面包屑放大，便于手指点按逐级回退 */
+  /* 面包屑与多选控件放大，便于手指点按（M2-13） */
   .crumb {
-    height: 32px;
+    height: 34px;
+    padding: 0 10px;
     max-width: 130px;
+  }
+
+  .sel-clear {
+    width: 34px;
+    height: 34px;
+  }
+
+  .sel-pill {
+    height: 32px;
+    padding: 0 10px;
+  }
+
+  .filter-input {
+    height: 36px;
+    font-size: max(16px, 1rem);
+  }
+
+  .sort-btn {
+    height: 32px;
+    padding: 0 10px;
   }
 }
 
@@ -1446,6 +1845,20 @@ function confirmDlg(payload: string | boolean) {
 @media (hover: none) and (pointer: coarse) {
   .more {
     opacity: 1;
+  }
+
+  .seg {
+    height: 36px;
+  }
+
+  .seg-thumb,
+  .seg-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .seg.at-grid .seg-thumb {
+    transform: translateX(34px);
   }
 }
 

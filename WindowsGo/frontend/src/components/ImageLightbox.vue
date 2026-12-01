@@ -5,6 +5,7 @@
 <script setup lang="ts">
 import {computed, nextTick, onBeforeUnmount, ref, watch} from 'vue'
 import {isTopModal, popModal, pushModal} from '../lib/modalStack'
+import {popOverlayHistory, pushOverlayHistory} from '../lib/history'
 import Icon from './fluent/Icon.vue'
 
 const props = defineProps<{
@@ -44,6 +45,16 @@ let panStartX = 0
 let panStartY = 0
 let panBaseX = 0
 let panBaseY = 0
+// M2-9：多指追踪表（双指捏合缩放 + 未放大单指左右滑切图 + 防滑动抬手误关灯箱）
+const activePointers = new Map<number, {x: number; y: number}>()
+let pinchStartDist = 0
+let pinchStartScale = 1
+let pinchStartMidX = 0
+let pinchStartMidY = 0
+let swipeStartX = 0
+let swipeStartY = 0
+let swipeActive = false
+let suppressBackdropClick = false
 
 function resetTransform() {
   scale.value = 1
@@ -78,24 +89,122 @@ function onWheel(e: WheelEvent) {
   zoomBy(e.deltaY < 0 ? 0.25 : -0.25)
 }
 
+function twoPointerMetrics(): {dist: number; midX: number; midY: number} | null {
+  if (activePointers.size < 2) return null
+  const [a, b] = Array.from(activePointers.values())
+  return {
+    dist: Math.hypot(b.x - a.x, b.y - a.y),
+    midX: (a.x + b.x) / 2,
+    midY: (a.y + b.y) / 2,
+  }
+}
+
 function onPointerDown(e: PointerEvent) {
-  if (scale.value <= 1) return
-  panning.value = true
-  panStartX = e.clientX
-  panStartY = e.clientY
-  panBaseX = tx.value
-  panBaseY = ty.value
+  // 点击左右切换箭头或错误区下载按钮时交给按钮自身，不进入手势状态机
+  if ((e.target as HTMLElement | null)?.closest?.('button')) return
+  activePointers.set(e.pointerId, {x: e.clientX, y: e.clientY})
   ;(e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId)
+
+  if (activePointers.size === 2) {
+    const m = twoPointerMetrics()!
+    pinchStartDist = Math.max(10, m.dist)
+    pinchStartScale = scale.value
+    pinchStartMidX = m.midX
+    pinchStartMidY = m.midY
+    panBaseX = tx.value
+    panBaseY = ty.value
+    panning.value = true
+    swipeActive = false
+    suppressBackdropClick = true
+    return
+  }
+
+  if (activePointers.size === 1) {
+    suppressBackdropClick = false
+    if (scale.value > 1) {
+      panning.value = true
+      swipeActive = false
+      panStartX = e.clientX
+      panStartY = e.clientY
+      panBaseX = tx.value
+      panBaseY = ty.value
+    } else {
+      panning.value = false
+      swipeActive = true
+      swipeStartX = e.clientX
+      swipeStartY = e.clientY
+    }
+  }
 }
 
 function onPointerMove(e: PointerEvent) {
-  if (!panning.value) return
-  tx.value = panBaseX + (e.clientX - panStartX)
-  ty.value = panBaseY + (e.clientY - panStartY)
+  if (!activePointers.has(e.pointerId)) return
+  activePointers.set(e.pointerId, {x: e.clientX, y: e.clientY})
+
+  if (activePointers.size >= 2) {
+    const m = twoPointerMetrics()
+    if (!m) return
+    const nextScale = Math.min(5, Math.max(0.5, pinchStartScale * (m.dist / pinchStartDist)))
+    scale.value = Math.round(nextScale * 100) / 100
+    tx.value = panBaseX + (m.midX - pinchStartMidX)
+    ty.value = panBaseY + (m.midY - pinchStartMidY)
+    suppressBackdropClick = true
+    return
+  }
+
+  if (panning.value && scale.value > 1) {
+    const dx = e.clientX - panStartX
+    const dy = e.clientY - panStartY
+    if (Math.hypot(dx, dy) > 4) suppressBackdropClick = true
+    tx.value = panBaseX + dx
+    ty.value = panBaseY + dy
+  } else if (swipeActive) {
+    const dx = e.clientX - swipeStartX
+    if (Math.abs(dx) > 12) suppressBackdropClick = true
+  }
 }
 
-function onPointerUp() {
-  panning.value = false
+function onPointerUp(e: PointerEvent) {
+  const pt = activePointers.get(e.pointerId)
+  activePointers.delete(e.pointerId)
+
+  if (swipeActive && activePointers.size === 0 && pt && scale.value <= 1) {
+    const dx = pt.x - swipeStartX
+    const dy = pt.y - swipeStartY
+    // 横向滑动超过 52px 且横向主导（斜率比 > 1.3）→ 左右切图
+    if (Math.abs(dx) > 52 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+      suppressBackdropClick = true
+      if (dx < 0 && props.hasNext) emit('next')
+      else if (dx > 0 && props.hasPrev) emit('prev')
+    }
+  }
+
+  if (activePointers.size === 1 && scale.value > 1) {
+    // 从双指抬起一指回到单指拖移：重新锚定基准避免画面跳动
+    const [rem] = Array.from(activePointers.values())
+    panStartX = rem.x
+    panStartY = rem.y
+    panBaseX = tx.value
+    panBaseY = ty.value
+    panning.value = true
+  } else if (activePointers.size === 0) {
+    panning.value = false
+    swipeActive = false
+    if (scale.value < 1) {
+      // 捏合小于 1x 抬手回弹 1:1
+      scale.value = 1
+      tx.value = 0
+      ty.value = 0
+    }
+  }
+}
+
+function onStageClick() {
+  if (suppressBackdropClick) {
+    suppressBackdropClick = false
+    return
+  }
+  emit('close')
 }
 
 function onKey(e: KeyboardEvent) {
@@ -142,17 +251,23 @@ watch(
     if (open) {
       imgErr.value = false
       panning.value = false
+      activePointers.clear()
+      swipeActive = false
       resetTransform()
       opener = (document.activeElement as HTMLElement | null) ?? null
-      depth.value = pushModal(modalId)
+      depth.value = pushModal(modalId, () => emit('close'))
+      pushOverlayHistory('modal')
       window.addEventListener('keydown', onKey)
       void nextTick(() => {
         if (props.open) rootEl.value?.focus()
       })
     } else {
+      activePointers.clear()
       panning.value = false
+      swipeActive = false
       window.removeEventListener('keydown', onKey)
       popModal(modalId)
+      popOverlayHistory('modal')
       // depth 故意不复位：离场淡出期间保持原层级，与 ModalShell 一致
       if (opener && document.contains(opener)) opener.focus()
       opener = null
@@ -193,13 +308,13 @@ const imgStyle = computed(() => ({
             <span v-if="total > 1" class="lb-idx">{{ index + 1 }} / {{ total }}</span>
           </div>
           <div class="lb-tools">
-            <button type="button" class="lb-btn" title="缩小 (-)" @click="zoomBy(-0.25)">
+            <button type="button" class="lb-btn lb-zoom-ctl" title="缩小 (-)" @click="zoomBy(-0.25)">
               <Icon name="zoom_out" :size="16" />
             </button>
-            <button type="button" class="lb-btn lb-pct" title="复位 1:1 (0)" @click="resetTransform">
+            <button type="button" class="lb-btn lb-pct lb-zoom-ctl" title="复位 1:1 (0)" @click="resetTransform">
               {{ Math.round(scale * 100) }}%
             </button>
-            <button type="button" class="lb-btn" title="放大 (+)" @click="zoomBy(0.25)">
+            <button type="button" class="lb-btn lb-zoom-ctl" title="放大 (+)" @click="zoomBy(0.25)">
               <Icon name="zoom_in" :size="16" />
             </button>
             <button type="button" class="lb-btn" title="顺时针旋转 90° (R)" @click="rotateCW">
@@ -223,7 +338,7 @@ const imgStyle = computed(() => ({
           @pointermove="onPointerMove"
           @pointerup="onPointerUp"
           @pointercancel="onPointerUp"
-          @click.self="emit('close')"
+          @click.self="onStageClick"
         >
           <div v-if="errText" class="lb-err" role="alert">
             <Icon name="cancel" :size="28" />
@@ -289,8 +404,9 @@ const imgStyle = computed(() => ({
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 48px;
-  padding: 0 16px;
+  min-height: calc(48px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) calc(16px + env(safe-area-inset-right, 0px)) 0
+    calc(16px + env(safe-area-inset-left, 0px));
   background: var(--scrim-media);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
@@ -362,7 +478,9 @@ const imgStyle = computed(() => ({
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  padding: 20px;
+  touch-action: none; /* M2-9：交由本组件处理双指捏合缩放与单指左右滑切图 */
+  padding: 20px calc(20px + env(safe-area-inset-right, 0px))
+    calc(20px + env(safe-area-inset-bottom, 0px)) calc(20px + env(safe-area-inset-left, 0px));
 }
 
 .lb-stage.zoomed {
@@ -462,7 +580,18 @@ const imgStyle = computed(() => ({
 
 @media (max-width: 640px) {
   .lb-head {
-    padding: 0 8px;
+    padding: env(safe-area-inset-top, 0px) calc(8px + env(safe-area-inset-right, 0px)) 0
+      calc(10px + env(safe-area-inset-left, 0px));
+  }
+
+  /* M2-9：手机 375px 宽度下已支持双指捏合与双击缩放，收起 +/-/100% 释放文件名可读空间 */
+  .lb-zoom-ctl {
+    display: none;
+  }
+
+  .lb-btn {
+    min-width: 40px;
+    height: 40px;
   }
 
   .lb-nav {

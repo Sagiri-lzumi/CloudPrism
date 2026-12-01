@@ -3,14 +3,14 @@
 
 import {extOf} from './format'
 
-/** 可内嵌流式播放的视频扩展名（大小写不敏感，比对时已小写） */
-export const VIDEO_EXTS = ['.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv']
+/** 可内嵌流式播放的视频扩展名（大小写不敏感，比对时已小写，与后端 mime.go 对齐） */
+export const VIDEO_EXTS = ['.mp4', '.m4v', '.mkv', '.avi', '.mov', '.webm', '.flv', '.3gp']
 
-/** 可内嵌播放的音频扩展名 */
-export const AUDIO_EXTS = ['.mp3', '.flac', '.wav', '.aac', '.ogg', '.m4a']
+/** 可内嵌播放的音频扩展名（与后端 mime.go 对齐） */
+export const AUDIO_EXTS = ['.mp3', '.flac', '.wav', '.aac', '.ogg', '.oga', '.opus', '.m4a']
 
-/** 可请求加密缩略图并展示的图片扩展名 */
-export const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp']
+/** 可请求加密缩略图并展示的图片扩展名（覆盖 iOS HEIC/HEIF 与 AVIF 现代图片） */
+export const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.avif', '.heic', '.heif']
 
 /** 可代理拉取并纯文本渲染的扩展名 */
 export const TEXT_EXTS = ['.txt', '.md', '.log', '.json', '.xml', '.csv']

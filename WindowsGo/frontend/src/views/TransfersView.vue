@@ -158,6 +158,21 @@ async function retryOne(id: number) {
   }
 }
 
+/** 取消单个等待中或传输中的任务（M3-4：单条精准取消，不影响队列中其它任务）。 */
+const cancelling = reactive(new Set<number>())
+async function cancelOne(id: number) {
+  if (cancelling.has(id)) return
+  cancelling.add(id)
+  try {
+    await Transfer.Cancel(id)
+    showInfo('已取消该任务')
+  } catch (e) {
+    showError('取消任务失败：' + unwrap(e).message)
+  } finally {
+    cancelling.delete(id)
+  }
+}
+
 /** 选择本地文件上传（空态快捷入口）。
  *
  *  走 store 的统一入口 —— 与文件页按钮一致：把**绝对路径**交给后端直读，
@@ -254,6 +269,14 @@ const dlg = reactive({open: false})
           <div class="t-right">
             <span class="chip" :class="chip(t).cls">{{ chip(t).text }}</span>
             <Button
+              v-if="t.state === 'waiting' || t.state === 'running'"
+              iconOnly
+              icon="cancel"
+              title="取消此任务"
+              :disabled="cancelling.has(t.id)"
+              @click="cancelOne(t.id)"
+            />
+            <Button
               v-if="t.state === 'failed' || t.state === 'cancelled'"
               iconOnly
               icon="update"
@@ -310,6 +333,7 @@ const dlg = reactive({open: false})
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: calc(var(--page-head-h) + 12px) 16px 16px;
 }
 

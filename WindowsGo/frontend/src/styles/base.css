@@ -27,7 +27,9 @@ html,
 body,
 #app {
     height: 100%;
+    height: 100dvh;
     overflow: hidden; /* 页面级滚动由各视图内部负责（虚拟列表/固定底栏） */
+    overscroll-behavior: none; /* M2-14：屏蔽移动端橡皮筋回弹与下拉刷新误触 */
 }
 
 body {
@@ -36,9 +38,20 @@ body {
     color: var(--text);
     background: var(--bg-page);
     user-select: none; /* 桌面应用语义：文本可选处显式放开（.selectable） */
+    -webkit-user-select: none;
+    -webkit-touch-callout: none; /* M2-12：防 iOS 长按弹出系统拷贝气泡 */
     cursor: default;
     /* 触摸端点击高亮在桌面式 UI 里只会造成脏闪 */
     -webkit-tap-highlight-color: transparent;
+}
+
+/* M2-13：消除触控按钮双击放大延迟 */
+button,
+a,
+input,
+select,
+[role="button"] {
+    touch-action: manipulation;
 }
 
 ::selection {
@@ -58,6 +71,8 @@ a:hover {
 
 .selectable {
     user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
     cursor: text;
 }
 

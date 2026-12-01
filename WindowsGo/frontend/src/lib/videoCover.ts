@@ -191,6 +191,11 @@ function extractFrame(url: string): Promise<VideoCover> {
     }
 
     function onData() {
+      // M2-15：已加载首帧数据但宽高为 0（如仅音轨或编码器不支持）立即失败，不再空等 12 秒超时
+      if (!video.videoWidth || !video.videoHeight) {
+        fail('无可用视频画面轨道')
+        return
+      }
       grab()
     }
 
@@ -204,11 +209,21 @@ function extractFrame(url: string): Promise<VideoCover> {
       const target = duration > 0 ? Math.min(duration / 2, SEEK_CAP_SEC) : 0
       if (target <= 0) {
         // 时长不可用：退化成「首帧可解就取」
-        if (video.readyState >= 2) grab()
+        if (video.readyState >= 2) onData()
         else video.addEventListener('loadeddata', onData, {once: true})
         return
       }
       video.addEventListener('seeked', onSeeked, {once: true})
+      // 若浏览器首帧已解出但根本无视频画面（videoWidth=0），尽早失败释放令牌
+      video.addEventListener(
+        'loadeddata',
+        () => {
+          if (!settled && (!video.videoWidth || !video.videoHeight)) {
+            fail('视频轨道无法解码')
+          }
+        },
+        {once: true},
+      )
       // 保险丝：seeked 在个别内核上对「本该发生的 seek」不派发（例如目标时刻与
       // 当前位置在时间轴上等价），此时只要已有可解码数据就直接取帧，别干等到总超时。
       seekFallback = window.setTimeout(() => {
@@ -231,6 +246,17 @@ function extractFrame(url: string): Promise<VideoCover> {
  * 调用方拿 promise；组件卸载时调 cancel()。**必须**处理 reject ——
  * 没有封面是正常结局，不是错误态。
  */
+/** 判断移动网络是否开启了省流模式（Data Saver），此时跳过视频抽帧节省流量。 */
+function isSaveDataEnabled(): boolean {
+  const conn = (navigator as Navigator & {connection?: {saveData?: boolean}}).connection
+  return !!conn?.saveData
+}
+
+/** 构造关闭后端预读的抽帧 URL：妥善兼容已有 ?mt=... 签名查询参数（M2-15）。 */
+function appendNoPrefetch(url: string): string {
+  return url + (url.includes('?') ? '&noprefetch=1' : '?noprefetch=1')
+}
+
 export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
   let cancelled = false
   const gen = coverGen
@@ -239,6 +265,7 @@ export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
   const promise = (async (): Promise<VideoCover> => {
     const hit = cacheGet(key)
     if (hit) return hit
+    if (isSaveDataEnabled()) throw new Error('省流模式下跳过视频抽帧')
     if (e.size > MAX_SOURCE_BYTES) throw new Error('文件过大，跳过封面抽帧')
 
     // 令牌在这里签发、在 finally 里归还：封面一旦到手（或注定拿不到），
@@ -247,7 +274,7 @@ export function requestVideoCover(e: appstate.FileEntry): CoverHandle {
       async () => {
         const url = await mediaUrl(e)
         try {
-          return await extractFrame(url)
+          return await extractFrame(appendNoPrefetch(url))
         } finally {
           void revoke(url).catch(() => {})
         }

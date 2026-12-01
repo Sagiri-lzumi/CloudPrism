@@ -17,19 +17,35 @@ export interface SubtitleSource {
   isSrt: boolean
 }
 
-const props = defineProps<{
-  /** 代理播放 URL（Preview.MediaURL 签发） */
-  url: string
-  /** 远端展示名（信息行用） */
-  display: string
-  /** 远端路径（密文相对路径），记忆续播 localStorage key；空则不落盘 */
-  remote?: string
-  /** 同目录匹配到的加密外挂字幕（.vtt / .srt），可为空 */
-  subtitle?: SubtitleSource | null
+const props = withDefaults(
+  defineProps<{
+    /** 代理播放 URL（Preview.MediaURL 签发） */
+    url: string
+    /** 远端展示名（信息行与锁屏 MediaSession 用） */
+    display: string
+    /** 媒体类别：audio 走原生 <audio> 后台可播，video 走 <video> */
+    kind?: 'video' | 'audio'
+    /** 远端路径（密文相对路径），记忆续播 localStorage key；空则不落盘 */
+    remote?: string
+    /** 同目录匹配到的加密外挂字幕（.vtt / .srt），可为空 */
+    subtitle?: SubtitleSource | null
+  }>(),
+  {kind: 'video'},
+)
+
+const emit = defineEmits<{
+  download: []
+  retry: []
 }>()
 
+const isAudio = computed(() => props.kind === 'audio')
+const isCoarseTouch =
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(hover: none) and (pointer: coarse)').matches
+
 const container = ref<HTMLElement | null>(null)
-const v = ref<HTMLVideoElement | null>(null)
+const v = ref<HTMLMediaElement | null>(null)
 // 续播 seek 监听器的摘除钩子：切源/卸载时撤销未触发监听，防旧闭包持有废弃元素
 let seekCleanup: (() => void) | null = null
 // 记录当前媒体元素真实对应的 remote：切源时必须把旧播放进度写回旧 remote，避免串写到新文件
@@ -150,24 +166,81 @@ watch(
 
 /* ----------------------------------------------------- 中央播放钮显隐 */
 
-const showCtrl = ref(false)
+// M2-8：触屏无 hover 指针，初始暂停态即展示中央播放钮，避免黑屏无提示
+const showCtrl = ref(isCoarseTouch)
 const CTRL_HIDE_MS = 2500
 let ctrlTimer: ReturnType<typeof setTimeout> | null = null
 
 function pokeCtrl() {
   showCtrl.value = true
   if (ctrlTimer) clearTimeout(ctrlTimer)
-  ctrlTimer = setTimeout(() => {
-    if (!playing.value) showCtrl.value = false
-  }, CTRL_HIDE_MS)
+  // 粗指针触屏下暂停态保持中央播放钮常显，桌面端定时淡出
+  if (!isCoarseTouch) {
+    ctrlTimer = setTimeout(() => {
+      if (!playing.value) showCtrl.value = false
+    }, CTRL_HIDE_MS)
+  }
 }
 
 function onMediaLeave() {
-  showCtrl.value = false
+  if (!isCoarseTouch) showCtrl.value = false
   rateMenuOpen.value = false
   if (ctrlTimer) {
     clearTimeout(ctrlTimer)
     ctrlTimer = null
+  }
+}
+
+/** 外部点击关闭倍速弹层（触屏无 pointerleave，点任意空白区即收起）。 */
+function onDocPointerDown(ev: PointerEvent) {
+  if (!rateMenuOpen.value) return
+  const target = ev.target as HTMLElement | null
+  if (target?.closest?.('.rate-wrap')) return
+  rateMenuOpen.value = false
+}
+
+/** 同步手机系统锁屏/通知栏媒体控制（MediaSession API，M2-8）。 */
+function syncMediaSession() {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+  try {
+    const ms = navigator.mediaSession
+    if (typeof MediaMetadata !== 'undefined') {
+      ms.metadata = new MediaMetadata({
+        title: props.display || 'CloudPrism 媒体',
+        artist: 'CloudPrism',
+      })
+    }
+    ms.playbackState = playing.value ? 'playing' : 'paused'
+    ms.setActionHandler('play', () => {
+      const el = v.value
+      if (el && el.paused) void el.play().catch(() => {})
+    })
+    ms.setActionHandler('pause', () => {
+      v.value?.pause()
+    })
+    ms.setActionHandler('seekbackward', (d) => seekBy(-(d.seekOffset || 10)))
+    ms.setActionHandler('seekforward', (d) => seekBy(d.seekOffset || 10))
+    ms.setActionHandler('seekto', (d) => {
+      if (typeof d.seekTime === 'number' && v.value) {
+        v.value.currentTime = d.seekTime
+        current.value = d.seekTime
+      }
+    })
+  } catch {
+    /* 部分受限 WebView 不支持全部 action handler 时静默 */
+  }
+}
+
+function clearMediaSession() {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+  try {
+    const ms = navigator.mediaSession
+    ms.playbackState = 'none'
+    for (const act of ['play', 'pause', 'seekbackward', 'seekforward', 'seekto'] as const) {
+      ms.setActionHandler(act, null)
+    }
+  } catch {
+    /* ignore */
   }
 }
 
@@ -180,10 +253,12 @@ watch(playing, (p) => {
     }
     startPosLoop()
   } else {
+    if (isCoarseTouch) showCtrl.value = true
     stopPosLoop()
     const el = v.value
     if (el && dragPos.value == null) current.value = el.currentTime
   }
+  syncMediaSession()
 })
 
 let rafId = 0
@@ -381,6 +456,7 @@ function onVol(e: Event) {
 }
 
 async function toggleFullscreen() {
+  if (isAudio.value) return
   const host = container.value
   const el = v.value as (HTMLVideoElement & {webkitEnterFullscreen?: () => void}) | null
   if (!host) return
@@ -399,6 +475,24 @@ async function toggleFullscreen() {
 
 function onFullscreenChange() {
   isFullscreen.value = document.fullscreenElement === container.value
+}
+
+function onWebkitFsBegin() {
+  isFullscreen.value = true
+}
+
+function onWebkitFsEnd() {
+  isFullscreen.value = false
+}
+
+function retryLoad() {
+  failed.value = false
+  ready.value = false
+  emit('retry')
+  const el = v.value
+  if (el && props.url) {
+    el.load()
+  }
 }
 
 // 键盘快捷键：仅在无输入/交互控件聚焦且无弹窗/灯箱遮挡时响应
@@ -458,12 +552,13 @@ let resumeSeekPending = false
 let srcGen = 0
 
 function onMetaReady(e: Event) {
-  const el = e.target as HTMLVideoElement
+  const el = e.target as HTMLMediaElement
   if (Number.isFinite(el.duration) && el.duration > 0) duration.value = el.duration
   el.playbackRate = playbackRate.value
   ready.value = true
   updateBuffered()
   applyTrackMode()
+  syncMediaSession()
 }
 
 function onTimeUpdate() {
@@ -552,11 +647,14 @@ watch(
 onMounted(() => {
   document.addEventListener('fullscreenchange', onFullscreenChange)
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('pointerdown', onDocPointerDown, true)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('keydown', onKeyDown)
+  window.removeEventListener('pointerdown', onDocPointerDown, true)
+  clearMediaSession()
   flushResume(activeRemote)
   seekCleanup?.()
   seekCleanup = null
@@ -592,12 +690,38 @@ onBeforeUnmount(() => {
     @pointerleave="onMediaLeave"
   >
     <div class="stage">
+      <!-- 音频专用分支（M2-8）：用原生 <audio> 保持手机锁屏/后台播放能力，避免 <video> 切后台被强停 -->
+      <template v-if="isAudio">
+        <audio
+          ref="v"
+          :src="url"
+          preload="metadata"
+          @loadedmetadata="onMetaReady"
+          @durationchange="onMetaReady"
+          @progress="updateBuffered"
+          @timeupdate="onTimeUpdate"
+          @play="playing = true"
+          @pause="onPause"
+          @ended="onEnded"
+          @error="onError"
+        />
+        <div class="audio-stage" @click="togglePlay">
+          <span class="audio-disc" :class="{playing}">
+            <Icon name="headphone" :size="44" />
+          </span>
+          <p class="audio-title" :title="display">{{ display }}</p>
+          <p class="audio-sub">{{ playing ? '正在播放 · 支持锁屏/后台续播' : '点击播放音频' }}</p>
+        </div>
+      </template>
+
       <video
+        v-else
         ref="v"
         class="surface"
         :src="url"
         preload="metadata"
         playsinline
+        webkit-playsinline="true"
         @loadedmetadata="onMetaReady"
         @durationchange="onMetaReady"
         @progress="updateBuffered"
@@ -606,6 +730,8 @@ onBeforeUnmount(() => {
         @pause="onPause"
         @ended="onEnded"
         @error="onError"
+        @webkitbeginfullscreen="onWebkitFsBegin"
+        @webkitendfullscreen="onWebkitFsEnd"
         @click="togglePlay"
         @dblclick="toggleFullscreen"
       >
@@ -623,10 +749,10 @@ onBeforeUnmount(() => {
         <span v-if="hudText" class="hud">{{ hudText }}</span>
       </Transition>
 
-      <!-- 中央播放钮 -->
+      <!-- 中央播放钮（音频分支已有中央点击区，仅视频显示） -->
       <Transition name="fade">
         <button
-          v-if="showCtrl && !playing && !failed"
+          v-if="!isAudio && showCtrl && !playing && !failed"
           type="button"
           class="big-play"
           :title="ready ? '播放 (Space)' : '加载中…'"
@@ -638,10 +764,20 @@ onBeforeUnmount(() => {
       </Transition>
     </div>
 
-    <!-- 解码失败 -->
+    <!-- 解码失败：提供原地重试与下载兜底，避免黑屏死局（M2-8） -->
     <div v-if="failed" class="err" role="alert">
       <p class="err-msg">无法解码此媒体（或后端流式响应异常）。</p>
-      <p class="err-sub">请下载后使用本地播放器打开，或检查网络连接。</p>
+      <p class="err-sub">请重试加载，或下载后使用本机播放器打开。</p>
+      <div class="err-acts">
+        <button type="button" class="err-btn" @click="retryLoad">
+          <Icon name="update" :size="14" />
+          重试
+        </button>
+        <button type="button" class="err-btn" @click="emit('download')">
+          <Icon name="download" :size="14" />
+          下载文件
+        </button>
+      </div>
     </div>
 
     <!-- 底条控制 -->
@@ -729,6 +865,7 @@ onBeforeUnmount(() => {
         @input="onVol"
       />
       <button
+        v-if="!isAudio"
         type="button"
         class="ctl"
         :title="isFullscreen ? '退出全屏 (F)' : '全屏播放 (F)'"
@@ -1002,6 +1139,75 @@ onBeforeUnmount(() => {
   font-size: 0.857rem;
 }
 
+.err-acts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.err-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  font-family: inherit;
+  font-size: 0.857rem;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: var(--radius-ctrl);
+  cursor: pointer;
+}
+
+.err-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.audio-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.audio-disc {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 92px;
+  height: 92px;
+  border-radius: 50%;
+  color: #fff;
+  background: color-mix(in srgb, var(--accent) 26%, rgba(255, 255, 255, 0.08));
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  transition: transform var(--dur) var(--ease);
+}
+
+.audio-disc.playing {
+  box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.audio-title {
+  margin: 0;
+  max-width: min(360px, 100%);
+  font-size: 1rem;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+  overflow-wrap: anywhere;
+}
+
+.audio-sub {
+  margin: 0;
+  font-size: 0.82rem;
+  color: rgba(255, 255, 255, 0.62);
+}
+
 .cp-media:not(.failed) .err {
   display: none;
 }
@@ -1013,7 +1219,27 @@ onBeforeUnmount(() => {
 
   .bar {
     gap: 5px;
-    padding: 0 8px;
+    height: auto;
+    min-height: 48px;
+    padding: 4px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .ctl {
+    min-width: 36px;
+    height: 36px;
+  }
+
+  .seek-box {
+    height: 32px;
+  }
+
+  .seek {
+    height: 32px;
+  }
+
+  .seek::-webkit-slider-thumb {
+    width: 18px;
+    height: 18px;
   }
 }
 </style>

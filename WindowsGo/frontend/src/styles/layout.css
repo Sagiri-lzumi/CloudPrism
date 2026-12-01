@@ -151,6 +151,7 @@
   .app-shell {
     grid-template-columns: 1fr;
     grid-template-rows: 1fr auto auto; /* 内容 | 底栏 | 导航 */
+    padding-top: env(safe-area-inset-top, 0px);
   }
 
   .app-main {

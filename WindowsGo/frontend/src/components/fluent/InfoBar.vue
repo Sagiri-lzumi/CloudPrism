@@ -36,8 +36,9 @@ const iconOf = {info: 'info', success: 'completed', warning: 'feedback', error: 
 <style scoped>
 .info-host {
   position: fixed;
-  top: 12px;
-  right: 12px;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  left: calc(12px + env(safe-area-inset-left, 0px));
   z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
@@ -50,7 +51,7 @@ const iconOf = {info: 'info', success: 'completed', warning: 'feedback', error: 
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: 420px;
+  max-width: min(420px, calc(100vw - 24px));
   min-height: 40px;
   padding: 8px 8px 8px 12px;
   font-size: 0.857rem;
