@@ -1,6 +1,8 @@
 package bind
 
 import (
+	"context"
+
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/appstate"
 )
 
@@ -70,4 +72,14 @@ func (t *Transfer) ClearFinished() error {
 	t.st.Activity()
 	t.st.ClearFinished()
 	return nil
+}
+
+// DownloadZipURLCtx 为多个远端文件签发流式无压缩 ZIP 下载相对地址（/d-zip/...）。
+func (t *Transfer) DownloadZipURLCtx(ctx context.Context, items []appstate.ZipTarget, archiveName string) (string, error) {
+	t.st.Activity()
+	u, err := t.st.DownloadZipURL(ctx, items, archiveName)
+	if err != nil {
+		return "", Wrap(err)
+	}
+	return u, nil
 }

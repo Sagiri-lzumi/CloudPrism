@@ -13,6 +13,7 @@ import (
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/pipeline"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/protocol"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/streaming"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/thumb"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/transfer"
 )
@@ -569,6 +570,48 @@ func (s *State) DownloadURL(ctx context.Context, remote, displayName string) (st
 	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 	entry, err := conn.proxy.RegisterDownload(opCtx, full, displayName)
+	if err != nil {
+		return "", err
+	}
+	return entry.URLPath(), nil
+}
+
+// ZipTarget 描述批量打包下载中的单个文件项。
+type ZipTarget struct {
+	Remote  string `json:"remote"`
+	Display string `json:"display"`
+}
+
+// DownloadZipURL 为选中的多个远端文件签发流式 Store ZIP 下载地址（/d-zip/{token}/{name}），
+// 供手机浏览器在单次用户手势内完成批量下载，规避连续 <a download> 拦截。
+func (s *State) DownloadZipURL(ctx context.Context, items []ZipTarget, archiveName string) (string, error) {
+	conn, err := s.requireConn()
+	if err != nil {
+		return "", err
+	}
+	if conn.proxy == nil {
+		return "", errors.New("流式服务不可用（代理未启动）")
+	}
+	sources := make([]streaming.ZipSource, 0, len(items))
+	for _, it := range items {
+		cr, cerr := cleanSubPath(it.Remote)
+		if cerr != nil || cr == "" {
+			return "", errors.New("打包目标路径非法")
+		}
+		disp := strings.TrimSpace(it.Display)
+		if disp == "" {
+			disp = s.displayNameOf(conn, cr)
+		}
+		sources = append(sources, streaming.ZipSource{
+			RemotePath:  joinRemote(conn.vaultPath, cr),
+			DisplayName: disp,
+		})
+	}
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
+	defer cancel()
+	entry, err := conn.proxy.RegisterZip(opCtx, archiveName, sources)
 	if err != nil {
 		return "", err
 	}

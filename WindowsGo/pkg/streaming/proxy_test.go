@@ -304,15 +304,24 @@ func TestRangeBeyondTotal416(t *testing.T) {
 
 func TestEmptyFile206(t *testing.T) {
 	e := newEnv(t, []byte{}) // 空明文 → 容器仅文件头
+	// M2-7：RFC 9110 规范要求空文件无 Range 返回 200 OK + Content-Length: 0；
+	// 带任意 Range 返回 416 Range Not Satisfiable + Content-Range: bytes */0。
 	status, data, h := get(t, e.url(), nil)
-	if status != http.StatusPartialContent {
-		t.Fatalf("空文件应 206，实得 %d", status)
+	if status != http.StatusOK {
+		t.Fatalf("空文件无 Range 应 200，实得 %d", status)
 	}
 	if len(data) != 0 {
 		t.Errorf("空文件体应为空，实得 %d 字节", len(data))
 	}
-	if cr := h.Get("Content-Range"); cr != "bytes 0-0/0" {
-		t.Errorf("空文件 Content-Range = %q", cr)
+	if cl := h.Get("Content-Length"); cl != "0" {
+		t.Errorf("空文件 Content-Length = %q，期望 0", cl)
+	}
+	rStatus, _, rh := get(t, e.url(), map[string]string{"Range": "bytes=0-0"})
+	if rStatus != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("空文件带 Range 应 416，实得 %d", rStatus)
+	}
+	if cr := rh.Get("Content-Range"); cr != "bytes */0" {
+		t.Errorf("空文件 416 Content-Range = %q，期望 bytes */0", cr)
 	}
 }
 

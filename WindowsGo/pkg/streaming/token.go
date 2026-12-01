@@ -38,6 +38,8 @@ const (
 	KindThumb
 	// KindDownload 表示下载端点（/d/）。
 	KindDownload
+	// KindZip 表示多文件流式打包下载端点（/d-zip/，Store 无压缩模式）。
+	KindZip
 )
 
 func (k Kind) String() string {
@@ -46,8 +48,19 @@ func (k Kind) String() string {
 		return "thumb"
 	case KindDownload:
 		return "download"
+	case KindZip:
+		return "zip"
 	}
 	return "stream"
+}
+
+// ZipItem 是流式打包下载（KindZip）中的单个成员文件描述符。
+type ZipItem struct {
+	RemotePath  string
+	DisplayName string
+	Header      *cryptox.Header
+	CipherSize  int64
+	Key         [protocol.KeyLen]byte
 }
 
 // MaxEntries 是令牌注册表容量上限；触及上限时按 LastUsed LRU 淘汰最久未用条目。
@@ -66,6 +79,7 @@ type Entry struct {
 	Header      *cryptox.Header       // 已解析文件头（流端点）
 	CipherSize  int64                 // 密文文件总字节
 	Key         [protocol.KeyLen]byte // 派生密钥（流端点；Revoke 时清零）
+	ZipItems    []ZipItem             // 仅 KindZip 使用：打包成员列表（Revoke 时逐项清零密钥）
 	Payload     []byte                // 缩略图 JPEG（缩略图端点）
 	ContentType string                // 缩略图 Content-Type
 	Created     time.Time
@@ -84,14 +98,19 @@ func (e *Entry) URLPath() string {
 		return "/t/" + e.Token
 	case KindDownload:
 		return "/d/" + e.Token + "/" + url.PathEscape(e.DisplayName)
+	case KindZip:
+		return "/d-zip/" + e.Token + "/" + url.PathEscape(e.DisplayName)
 	}
 	return "/s/" + e.Token + "/" + url.PathEscape(e.DisplayName)
 }
 
-// dispose 释放敏感内容：派生密钥清零（明文载荷留给 GC，与 Python 一致）。
+// dispose 释放敏感内容：派生密钥清零（含 KindZip 全部成员密钥）。
 // 调用方须持有注册表写锁或已把 entry 摘出。
 func (e *Entry) dispose() {
 	Scrub(e.Key[:])
+	for i := range e.ZipItems {
+		Scrub(e.ZipItems[i].Key[:])
+	}
 }
 
 // newToken 生成 32 位十六进制随机令牌。
@@ -195,7 +214,13 @@ func (r *Registry) Lookup(token string) (Entry, bool) {
 		return Entry{}, false
 	}
 	e.LastUsed = time.Now()
-	return *e, true
+	cp := *e
+	if len(e.ZipItems) > 0 {
+		// 深拷贝 ZipItems 切片，防止请求结束后 Scrub 副本密钥与并发请求/Revoke 竞争
+		cp.ZipItems = make([]ZipItem, len(e.ZipItems))
+		copy(cp.ZipItems, e.ZipItems)
+	}
+	return cp, true
 }
 
 // acquire 按 (kind, path) 幂等查找并递增引用计数；不存在返回 nil。

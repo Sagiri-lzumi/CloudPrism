@@ -34,10 +34,13 @@ import (
 
 // 代理常量。
 const (
-	// MaxResponseBytes 单次 GET 响应上限（明文段）：开口区间
-	// （bytes=0-）按此截断为多个有界 206，避免一次性拉取并全量解密整个
-	// 密文文件 —— 与 Python MAX_RESPONSE_BYTES 同值（proxy_server.py:41）。
+	// MaxResponseBytes 开口区间 Range（bytes=0-）的单次响应上限（明文段），
+	// 避免一次性拉取并全量解密整个密文文件。
 	MaxResponseBytes = 2 << 20
+
+	// MaxBoundedRangeBytes 显式有界 Range（bytes=start-end）的单次响应上限（4 MiB），
+	// 适度放宽以减少 iOS Safari / 蜂窝高延迟网络下拖动视频进度条的往返次数。
+	MaxBoundedRangeBytes = 4 << 20
 
 	// WriteChunk 流式写出与明文解密步长：首窗口按此大小即时刷出以压低首字节延迟，
 	// 后续 2MiB 批次也按此步长分段解密、写出并立即清零明文缓冲。
@@ -60,9 +63,10 @@ const (
 	// tokenHexLen 令牌十六进制长度（16 字节随机数）。
 	tokenHexLen = 32
 
-	routeStream   = "s" // /s/{token}/{display-name}
-	routeThumb    = "t" // /t/{token}
-	routeDownload = "d" // /d/{token}/{display-name}
+	routeStream   = "s"     // /s/{token}/{display-name}
+	routeThumb    = "t"     // /t/{token}
+	routeDownload = "d"     // /d/{token}/{display-name}
+	routeZip      = "d-zip" // /d-zip/{token}/{archive.zip}
 )
 
 // ErrNotVaultFile 目标存在但不是合法加密容器时返回（绑定层据此提示

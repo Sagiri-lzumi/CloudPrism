@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/appstate"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/internal/bind"
@@ -527,5 +528,57 @@ func TestNetManagerIPv6MDNSExtraHostsAndErrors(t *testing.T) {
 		}
 	default:
 		t.Fatal("st:locked 绝不能被满帧缓冲挤丢")
+	}
+}
+
+// TestStaticETagNotModified 验证非 hashed 静态资源附带弱 ETag 且命中 If-None-Match 返回 304，
+// index.html 保持 no-store，assets/ 构建产物保持 immutable。
+func TestStaticETagNotModified(t *testing.T) {
+	srv, _, nm, _ := newTestNetEnv(t)
+	defer nm.Stop()
+	srv.distFS = fstest.MapFS{
+		"index.html":          &fstest.MapFile{Data: []byte("<!doctype html><title>CloudPrism</title>")},
+		"manifest.json":       &fstest.MapFile{Data: []byte(`{"name":"CloudPrism"}`)},
+		"assets/app-12345.js": &fstest.MapFile{Data: []byte("console.log('ok')")},
+	}
+	mux := http.NewServeMux()
+	srv.registerStatic(mux)
+
+	// 1. 首次请求非 hashed 静态资源（manifest.json）获得弱 ETag + no-cache
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/manifest.json", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("首次请求 /manifest.json 应 200，实得 %d", rec1.Code)
+	}
+	etag := rec1.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("manifest.json 应附带弱 ETag，实得 %q", etag)
+	}
+	if cc := rec1.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("非 hashed 静态资源 Cache-Control 应为 no-cache，实得 %q", cc)
+	}
+
+	// 2. 带 If-None-Match 二次请求返回 304 且响应体为空
+	req2 := httptest.NewRequest(http.MethodGet, "/manifest.json", nil)
+	req2.Header.Set("If-None-Match", etag)
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotModified {
+		t.Fatalf("命中 If-None-Match 应 304，实得 %d", rec2.Code)
+	}
+	if rec2.Body.Len() != 0 {
+		t.Fatalf("304 响应体应为空，实得 %d", rec2.Body.Len())
+	}
+
+	// 3. /assets/ 下构建哈希产物保持 immutable 强缓存，index.html 保持 no-store
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/assets/app-12345.js", nil))
+	if cc := rec3.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("assets/ 产物应带 immutable 缓存头，实得 %q", cc)
+	}
+	rec4 := httptest.NewRecorder()
+	mux.ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "/", nil))
+	if cc := rec4.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("index.html 应保持 no-store，实得 %q", cc)
 	}
 }

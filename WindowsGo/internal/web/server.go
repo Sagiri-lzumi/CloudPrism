@@ -830,6 +830,28 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		}
 		return map[string]string{"url": url}, nil
 	}))
+	mux.HandleFunc("/api/transfer/downloadzip", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
+		var req struct {
+			Items []appstate.ZipTarget `json:"items"`
+			Name  string               `json:"name"`
+		}
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		if len(req.Items) == 0 {
+			return nil, fmt.Errorf("未选择需要打包下载的文件")
+		}
+		ctx, cancel := s.reqCtx(r)
+		defer cancel()
+		u, err := s.transfer.DownloadZipURLCtx(ctx, req.Items, req.Name)
+		if err != nil {
+			return nil, err
+		}
+		if s.guard != nil && !s.guard.isTrustedLoopback(r) {
+			u = s.guard.signStreamURL(u)
+		}
+		return map[string]string{"url": u}, nil
+	}))
 	mux.HandleFunc("/api/transfer/retry", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Id int64 }
 		if err := decodeJSON(body, &req); err != nil {
@@ -1221,6 +1243,7 @@ func (s *Server) registerStream(mux *http.ServeMux) {
 	mux.HandleFunc("/s/", streamer)
 	mux.HandleFunc("/t/", streamer)
 	mux.HandleFunc("/d/", streamer)
+	mux.HandleFunc("/d-zip/", streamer)
 }
 
 /* ----------------------------------------------------------- API 包装 */

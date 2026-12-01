@@ -2,6 +2,8 @@ package streaming
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -56,7 +58,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	defer Scrub(e.Key[:])
+	defer e.dispose()
 	switch {
 	case kindStr == routeStream && e.Kind == KindStream:
 		s.serveStream(w, r, &e)
@@ -64,10 +66,42 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.serveThumb(w, r, &e)
 	case kindStr == routeDownload && e.Kind == KindDownload:
 		s.serveDownload(w, r, &e)
+	case kindStr == routeZip && e.Kind == KindZip:
+		s.serveZip(w, r, &e)
 	default:
 		// 端点与令牌类型不匹配（拿流令牌打 /t/ 等）
 		writeError(w, http.StatusNotFound, "not found")
 	}
+}
+
+// entryETag 基于远端路径、密文大小与容器头（Salt/IV）派生强 ETag。
+// 文件内容覆盖上传时 IV 必然变化，ETag 自动失效，满足 RFC 9110 If-Range 与 iOS AVFoundation 校验。
+func entryETag(e *Entry) string {
+	h := sha256.New()
+	h.Write([]byte(e.RemotePath))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.FormatInt(e.CipherSize, 10)))
+	if e.Header != nil {
+		h.Write(e.Header.Salt)
+		h.Write(e.Header.IV)
+	}
+	return `"` + hex.EncodeToString(h.Sum(nil)[:12]) + `"`
+}
+
+// ifRangeMatches 按 RFC 9110 §13.1.5 校验 If-Range 请求头（强 ETag 精确相等才允许走 Range）。
+// 无 If-Range 头返回 true；不匹配返回 false（调用方须忽略 Range 回退 200 全量）。
+func ifRangeMatches(header, etag string) bool {
+	v := strings.TrimSpace(header)
+	if v == "" {
+		return true
+	}
+	return v == etag
+}
+
+// isExplicitBoundedRange 判断 Range 请求头是否为带显式结束偏移的有界范围（bytes=start-end）。
+func isExplicitBoundedRange(header string) bool {
+	m := rangeRe.FindStringSubmatch(header)
+	return m != nil && m[1] != "" && m[2] != ""
 }
 
 // serveThumb 输出缩略图端点：注册时注入的 JPEG 一次写出（5-15KB，
@@ -108,7 +142,9 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, e *Entry) {
 	total := pipeline.PlaintextTotal(hl, e.CipherSize)
 
 	h := w.Header()
+	etag := entryETag(e)
 	h.Set("Accept-Ranges", "bytes")
+	h.Set("ETag", etag)
 	// 内联渲染只放行纯媒体/文档白名单（安全模型见 StreamContentType）；
 	// 白名单外的扩展名（.html/.svg/.xml 与所有未知类型）一律按附件下载，
 	// 否则密库里的文件会在应用源上被当页面执行 = 存储型 XSS。
@@ -124,29 +160,42 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, e *Entry) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	// 空文件：206 且 Content-Range 0-0/0（Python 原样语义）
+
+	rangeHeader := r.Header.Get("Range")
+	// RFC 9110 §13.1.5：If-Range 不匹配强 ETag 时必须忽略 Range 退回 200 全量
+	if rangeHeader != "" && !ifRangeMatches(r.Header.Get("If-Range"), etag) {
+		rangeHeader = ""
+	}
+
+	// 空文件按 RFC 9110 规范响应（与 serveDownload 对齐）：
+	// 无 Range 返回 200 + Content-Length: 0；带 Range 返回 416 + Content-Range: bytes */0。
 	if total <= 0 {
-		h.Set("Content-Range", "bytes 0-0/0")
+		if rangeHeader != "" {
+			writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
+				"Content-Range", "bytes */0")
+			return
+		}
 		h.Set("Content-Length", "0")
-		w.WriteHeader(http.StatusPartialContent)
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	rangeHeader := r.Header.Get("Range")
 	rng, ok := ParseRangeHeader(rangeHeader, total)
 	if !ok {
 		writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
 			"Content-Range", "bytes */"+strconv.FormatInt(total, 10))
 		return
 	}
-	// MaxResponseBytes 截断只作用于**带 Range 的播放器请求**（它们会按
-	// Content-Range 续请拼接，proxy_server.py:216 同因）；无 Range 的直读
-	// 请求回 200 全量 —— 这类客户端（<img>/fetch/PDFium）不会续请，
-	// 截断对它们就是「文件被截了一部分」
+	// 截断只作用于带 Range 的播放器请求：开口区间（bytes=0-）沿用 MaxResponseBytes(2MiB)，
+	// 显式有界区间（bytes=start-end）放宽至 MaxBoundedRangeBytes(4MiB) 降低高延迟移动网络 RTT。
 	hasRange := rangeHeader != ""
 	end := rng.End
 	if hasRange {
-		end = min(rng.End, rng.Start+MaxResponseBytes-1)
+		capBytes := int64(MaxResponseBytes)
+		if isExplicitBoundedRange(rangeHeader) {
+			capBytes = int64(MaxBoundedRangeBytes)
+		}
+		end = min(rng.End, rng.Start+capBytes-1)
 	}
 
 	ctr, err := cryptox.NewCTR(e.Key[:], e.Header.IV)
@@ -167,8 +216,8 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, e *Entry) {
 	if !s.streamPlainRange(w, r, e, rng.Start, end, ctr, statusCode, contentRange, true) {
 		return
 	}
-	// 带 Range 的顺序播放完成后，后台预读下一段 2MiB 密文进分块缓存，降低下一次续请等待。
-	if hasRange && end < total-1 {
+	// 带 Range 的顺序播放完成后后台预读下一段 2MiB；视频封面抽帧（?noprefetch=1）跳过预读省流量。
+	if hasRange && end < total-1 && r.URL.Query().Get("noprefetch") != "1" {
 		s.schedulePrefetch(e, end+1, total)
 	}
 }
@@ -357,7 +406,9 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry)
 	total := pipeline.PlaintextTotal(hl, e.CipherSize)
 
 	h := w.Header()
+	etag := entryETag(e)
 	h.Set("Accept-Ranges", "bytes")
+	h.Set("ETag", etag)
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", contentDisposition(e.DisplayName))
 	h.Set("Cache-Control", "no-store")
@@ -368,6 +419,9 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry)
 		return
 	}
 	rangeHeader := r.Header.Get("Range")
+	if rangeHeader != "" && !ifRangeMatches(r.Header.Get("If-Range"), etag) {
+		rangeHeader = ""
+	}
 	if total <= 0 {
 		if rangeHeader != "" {
 			writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
