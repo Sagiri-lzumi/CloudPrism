@@ -93,8 +93,8 @@ func (h *redactHandler) WithGroup(name string) slog.Handler {
 	return &redactHandler{Handler: h.Handler.WithGroup(name)}
 }
 
-// sensitiveQueryRe 兜底匹配任意字符串值（如 *url.Error 文本）中的敏感查询参数。
-var sensitiveQueryRe = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|client_secret|token|code|password|passwd|secret)=)([^&\s"']+)`)
+// sensitiveQueryRe 兜底匹配任意字符串值（如 *url.Error 文本）中的敏感查询参数（含流媒体签名 mt）。
+var sensitiveQueryRe = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|client_secret|token|mt|code|password|passwd|secret)=)([^&\s"']+)`)
 
 // redact 判定属性是否需要打码（支持 KindGroup 递归与字符串值内敏感查询参数兜底清洗）。
 //

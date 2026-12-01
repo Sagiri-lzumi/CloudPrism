@@ -117,6 +117,52 @@ func (l *Lan) SaveRules(rules []NicRule) error {
 	return wrapSync(store.Sync())
 }
 
+// ExtraHosts 读取运行期动态配置的额外放行 Host 列表（如路由器 NAT 端口映射或自定义域名）。
+func (l *Lan) ExtraHosts() []string {
+	raw := strings.TrimSpace(l.st.Store().Get(settings.KeyNetExtraHosts, ""))
+	if raw == "" {
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil
+	}
+	return sanitizeExtraHosts(list)
+}
+
+// SaveExtraHosts 清洗并持久化运行期额外放行 Host 列表（支持热重载，无需重启程序）。
+func (l *Lan) SaveExtraHosts(hosts []string) error {
+	clean := sanitizeExtraHosts(hosts)
+	buf, err := json.Marshal(clean)
+	if err != nil {
+		return Wrap(err)
+	}
+	store := l.st.Store()
+	store.Set(settings.KeyNetExtraHosts, string(buf))
+	return wrapSync(store.Sync())
+}
+
+// sanitizeExtraHosts 归一化额外 Host 列表：去空白、小写、剥协议前缀与尾部斜杠、去重。
+func sanitizeExtraHosts(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, raw := range in {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		h = strings.TrimPrefix(h, "http://")
+		h = strings.TrimPrefix(h, "https://")
+		if idx := strings.IndexByte(h, '/'); idx >= 0 {
+			h = h[:idx]
+		}
+		h = strings.TrimSpace(h)
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
 // sanitizeNicRules 清洗空网卡名与重复项（后写覆盖先写），保留配置顺序。
 func sanitizeNicRules(in []NicRule) []NicRule {
 	out := make([]NicRule, 0, len(in))

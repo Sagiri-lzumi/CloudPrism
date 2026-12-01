@@ -201,3 +201,23 @@ func TestDefaultPortsUnchanged(t *testing.T) {
 		t.Errorf("默认候选端口应仍为 7840..7849，实得 %v", ports)
 	}
 }
+
+// TestLoadAllowedHostsDefaultsRequireAuthForProxy 验证配置了 allowed_hosts 且未显式指定
+// require_auth_for_proxy 时默认开启反代鉴权；显式写 false 时尊重用户配置。
+func TestLoadAllowedHostsDefaultsRequireAuthForProxy(t *testing.T) {
+	cfg, problems := Load(writeCfg(t, `{"allowed_hosts": ["pan.example.com"]}`))
+	if !cfg.RequireAuthForProxy {
+		t.Fatal("配置了 allowed_hosts 且未显式关闭时应默认启用 require_auth_for_proxy")
+	}
+	if len(problems) == 0 {
+		t.Fatal("自动启用 require_auth_for_proxy 应记录提示")
+	}
+
+	cfg2, problems2 := Load(writeCfg(t, `{"allowed_hosts": ["pan.example.com"], "require_auth_for_proxy": false}`))
+	if cfg2.RequireAuthForProxy {
+		t.Fatal("显式配置 require_auth_for_proxy=false 时应尊重用户选择")
+	}
+	if len(problems2) != 0 {
+		t.Fatalf("显式合法配置不应有告警，实得 %v", problems2)
+	}
+}

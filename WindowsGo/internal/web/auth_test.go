@@ -314,23 +314,26 @@ func TestGuardLocalOnlyPathsRemoteForbidden(t *testing.T) {
 func TestGuardBlocksAfterRepeatedFailures(t *testing.T) {
 	g := newTestGuard("correct-token")
 
-	// 前 maxFails-1 次：仍是 401（提示页）。
+	// 主动提交错误凭据（?token=wrong）前 maxFails-1 次：仍是 401（提示页）。
 	for i := 0; i < maxFails-1; i++ {
-		if w := serve(g, http.MethodGet, "/", "192.168.1.9:5000", nil); w.Code != http.StatusUnauthorized {
-			t.Fatalf("第 %d 次失败应 401，got %d", i+1, w.Code)
+		if w := serve(g, http.MethodGet, "/?token=wrong", "192.168.1.9:5000", nil); w.Code != http.StatusUnauthorized {
+			t.Fatalf("第 %d 次主动错令牌应 401，got %d", i+1, w.Code)
 		}
 	}
 	// 第 maxFails 次：记录触发封禁窗口，但本次响应仍是 401。
-	if w := serve(g, http.MethodGet, "/", "192.168.1.9:5000", nil); w.Code != http.StatusUnauthorized {
+	if w := serve(g, http.MethodGet, "/?token=wrong", "192.168.1.9:5000", nil); w.Code != http.StatusUnauthorized {
 		t.Fatalf("达到阈值的那次仍应 401，got %d", w.Code)
 	}
-	// 之后进入 429。
+	// 之后进入 429，且浏览器页返回带倒计时的 HTML 而非纯文本死胡同。
 	w := serve(g, http.MethodGet, "/", "192.168.1.9:5000", nil)
 	if w.Code != http.StatusTooManyRequests {
 		t.Errorf("封禁窗口内应 429，got %d", w.Code)
 	}
 	if w.Header().Get("Retry-After") == "" {
 		t.Error("429 应带 Retry-After 头")
+	}
+	if !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") || !strings.Contains(w.Body.String(), "返回登录") {
+		t.Errorf("浏览器 429 应返回带返回登录入口的 HTML 页面，实得 CT=%q", w.Header().Get("Content-Type"))
 	}
 
 	// 封禁只针对该 IP：另一个来源不受影响（仍是正常的 401 而非 429）。
@@ -343,12 +346,77 @@ func TestGuardBlocksAfterRepeatedFailures(t *testing.T) {
 	}
 }
 
+func TestGuardPassive401NeverSelfLocksAndPublicAssetsAllowed(t *testing.T) {
+	g := newTestGuard("correct-token")
+
+	// 公开静态引导资产（manifest/brand/favicon）无 Cookie 也放行 GET，且仍受 Host 白名单保护
+	for _, p := range []string{"/manifest.json", "/brand.png", "/favicon.ico"} {
+		if w := serve(g, http.MethodGet, p, "192.168.1.20:5000", nil); w.Code != http.StatusOK {
+			t.Errorf("公开引导资产 %s 应放行，got %d", p, w.Code)
+		}
+	}
+
+	// 被动缺 Cookie 或持旧 Cookie 访问 /、/api/*、/s/、/t/、/d/ 连续 20 次仍只返回 401，绝不触发 429 自锁
+	for i := 0; i < maxFails*3; i++ {
+		for _, p := range []string{"/", "/s/tok1/a.mp4", "/t/tok2", "/d/tok3/b.bin"} {
+			w := serve(g, http.MethodGet, p, "192.168.1.21:5000", func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: tokenCookieName, Value: "stale-rotated-token"})
+			})
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("被动旧 Cookie 访问 %s 第 %d 轮应保持 401 不自锁，实得 %d", p, i+1, w.Code)
+			}
+		}
+	}
+}
+
+func TestGuardStreamHMACAndTokenRotation(t *testing.T) {
+	g := newTestGuard("tok-v1")
+	signed := g.signStreamURL("/s/abc123/%E6%B5%8B%E8%AF%95.mp4")
+	if !strings.Contains(signed, "mt=") {
+		t.Fatalf("signStreamURL 应附加 mt 参数，实得 %q", signed)
+	}
+
+	// 无 Cookie 仅凭 ?mt= 即可通过流媒体鉴权（适配 iOS mediaserverd / PWA 外跳）
+	if w := serve(g, http.MethodGet, signed, "192.168.1.30:5000", nil); w.Code != http.StatusOK {
+		t.Fatalf("合法 ?mt= 访问流媒体应 200，实得 %d", w.Code)
+	}
+	// 篡改 stream token 时 ?mt= 必须失效
+	tampered := strings.Replace(signed, "abc123", "other9", 1)
+	if w := serve(g, http.MethodGet, tampered, "192.168.1.30:5000", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("篡改流令牌的 ?mt= 应 401，实得 %d", w.Code)
+	}
+	// PC 端重置访问令牌后，旧 ?mt= 必须立即失效
+	g.setToken("tok-v2")
+	if w := serve(g, http.MethodGet, signed, "192.168.1.30:5000", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("重置访问令牌后旧 ?mt= 应立即 401，实得 %d", w.Code)
+	}
+}
+
+func TestGuardWeChatGuidePreservesToken(t *testing.T) {
+	const tok = "correct-token"
+	g := newTestGuard(tok)
+	// 微信内置浏览器首次点开 ?token= 返回引导页 200（不 302 剥离 URL 中的令牌）
+	w := serve(g, http.MethodGet, "/?token="+tok, "192.168.1.40:5000", func(r *http.Request) {
+		r.Header.Set("User-Agent", "Mozilla/5.0 MicroMessenger/8.0.40")
+	})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "stay=1") {
+		t.Fatalf("微信 UA 首次打开 ?token= 应返回 200 引导页并含 stay=1 入口，got %d", w.Code)
+	}
+	// 带 stay=1 时种 Cookie 并 302 去掉 token 与 stay
+	w2 := serve(g, http.MethodGet, "/?token="+tok+"&stay=1", "192.168.1.40:5000", func(r *http.Request) {
+		r.Header.Set("User-Agent", "Mozilla/5.0 MicroMessenger/8.0.40")
+	})
+	if w2.Code != http.StatusFound || w2.Header().Get("Location") != "/" {
+		t.Fatalf("微信带 stay=1 应 302 至 /，got %d loc=%q", w2.Code, w2.Header().Get("Location"))
+	}
+}
+
 func TestGuardSuccessClearsFailures(t *testing.T) {
 	const tok = "correct-token"
 	g := newTestGuard(tok)
-	// 先失败几次（未达阈值）
+	// 先主动提交错令牌失败几次（未达阈值）
 	for i := 0; i < maxFails-2; i++ {
-		serve(g, http.MethodGet, "/", "192.168.1.9:5000", nil)
+		serve(g, http.MethodGet, "/?token=bad", "192.168.1.9:5000", nil)
 	}
 	// 成功一次应清零
 	if w := serve(g, http.MethodGet, "/", "192.168.1.9:5000", func(r *http.Request) {
@@ -358,7 +426,7 @@ func TestGuardSuccessClearsFailures(t *testing.T) {
 	}
 	// 再失败 maxFails-1 次仍不该被封（计数已清零）
 	for i := 0; i < maxFails-1; i++ {
-		if w := serve(g, http.MethodGet, "/", "192.168.1.9:5000", nil); w.Code != http.StatusUnauthorized {
+		if w := serve(g, http.MethodGet, "/?token=bad", "192.168.1.9:5000", nil); w.Code != http.StatusUnauthorized {
 			t.Fatalf("清零后第 %d 次失败不该被封，got %d", i+1, w.Code)
 		}
 	}

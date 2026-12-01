@@ -32,13 +32,17 @@ type NicState struct {
 
 // NetworkSnapshot 是「网络管理」单列页的完整实时快照。
 type NetworkSnapshot struct {
-	LocalURL     string     `json:"localUrl"`     // http://127.0.0.1:<port>（始终可用）
-	LocalPort    int        `json:"localPort"`    // 主回环端口
-	Token        string     `json:"token"`        // 当前远端访问令牌
-	ActiveCount  int        `json:"activeCount"`  // 当前活跃的远端监听地址数量
-	AllowedHosts []string   `json:"allowedHosts"` // config.json 配置的额外放行域名
-	IsLocal      bool       `json:"isLocal"`      // 当前请求是否来自本机回环
-	Interfaces   []NicState `json:"interfaces"`   // 全部网卡（在线 + 离线已保存规则）
+	LocalURL       string     `json:"localUrl"`       // http://127.0.0.1:<port>（始终可用）
+	LocalPort      int        `json:"localPort"`      // 主回环实际端口
+	ConfiguredPort int        `json:"configuredPort"` // config.json 配置的起始端口（未设时与 LocalPort 相同）
+	PortShifted    bool       `json:"portShifted"`    // 主端口因占用顺延到其他端口时为 true
+	Token          string     `json:"token"`          // 当前远端访问令牌
+	ActiveCount    int        `json:"activeCount"`    // 当前活跃的远端监听地址数量
+	AllowedHosts   []string   `json:"allowedHosts"`   // config.json 配置的额外放行域名
+	ExtraHosts     []string   `json:"extraHosts"`     // 界面动态热配置的额外 Host / NAT 映射白名单
+	MDNSHost       string     `json:"mdnsHost"`       // 本机 mDNS 主机名（如 my-pc.local，仅本机展示）
+	IsLocal        bool       `json:"isLocal"`        // 当前请求是否来自本机回环
+	Interfaces     []NicState `json:"interfaces"`     // 全部网卡（在线 + 离线已保存规则）
 }
 
 // nicBinding 是一条正在运行中的单网卡 IP 监听器。
@@ -126,23 +130,39 @@ func enumerateSystemIfaces() []sysIface {
 		if err != nil {
 			continue
 		}
-		var ips []string
+		var ips4, ips6 []string
 		seen := map[string]bool{}
 		for _, a := range addrs {
 			ipnet, ok := a.(*net.IPNet)
-			if !ok {
+			if !ok || ipnet.IP == nil {
 				continue
 			}
-			ip4 := ipnet.IP.To4()
-			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+			if ip4 := ipnet.IP.To4(); ip4 != nil {
+				if ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() || ip4.IsUnspecified() {
+					continue
+				}
+				s := ip4.String()
+				if !seen[s] {
+					seen[s] = true
+					ips4 = append(ips4, s)
+				}
 				continue
 			}
-			s := ip4.String()
+			// 全局单播 IPv6（包含公网 2000::/3 与 ULA fc00::/7，如 WireGuard/Tailscale/家庭宽带 IPv6，
+			// 自动排除 ::1、fe80::/10 链路本地与组播地址）
+			ip6 := ipnet.IP.To16()
+			if ip6 == nil || !ip6.IsGlobalUnicast() {
+				continue
+			}
+			s := ip6.String()
 			if !seen[s] {
 				seen[s] = true
-				ips = append(ips, s)
+				ips6 = append(ips6, s)
 			}
 		}
+		sort.Strings(ips4)
+		sort.Strings(ips6)
+		ips := append(ips4, ips6...)
 		if len(ips) == 0 {
 			continue
 		}
@@ -174,14 +194,38 @@ func newNetManager(srv *Server, lan *bind.Lan, log *slog.Logger) *netManager {
 		for _, r := range lan.Rules() {
 			m.rules[r.Iface] = r
 		}
+		if srv != nil && srv.guard != nil {
+			srv.guard.setExtraHosts(lan.ExtraHosts())
+		}
 	}
 	return m
+}
+
+// SetExtraHosts 保存并热生效动态额外 Host/NAT 端口映射白名单（无需重启程序）。
+func (m *netManager) SetExtraHosts(hosts []string) error {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+	if m.lan != nil {
+		if err := m.lan.SaveExtraHosts(hosts); err != nil {
+			return err
+		}
+		hosts = m.lan.ExtraHosts()
+	}
+	if m.srv != nil && m.srv.guard != nil {
+		m.srv.guard.setExtraHosts(hosts)
+	}
+	return nil
 }
 
 // Start 执行首次网卡对账并启动 5 秒后台动态刷新循环（检测 WireGuard 上下线与 IP 变更）。
 func (m *netManager) Start() {
 	m.Reconcile()
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				m.log.Error("网卡后台巡检异常恢复", "panic", rec)
+			}
+		}()
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
 		for {
@@ -388,7 +432,7 @@ func (m *netManager) reconcileLocked() {
 		}
 		ln, err := m.listenFn("tcp", addr)
 		if err != nil {
-			msg := fmt.Sprintf("监听 %s 失败: %v", addr, err)
+			msg := formatListenError(addr, w.port, err)
 			newErrs[w.iface] = msg
 			m.log.Warn("动态网卡监听失败", "iface", w.iface, "addr", addr, "err", err)
 			continue
@@ -470,14 +514,32 @@ func (m *netManager) ActiveCount() int {
 func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapshot {
 	ifaces := m.ifaceScan()
 	port := m.srv.Port()
+	cfgPort := m.srv.ConfiguredPort()
+	if cfgPort <= 0 {
+		cfgPort = port
+	}
+	portShifted := cfgPort > 0 && port > 0 && cfgPort != port
 	localURL := ""
 	localPort := port
-	if isLocal && port > 0 {
-		localURL = formatOriginURL("127.0.0.1", port)
-	} else if !isLocal {
-		// 远端不暴露宿主机回环入口、本机端口与额外反代域名清单
+	var extraHosts []string
+	mdnsHost := ""
+	if isLocal {
+		if port > 0 {
+			localURL = formatOriginURL("127.0.0.1", port)
+		}
+		if m.lan != nil {
+			extraHosts = m.lan.ExtraHosts()
+		}
+		if m.srv.guard != nil {
+			mdnsHost = m.srv.guard.mdnsHost()
+		}
+	} else {
+		// 远端不暴露宿主机回环入口、本机端口、端口顺延与额外反代/自定义域名清单
 		localPort = 0
+		cfgPort = 0
+		portShifted = false
 		allowedHosts = nil
+		extraHosts = nil
 	}
 	// 远端设备仅允许查看干净地址，不暴露明文令牌与带 ?token= 的直达链接
 	tok := ""
@@ -587,13 +649,17 @@ func (m *netManager) Snapshot(isLocal bool, allowedHosts []string) NetworkSnapsh
 	})
 
 	return NetworkSnapshot{
-		LocalURL:     localURL,
-		LocalPort:    localPort,
-		Token:        tok,
-		ActiveCount:  activeCount,
-		AllowedHosts: nonNilStrings(allowedHosts),
-		IsLocal:      isLocal,
-		Interfaces:   list,
+		LocalURL:       localURL,
+		LocalPort:      localPort,
+		ConfiguredPort: cfgPort,
+		PortShifted:    portShifted,
+		Token:          tok,
+		ActiveCount:    activeCount,
+		AllowedHosts:   nonNilStrings(allowedHosts),
+		ExtraHosts:     nonNilStrings(extraHosts),
+		MDNSHost:       mdnsHost,
+		IsLocal:        isLocal,
+		Interfaces:     list,
 	}
 }
 
@@ -608,10 +674,32 @@ func nonNilStrings(in []string) []string {
 	return out
 }
 
-// formatOriginURL 拼装干净的 HTTP 根地址：80 端口省略 ":80"（如 http://10.0.0.2）。
+// formatOriginURL 拼装干净的 HTTP 根地址：80 端口省略 ":80"；IPv6 自动包裹方括号。
 func formatOriginURL(host string, port int) string {
+	isV6 := strings.Contains(host, ":")
 	if port == 80 {
+		if isV6 {
+			return "http://[" + host + "]"
+		}
 		return "http://" + host
 	}
-	return fmt.Sprintf("http://%s:%d", host, port)
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// formatListenError 将底层 Winsock / OS 监听失败错误翻译为面向个人用户的中文排查建议。
+func formatListenError(addr string, port int, err error) string {
+	raw := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(raw, "access permissions") || strings.Contains(raw, "10013") ||
+		strings.Contains(raw, "permission denied") || strings.Contains(raw, "forbidden by its access"):
+		if port == 80 || port == 443 {
+			return fmt.Sprintf("监听 %s 被系统权限拦截（常见原因：Windows IIS/HTTP.sys 占用 %d 端口，或 Hyper-V/WSL2 保留端口段；建议改用 7840/8080 等端口，并检查 Windows 防火墙公用网络放行）", addr, port)
+		}
+		return fmt.Sprintf("监听 %s 被系统拒绝（常见原因：Hyper-V/WSL2 动态保留端口段占用或安全软件拦截，建议更换其他端口，并检查 Windows 防火墙公用网络放行）", addr)
+	case strings.Contains(raw, "only one usage") || strings.Contains(raw, "10048") ||
+		strings.Contains(raw, "address already in use"):
+		return fmt.Sprintf("端口 %d 已被其他程序占用（监听 %s 失败），请更换其他空闲端口", port, addr)
+	default:
+		return fmt.Sprintf("监听 %s 失败：%v（若手机无法接入，请检查 Windows 防火墙公用网络入站放行）", addr, err)
+	}
 }

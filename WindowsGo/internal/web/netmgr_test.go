@@ -297,7 +297,7 @@ func TestNetworkSnapshotJSONNeverNullSlices(t *testing.T) {
 	if strings.Contains(body, ":null") {
 		t.Fatalf("NetworkSnapshot JSON 不得包含 null 切片字段，实得：%s", body)
 	}
-	for _, want := range []string{`"allowedHosts":[]`, `"urls":[]`, `"baseUrls":[]`, `"ips":[]`} {
+	for _, want := range []string{`"allowedHosts":[]`, `"extraHosts":[]`, `"urls":[]`, `"baseUrls":[]`, `"ips":[]`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("JSON 缺少预期空数组 %s，实得：%s", want, body)
 		}
@@ -468,5 +468,64 @@ func TestGuardProxyClientIPAndFailEviction(t *testing.T) {
 	}
 	if !g.blocked("198.51.100.7") {
 		t.Fatal("失败表触顶淘汰绝不得洗白正在封禁中的攻击源 IP")
+	}
+}
+
+// TestNetManagerIPv6MDNSExtraHostsAndErrors 验证 IPv6 格式化/白名单、mDNS、动态 extraHosts 与中文 Winsock 诊断。
+func TestNetManagerIPv6MDNSExtraHostsAndErrors(t *testing.T) {
+	srv, _, nm, opened := newTestNetEnv(t)
+	defer nm.Stop()
+	srv.SetConfiguredPort(7840)
+
+	nm.ifaceScan = func() []sysIface {
+		return []sysIface{
+			{name: "WireGuard", kind: "vpn", ips: []string{"10.10.0.2", "fd7a:115c:a1e0::1"}},
+		}
+	}
+	if err := nm.ApplyRules([]bind.NicRule{
+		{Iface: "WireGuard", Enabled: true, Port: 80},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if opened["[fd7a:115c:a1e0::1]:80"] == nil {
+		t.Fatal("应使用 net.JoinHostPort 监听 IPv6 地址")
+	}
+	if !srv.guard.hostAllowed("[fd7a:115c:a1e0::1]") || !srv.guard.hostAllowed("[fd7a:115c:a1e0::1]:80") {
+		t.Fatal("guard 应放行已监听的 IPv6 80 端口裸地址与带端口地址")
+	}
+	if mdns := srv.guard.mdnsHost(); mdns != "" && !srv.guard.hostAllowed(mdns) {
+		t.Fatalf("活跃监听 80 端口时应放行本机 mDNS %s", mdns)
+	}
+	if err := nm.SetExtraHosts([]string{"https://home.example.com:17840/path"}); err != nil {
+		t.Fatal(err)
+	}
+	if !srv.guard.hostAllowed("home.example.com:17840") {
+		t.Fatal("动态设置的 extraHosts 应立即生效")
+	}
+	snap := nm.Snapshot(true, nil)
+	if len(snap.Interfaces) != 1 || len(snap.Interfaces[0].BaseURLs) != 2 {
+		t.Fatalf("IPv4+IPv6 应产出两条 BaseURLs，实得 %+v", snap.Interfaces)
+	}
+	if got := formatOriginURL("fd7a:115c:a1e0::1", 7840); got != "http://[fd7a:115c:a1e0::1]:7840" {
+		t.Fatalf("IPv6 URL 格式错误: %q", got)
+	}
+	if msg := formatListenError("0.0.0.0:80", 80, io.ErrUnexpectedEOF); !strings.Contains(msg, "防火墙") {
+		t.Fatalf("监听错误应含防火墙排查提示: %q", msg)
+	}
+	// 验证高优控制事件（st:locked）不会被高频 st:frame 挤丢
+	srv.clients = map[chan event]*sseClient{}
+	frameCh := make(chan event, 1)
+	ctrlCh := make(chan event, 4)
+	srv.clients[frameCh] = &sseClient{isLocal: false, ctrl: ctrlCh, done: make(chan struct{})}
+	srv.collect("st:frame", "f1")
+	srv.collect("st:frame", "f2")
+	srv.collect("st:locked", nil)
+	select {
+	case ev := <-ctrlCh:
+		if ev.name != "st:locked" {
+			t.Fatalf("ctrl 通道应收到 st:locked，实得 %q", ev.name)
+		}
+	default:
+		t.Fatal("st:locked 绝不能被满帧缓冲挤丢")
 	}
 }

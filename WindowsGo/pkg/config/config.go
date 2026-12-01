@@ -48,7 +48,8 @@ type Config struct {
 	// 默认 false，仅在明确经过受信任本机反代时启用。
 	TrustProxyHeaders bool
 	// RequireAuthForProxy 经过代理头或命中 AllowedHosts 的请求即使来自回环地址，
-	// 也强制要求令牌鉴权并按远端执行 localOnlyPaths 拦截（默认 false）。
+	// 也强制要求令牌鉴权并按远端执行 localOnlyPaths 拦截。
+	// 当配置了 AllowedHosts 且未在 config.json 显式指定 false 时默认开启。
 	RequireAuthForProxy bool
 }
 
@@ -154,6 +155,11 @@ func Load(path string) (Config, []string) {
 	}
 	if shape.RequireAuthForProxy != nil {
 		cfg.RequireAuthForProxy = *shape.RequireAuthForProxy
+	} else if len(cfg.AllowedHosts) > 0 {
+		// 配置了反代/穿透白名单但未显式关闭反代鉴权时，默认按安全优先开启强制令牌鉴权，
+		// 避免经本机 Caddy/FRP/cloudflared 转发后绕过回环免鉴权与 localOnlyPaths 隔离。
+		cfg.RequireAuthForProxy = true
+		problems = append(problems, "检测到已配置 allowed_hosts 且未显式设置 require_auth_for_proxy，出于安全默认已启用反代强制鉴权")
 	}
 
 	return cfg, problems

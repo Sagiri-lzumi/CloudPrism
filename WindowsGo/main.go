@@ -97,6 +97,7 @@ func main() {
 	srv := web.New(app.log, app.st, app.holder, app.vault, app.files,
 		app.transfer, app.settings, app.preview, app.localfs, app.lan, dist)
 	srv.SetVersionFn(app.Version)
+	srv.SetConfiguredPort(launchCfg.Port)
 	srv.ConfigureProxy(launchCfg.AllowedHosts, launchCfg.TrustProxyHeaders, launchCfg.RequireAuthForProxy)
 
 	// 主监听器恒绑 127.0.0.1（保证本机永不被锁在门外）；其余允许访问的网卡

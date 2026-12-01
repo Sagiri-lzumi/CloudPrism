@@ -52,6 +52,8 @@ const (
 	// KeyNetRules 逐网卡访问与独立端口绑定规则（JSON 数组，元素为 {iface, enabled, port}）。
 	// 本机回环 127.0.0.1 始终可用且不在规则表内；其余网卡默认禁止（白名单制）。
 	KeyNetRules = "network/nic_rules"
+	// KeyNetExtraHosts 运行期动态热生效的额外 Host 白名单（JSON 字符串数组，供域名/NAT 端口映射使用）。
+	KeyNetExtraHosts = "network/extra_hosts"
 
 	// 最近连接的密库记录（仅连接参数，任何密码均不落盘）
 	KeyRecentVaults = "vaults/recent"

@@ -13,6 +13,8 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,17 +87,28 @@ type Server struct {
 	allowedHosts      []string
 	trustProxyHeaders bool
 	proxyAuthEnabled  bool
+	configuredPort    int // config.json 配置的起始端口（用于提示端口顺延）
+
+	// staticETags 缓存内嵌静态文件的弱/强 ETag（distFS 只读不可变，按首次访问惰性计算）。
+	etagMu      sync.RWMutex
+	staticETags map[string]string
 }
 
-// frame 是每帧载荷：全局快照 + 传输任务明细（任务进度 10Hz 刷新）。
-// 队列为空时 Tasks 为 nil，减帧体积。
+// frame 是每帧载荷：全局快照 + 传输任务明细（活跃期 10Hz，空闲期降频并省略未变任务以省电省流量）。
+// 当 TasksOmitted=true 时表示任务列表相对上一帧未变化，前端保留已有 ui.tasks 不清空。
 type frame struct {
-	Snap  appstate.Snapshot   `json:"snap"`
-	Tasks []appstate.TaskView `json:"tasks,omitempty"`
+	Snap         appstate.Snapshot   `json:"snap"`
+	Tasks        []appstate.TaskView `json:"tasks,omitempty"`
+	TasksOmitted bool                `json:"tasksOmitted,omitempty"`
+	TasksRev     uint64              `json:"tasksRev,omitempty"`
 }
 
-// frameInterval 合帧周期 100ms（10Hz）。
-const frameInterval = 100 * time.Millisecond
+// 合帧周期与空闲心跳参数。
+const (
+	frameInterval     = 100 * time.Millisecond // 活跃传输/同步期 10Hz
+	idleFrameInterval = 1 * time.Second        // 已连接空闲期降频至 1Hz（状态变更仍即时推送）
+	sseKeepaliveEvery = 15 * time.Second       // 无事件期间定时发注释心跳检测半开连接
+)
 
 // event 是 SSE 单条事件：name 作为 event: 名，data JSON 序列化。
 type event struct {
@@ -103,9 +116,11 @@ type event struct {
 	data any
 }
 
-// sseClient 记录单个 SSE 长连接的来源与主动踢断通道。
+// sseClient 记录单个 SSE 长连接的来源、高优控制事件通道与主动踢断通道。
+// ctrl 与高频帧通道隔离，确保 st:locked / st:op-progress 绝不被 10Hz 帧缓冲挤丢。
 type sseClient struct {
 	isLocal   bool
+	ctrl      chan event
 	closeOnce sync.Once
 	done      chan struct{}
 }
@@ -120,21 +135,22 @@ func New(log *slog.Logger, st *appstate.State, holder *bind.ContextHolder,
 	settings *bind.Settings, preview *bind.Preview, localfs *bind.LocalFS,
 	lan *bind.Lan, distFS fs.FS) *Server {
 	s := &Server{
-		log:        log,
-		st:         st,
-		holder:     holder,
-		vault:      vault,
-		baidu:      bind.NewBaidu(st, holder),
-		files:      files,
-		transfer:   transfer,
-		settings:   settings,
-		preview:    preview,
-		localfs:    localfs,
-		lan:        lan,
-		distFS:     distFS,
-		clients:    make(map[chan event]*sseClient),
-		quit:       make(chan struct{}),
-		shutdownCh: make(chan struct{}),
+		log:         log,
+		st:          st,
+		holder:      holder,
+		vault:       vault,
+		baidu:       bind.NewBaidu(st, holder),
+		files:       files,
+		transfer:    transfer,
+		settings:    settings,
+		preview:     preview,
+		localfs:     localfs,
+		lan:         lan,
+		distFS:      distFS,
+		clients:     make(map[chan event]*sseClient),
+		quit:        make(chan struct{}),
+		shutdownCh:  make(chan struct{}),
+		staticETags: make(map[string]string),
 	}
 	// 注入 Emit 收集器：appstate 事件 → SSE 广播
 	st.SetEmit(s.collect)
@@ -179,6 +195,19 @@ func (s *Server) Listen(host string, port int, token string) (string, error) {
 // SetVersionFn 注入版本号诊断函数（供 /api/app/version 输出真实 Go/前端构建指纹）。
 func (s *Server) SetVersionFn(fn func() string) {
 	s.versionFn = fn
+}
+
+// SetConfiguredPort 记录 config.json 配置的期望主端口，供网络状态页提示是否因占用发生顺延。
+func (s *Server) SetConfiguredPort(port int) {
+	s.configuredPort = port
+}
+
+// ConfiguredPort 返回配置的主监听起始端口（未显式设置时返回实际监听端口）。
+func (s *Server) ConfiguredPort() int {
+	if s.configuredPort > 0 {
+		return s.configuredPort
+	}
+	return s.Port()
 }
 
 // ConfigureProxy 注入来自 config.json 的穿透白名单域名与反向代理安全策略。
@@ -259,7 +288,43 @@ func (s *Server) buildFrame() frame {
 	return f
 }
 
-// startFrameLoop 启动 10Hz 状态帧合帧循环（幂等：重复调用以首次为准）。
+// tasksDigest 计算任务列表的轻量指纹，用于判断任务状态/进度是否发生变化，
+// 避免空闲时将未变化的终态任务以 10Hz 重复序列化广播。
+func tasksDigest(tasks []appstate.TaskView) string {
+	if len(tasks) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(tasks) * 32)
+	for _, t := range tasks {
+		b.WriteString(strconv.FormatInt(t.ID, 10))
+		b.WriteByte(':')
+		b.WriteString(t.State)
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(t.DoneBytes, 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(t.DoneItems))
+		b.WriteByte('/')
+		b.WriteString(strconv.Itoa(t.TotalItems))
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(int(t.Progress * 1000)))
+		b.WriteByte(':')
+		b.WriteString(t.ErrorMsg)
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// snapChangeDigest 计算除 ConnectedSec 以外的快照变更指纹，用于空闲期立即感知状态变化。
+func snapChangeDigest(snap appstate.Snapshot) string {
+	snap.ConnectedSec = 0
+	raw, _ := json.Marshal(snap)
+	return string(raw)
+}
+
+// startFrameLoop 启动自适应状态帧合帧循环（幂等：重复调用以首次为准）。
+// 活跃传输/同步期保持 10Hz 流畅刷新；空闲已连接期降频至 1Hz（状态变更立即推送）；
+// 未连接空闲期仅在状态变化时推送（由 handleSSE 15s keepalive 维持探活），大幅降低手机电量与流量开销。
 func (s *Server) startFrameLoop() {
 	s.frameMu.Lock()
 	defer s.frameMu.Unlock()
@@ -269,11 +334,22 @@ func (s *Server) startFrameLoop() {
 	stop := make(chan struct{})
 	s.frameStop = stop
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil && s.log != nil {
+				s.log.Error("状态帧循环异常恢复", "panic", rec)
+			}
+		}()
 		t := time.NewTicker(frameInterval)
 		defer t.Stop()
+		var (
+			lastSentAt      time.Time
+			lastSnapDigest  string
+			lastTasksDigest string
+			tasksRev        uint64
+		)
 		for {
 			select {
-			case <-t.C:
+			case now := <-t.C:
 				// 无任何 SSE 订阅者（浏览器全关仅挂托盘）时直接跳过，避免 10Hz 无意义锁争用
 				s.mu.Lock()
 				hasClients := len(s.clients) > 0
@@ -281,7 +357,34 @@ func (s *Server) startFrameLoop() {
 				if !hasClients {
 					continue
 				}
-				s.collect("st:frame", s.buildFrame())
+				f := s.buildFrame()
+				tDigest := tasksDigest(f.Tasks)
+				tasksChanged := tDigest != lastTasksDigest
+				if tasksChanged {
+					tasksRev++
+				}
+				f.TasksRev = tasksRev
+				sDigest := snapChangeDigest(f.Snap)
+				snapChanged := sDigest != lastSnapDigest
+				active := f.Snap.TransferActive || f.Snap.Sync.Running
+
+				shouldSend := active || snapChanged || tasksChanged
+				if !shouldSend && f.Snap.Connected && now.Sub(lastSentAt) >= idleFrameInterval {
+					shouldSend = true
+				}
+				if !shouldSend {
+					continue
+				}
+				// 任务列表未变化且非空时省略重传全量 tasks（前端见 tasksOmitted=true 保留现有 ui.tasks）；
+				// 若队列刚被清空（tasksChanged && len(f.Tasks)==0），TasksOmitted=false 通知前端清空。
+				if !tasksChanged && len(f.Tasks) > 0 {
+					f.Tasks = nil
+					f.TasksOmitted = true
+				}
+				lastSentAt = now
+				lastSnapDigest = sDigest
+				lastTasksDigest = tDigest
+				s.collect("st:frame", f)
 			case <-stop:
 				return
 			}
@@ -624,6 +727,22 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
 		return s.netMgr.Snapshot(isLocal, s.allowedHosts), nil
 	}))
+	mux.HandleFunc("/api/net/setextrahosts", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
+		var req struct {
+			Hosts []string `json:"hosts"`
+		}
+		if err := decodeJSON(body, &req); err != nil {
+			return nil, err
+		}
+		if s.netMgr == nil {
+			return nil, errors.New("网络管理器未初始化")
+		}
+		if err := s.netMgr.SetExtraHosts(req.Hosts); err != nil {
+			return nil, err
+		}
+		isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
+		return s.netMgr.Snapshot(isLocal, s.allowedHosts), nil
+	}))
 	mux.HandleFunc("/api/net/rotatetoken", s.wrapErr(func(r *http.Request) (any, error) {
 		tok, err := s.rotateAccessToken()
 		if err != nil {
@@ -689,6 +808,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if err != nil {
 			return nil, bind.Wrap(err)
 		}
+		if s.guard != nil && !s.guard.isTrustedLoopback(r) {
+			url = s.guard.signStreamURL(url)
+		}
 		return map[string]string{"url": url}, nil
 	}))
 	mux.HandleFunc("/api/transfer/retry", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
@@ -707,14 +829,28 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if err := decodeJSON(body, &req); err != nil {
 			return nil, err
 		}
-		return s.preview.MediaURL(req.Remote, req.Display)
+		u, err := s.preview.MediaURL(req.Remote, req.Display)
+		if err != nil {
+			return nil, err
+		}
+		if s.guard != nil && !s.guard.isTrustedLoopback(r) {
+			u = s.guard.signStreamURL(u)
+		}
+		return u, nil
 	}))
 	mux.HandleFunc("/api/preview/thumburl", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Remote string }
 		if err := decodeJSON(body, &req); err != nil {
 			return nil, err
 		}
-		return s.preview.ThumbURL(req.Remote)
+		u, err := s.preview.ThumbURL(req.Remote)
+		if err != nil {
+			return nil, err
+		}
+		if s.guard != nil && !s.guard.isTrustedLoopback(r) {
+			u = s.guard.signStreamURL(u)
+		}
+		return u, nil
 	}))
 	mux.HandleFunc("/api/preview/revoke", s.wrapJSON(func(r *http.Request, body []byte) (any, error) {
 		var req struct{ Token string }
@@ -804,15 +940,62 @@ func decodeJSON(body []byte, dst any) error {
 /* ----------------------------------------------------------- SSE 事件 */
 
 // collect 是 appstate.Emit 注入的收集器：事件 → SSE 广播给所有客户端。
+// 高优控制事件（st:locked / st:op-progress）走独立 ctrl 通道，绝不被高频 st:frame 挤丢；
+// st:frame 走最新覆盖策略，慢客户端不会堆积陈旧帧。
 func (s *Server) collect(name string, data any) {
+	ev := event{name: name, data: data}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for ch := range s.clients {
+	for ch, cli := range s.clients {
+		if name != "st:frame" && cli != nil && cli.ctrl != nil {
+			select {
+			case cli.ctrl <- ev:
+			default:
+				// 极端情况下队列满：尝试丢弃最旧的非 locked 控制消息（如 op-progress）保住最新指令
+				select {
+				case old := <-cli.ctrl:
+					if old.name == "st:locked" && name != "st:locked" {
+						select {
+						case cli.ctrl <- old:
+						default:
+						}
+						continue
+					}
+				default:
+				}
+				select {
+				case cli.ctrl <- ev:
+				default:
+				}
+			}
+			continue
+		}
 		select {
-		case ch <- event{name: name, data: data}:
-		default: // 客户端慢，丢弃（帧 10Hz 丢一帧无碍）
+		case ch <- ev:
+		default:
+			// 慢客户端：丢弃最旧一帧并写入最新帧，保证醒来即见最新状态
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- ev:
+			default:
+			}
 		}
 	}
+}
+
+func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev event) error {
+	var dataBytes []byte
+	if ev.data != nil {
+		dataBytes, _ = json.Marshal(ev.data)
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, string(dataBytes)); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -827,9 +1010,10 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	// 禁止 Nginx / 反向代理缓冲 SSE 事件流，保证状态帧与操作进度实时到达
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan event, 64)
+	ch := make(chan event, 8)
+	ctrl := make(chan event, 32)
 	isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
-	client := &sseClient{isLocal: isLocal, done: make(chan struct{})}
+	client := &sseClient{isLocal: isLocal, ctrl: ctrl, done: make(chan struct{})}
 	s.mu.Lock()
 	s.clients[ch] = client
 	s.mu.Unlock()
@@ -839,13 +1023,27 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
-	// 立即发一帧真实快照（前端连上即有数据；不能发空帧——
-	// 前端对每帧 JSON.parse，空 data 会抛异常触发 boot-err）。
-	dataBytes, _ := json.Marshal(s.buildFrame())
-	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", "st:frame", string(dataBytes))
-	flusher.Flush()
+	// 声明浏览器默认重连退避（2 秒），并立即发一帧完整真实快照（带齐终态任务，绝不发空帧）。
+	if _, err := fmt.Fprint(w, "retry: 2000\n\n"); err != nil {
+		return
+	}
+	if err := writeSSEEvent(w, flusher, event{name: "st:frame", data: s.buildFrame()}); err != nil {
+		return
+	}
+
+	keepalive := time.NewTicker(sseKeepaliveEvery)
+	defer keepalive.Stop()
 
 	for {
+		// 优先排空高优控制事件（st:locked / st:op-progress），防止被帧流淹没
+		select {
+		case ev := <-ctrl:
+			if err := writeSSEEvent(w, flusher, ev); err != nil {
+				return
+			}
+			continue
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 			return
@@ -853,18 +1051,67 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-client.done:
 			return
-		case ev := <-ch:
-			var dataBytes []byte
-			if ev.data != nil {
-				dataBytes, _ = json.Marshal(ev.data)
+		case ev := <-ctrl:
+			if err := writeSSEEvent(w, flusher, ev); err != nil {
+				return
 			}
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, string(dataBytes))
+		case ev := <-ch:
+			if err := writeSSEEvent(w, flusher, ev); err != nil {
+				return
+			}
+		case <-keepalive.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
 }
 
 /* ----------------------------------------------------------- 静态前端 */
+
+// staticETag 返回内嵌静态资源的弱 ETag（带引号，如 W/"abcd..."）；
+// distFS 在运行期只读不变，首次计算后缓存到内存。
+func (s *Server) staticETag(rel string) string {
+	s.etagMu.RLock()
+	if tag, ok := s.staticETags[rel]; ok {
+		s.etagMu.RUnlock()
+		return tag
+	}
+	s.etagMu.RUnlock()
+
+	data, err := fs.ReadFile(s.distFS, rel)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	tag := `W/"` + hex.EncodeToString(sum[:12]) + `"`
+	s.etagMu.Lock()
+	if s.staticETags == nil {
+		s.staticETags = make(map[string]string)
+	}
+	s.staticETags[rel] = tag
+	s.etagMu.Unlock()
+	return tag
+}
+
+// matchIfNoneMatch 按 RFC 9110 弱等价规则校验 If-None-Match 请求头。
+func matchIfNoneMatch(header, etag string) bool {
+	if header == "" || etag == "" {
+		return false
+	}
+	norm := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, part := range strings.Split(header, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" {
+			return true
+		}
+		if strings.TrimPrefix(p, "W/") == norm {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *Server) registerStatic(mux *http.ServeMux) {
 	// distFS 已是 frontend/dist 子树（main.go 注入 fs.Sub 后的结果）
@@ -876,15 +1123,25 @@ func (s *Server) registerStatic(mux *http.ServeMux) {
 		rel := strings.TrimPrefix(r.URL.Path, "/")
 		if rel != "" {
 			// 文件存在则直接服务；不存在（SPA 历史路由）回退 index.html。
-			if _, err := fs.Stat(s.distFS, rel); err == nil {
+			if info, err := fs.Stat(s.distFS, rel); err == nil && !info.IsDir() {
 				// 仅对 /assets/* 下带内容 hash 的 Vite 产物设一年 immutable；
-				// .html 禁止缓存，其余无 hash 静态资源（如 brand.png / favicon）走协商缓存。
+				// .html 禁止缓存，其余无 hash 静态资源（如 brand.png / manifest.json）走 ETag 协商缓存。
 				if strings.EqualFold(filepath.Ext(rel), ".html") {
 					w.Header().Set("Cache-Control", "no-store")
-				} else if strings.HasPrefix(rel, "assets/") {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				} else {
-					w.Header().Set("Cache-Control", "no-cache")
+					if strings.HasPrefix(rel, "assets/") {
+						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					} else {
+						w.Header().Set("Cache-Control", "no-cache")
+					}
+					if etag := s.staticETag(rel); etag != "" {
+						w.Header().Set("ETag", etag)
+						if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+							matchIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+							w.WriteHeader(http.StatusNotModified)
+							return
+						}
+					}
 				}
 				serve.ServeHTTP(w, r)
 				return
