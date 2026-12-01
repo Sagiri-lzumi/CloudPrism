@@ -29,10 +29,10 @@
 浏览器（Vue 3 + Vite + TS 前端，内嵌于 exe）
   |
   |- POST  /api/*            JSON API（8 个域：vault/app/files/fs/settings/transfer/preview/net）
-  |- POST  /auth/login|logout 远端访问令牌登录与登出
-  |- GET   /api/events       SSE 事件流（10Hz 状态合帧 + 瞬时事件）
-  |- GET   /s/* /t/* /d/*    媒体流 / 缩略图 / 下载（流式解密代理，与 API 同端口同鉴权闸门）
-  `- GET   /                 静态前端（内嵌 frontend/dist，SPA 历史路由回退 index.html）
+  |- POST  /auth/login|logout 远端访问令牌登录与登出（支持 Accept: application/json 原地提交）
+  |- GET   /api/events       SSE 事件流（活跃期 10Hz / 空闲期 1Hz + 15s keepalive + 高优控制通道）
+  |- GET   /s/* /t/* /d/* /d-zip/* 媒体流 / 缩略图 / 下载 / 流式 Store ZIP 打包下载（支持 ?mt= HMAC 签名）
+  `- GET   /                 静态前端（内嵌 frontend/dist，非 hash 资源附弱 ETag + 304，SPA 回退 index.html）
 ```
 
 - 后端是**纯 HTTP server**（非 Wails/WebView2），主监听器恒定绑定 `127.0.0.1:7840`；端口被占时顺延
@@ -77,9 +77,9 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 
 ---
 
-## 2. 路由总表（61 条）
+## 2. 路由总表（66 条）
 
-> 权限列：`本机` = 仅回环来源可访问（远端即使令牌正确也 403，与 `internal/web/auth.go` `localOnlyPaths` 19 条严格一致）；`默认` = 回环免令牌、非回环需令牌。
+> 权限列：`本机` = 仅回环来源可访问（远端即使令牌正确也 403，与 `internal/web/auth.go` `localOnlyPaths` 21 条严格一致）；`默认` = 回环免令牌、非回环需令牌。
 
 ### 2.1 Vault 域（15）
 
@@ -101,7 +101,7 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 14 | `POST /api/vault/baidusaveauth` | 用 oob code 换 token 落盘 | **本机** |
 | 15 | `POST /api/vault/baiduclearauth` | 清除本地百度凭证 | **本机** |
 
-### 2.2 App 域（4）+ 认证（2）+ 事件（1）
+### 2.2 App 域（5）+ 认证（2）+ 事件（1）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
@@ -109,9 +109,10 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 17 | `POST /api/app/version` | 运行时版本串（Go 版本 + 内嵌前端构建指纹） | 默认 |
 | 18 | `POST /api/app/session` | 查询当前来源是否为本机回环（`{isLocal, hasRemote}`） | 默认 |
 | 19 | `POST /api/app/quit` | 优雅退出进程 | **本机** |
-| 20 | `POST /auth/login` | 令牌登录（校验通过种 HttpOnly Cookie） | 公开（带失败限流） |
-| 21 | `POST /auth/logout` | 清除远端访问 Cookie | 默认 |
-| 22 | `GET /api/events` | SSE 事件流（附 `X-Accel-Buffering: no`） | 默认 |
+| 20 | `POST /api/app/logtail` | 读取最近 32KB 脱敏运行日志（`{content, path}`） | **本机** |
+| 21 | `POST /auth/login` | 令牌登录（校验通过种 HttpOnly Cookie，支持 JSON 原地返回） | 公开（带失败限流） |
+| 22 | `POST /auth/logout` | 清除远端访问 Cookie | 默认 |
+| 23 | `GET /api/events` | SSE 事件流（附 `X-Accel-Buffering: no`、`retry: 2000` 与 15s keepalive） | 默认 |
 
 ### 2.3 Files 域（5）
 
@@ -148,44 +149,48 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 41 | `POST /api/settings/setsyncdir` | 文件夹同步本地目录 | **本机** |
 | 42 | `POST /api/settings/syncnow` | 触发一轮增量同步 | **本机** |
 
-### 2.6 Transfer 域（8）
+### 2.6 Transfer 域（10）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 43 | `POST /api/transfer/upload` | multipart 拖放上传（入队异步） | 默认 |
-| 44 | `POST /api/transfer/scanpaths` | 扫描本机路径生成待上传清单 | **本机** |
-| 45 | `POST /api/transfer/uploadpaths` | 直读本机路径入队上传 | **本机** |
-| 46 | `POST /api/transfer/downloadurl` | 签发浏览器下载 URL（/d/） | 默认 |
-| 47 | `POST /api/transfer/tasks` | 全部任务明细 | 默认 |
-| 48 | `POST /api/transfer/retry` | 重试单个失败任务 | 默认 |
-| 49 | `POST /api/transfer/cancelall` | 取消全部在飞/等待任务 | 默认 |
-| 50 | `POST /api/transfer/clearfinished` | 清空已完成/已取消任务 | 默认 |
+| 44 | `POST /api/transfer/upload` | multipart 拖放/浏览器单文件上传（入队异步，返回 `{enqueued, taskIds}`，平铺重名自动编号） | 默认 |
+| 45 | `POST /api/transfer/scanpaths` | 扫描本机路径生成待上传清单 | **本机** |
+| 46 | `POST /api/transfer/uploadpaths` | 直读本机路径入队上传（返回 `{enqueued, taskIds}`） | **本机** |
+| 47 | `POST /api/transfer/downloadurl` | 签发浏览器下载 URL（`/d/`，远端自动附加 `?mt=` HMAC） | 默认 |
+| 48 | `POST /api/transfer/downloadzip` | 签发多文件流式无压缩 Store ZIP 下载 URL（`/d-zip/`，上限 500 项） | 默认 |
+| 49 | `POST /api/transfer/tasks` | 全部任务明细 | 默认 |
+| 50 | `POST /api/transfer/retry` | 重试单个失败/已取消任务 | 默认 |
+| 51 | `POST /api/transfer/cancel` | 取消单个等待中/传输中任务 | 默认 |
+| 52 | `POST /api/transfer/cancelall` | 取消全部在飞/等待任务 | 默认 |
+| 53 | `POST /api/transfer/clearfinished` | 清空已完成/已取消任务 | 默认 |
 
 ### 2.7 Preview 域（3）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 51 | `POST /api/preview/mediaurl` | 签发媒体流 URL（/s/） | 默认 |
-| 52 | `POST /api/preview/thumburl` | 签发缩略图 URL（/t/） | 默认 |
-| 53 | `POST /api/preview/revoke` | 吊销一个代理令牌 | 默认 |
+| 54 | `POST /api/preview/mediaurl` | 签发媒体流 URL（`/s/`，远端自动附加 `?mt=` HMAC） | 默认 |
+| 55 | `POST /api/preview/thumburl` | 签发缩略图 URL（`/t/`，远端自动附加 `?mt=` HMAC，25s 超时） | 默认 |
+| 56 | `POST /api/preview/revoke` | 吊销一个代理令牌 | 默认 |
 
-### 2.8 Network 域（5）
-
-| # | 路径 | 用途 | 权限 |
-|---|---|---|---|
-| 54 | `POST /api/net/status` | 动态网络管理快照（远端不返回明文 token 与 `?token=` 链接） | 默认 |
-| 55 | `POST /api/net/refresh` | 立即重扫网卡并对账监听器，返回最新快照 | **本机** |
-| 56 | `POST /api/net/apply` | 保存逐网卡规则 `[{iface, enabled, port}]` 并即时热重载监听 | **本机** |
-| 57 | `POST /api/net/removerule` | 删除离线网卡残留规则 | **本机** |
-| 58 | `POST /api/net/rotatetoken` | 重置访问令牌并即时刷新闸门（踢断旧远端 SSE） | **本机** |
-
-### 2.9 媒体流路由（3）
+### 2.8 Network 域（6）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 59 | `GET/HEAD /s/{token}/{display}` | 音视频/图片/PDF/文本流（Range 2MiB 合批 + 预读，无 Range 返回 200 全量） | 默认 |
-| 60 | `GET/HEAD /t/{token}` | 缩略图 JPEG（单次拉取 + 单飞去重 + 失败负缓存） | 默认 |
-| 61 | `GET/HEAD /d/{token}/{display}` | 文件下载（支持 HTTP Range 断点续传，读穿缓存但不回写污染配额） | 默认 |
+| 57 | `POST /api/net/status` | 动态网络管理快照（含 IPv6、`portShifted`、`extraHosts`、`mdnsHost`；远端脱敏） | 默认 |
+| 58 | `POST /api/net/refresh` | 立即重扫网卡并对账监听器，返回最新快照 | **本机** |
+| 59 | `POST /api/net/apply` | 保存逐网卡规则 `[{iface, enabled, port}]` 并即时热重载监听 | **本机** |
+| 60 | `POST /api/net/removerule` | 删除离线网卡残留规则 | **本机** |
+| 61 | `POST /api/net/setextrahosts` | 热更新自定义额外放行域名/端口映射（持久化 `network/extra_hosts`） | **本机** |
+| 62 | `POST /api/net/rotatetoken` | 重置访问令牌并即时刷新闸门（踢断旧远端 SSE 并令旧 `?mt=` 立即作废） | **本机** |
+
+### 2.9 媒体流路由（4）
+
+| # | 路径 | 用途 | 权限 |
+|---|---|---|---|
+| 63 | `GET/HEAD /s/{token}/{display}` | 音视频/图片/PDF/文本流（强 `ETag` + `If-Range`，显式闭区间放宽至 4MiB，支持 `?noprefetch=1`；0B 无 Range 回 200） | 默认 / `?mt=` |
+| 64 | `GET/HEAD /t/{token}` | 缩略图 JPEG（单次拉取 + 单飞去重 + 失败负缓存） | 默认 / `?mt=` |
+| 65 | `GET/HEAD /d/{token}/{display}` | 文件下载（支持 HTTP Range、`ETag` 与 `If-Range` 断点续传，读穿缓存但不回写污染配额） | 默认 / `?mt=` |
+| 66 | `GET/HEAD /d-zip/{token}/{archive}` | 多文件流式无压缩 Store ZIP 打包解密下载（零额外磁盘，每 256KiB 窗口擦除明文） | 默认 / `?mt=` |
 
 ---
 
@@ -517,6 +522,7 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | statsTotal | number | 统计总字节 |
 | statsFiles | number | 统计文件数 |
 | statsFailed | bool | 统计是否失败 |
+| dirSeq | number | 单调递增的远端目录结构变更序号（多设备新建/改名/删改/同步后递增，前端据此联动刷新） |
 
 未连接时 `connected=false`，其余连接相关字段为空/0。
 
@@ -630,7 +636,9 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 ```ts
 interface StateFrame {
   snap: appstate.Snapshot
-  tasks?: appstate.TaskView[]   // 仅在「有在飞传输 或 队列非空」时携带（v1.02 起含删除任务）
+  tasks?: appstate.TaskView[]   // 活跃传输或任务修订变化时携带；tasksOmitted=true 时省略
+  tasksOmitted?: boolean        // 空闲期任务未变时为 true，前端保留既有 ui.tasks 不清空
+  tasksRev?: number             // 任务列表单调修订号
 }
 ```
 
@@ -656,9 +664,13 @@ interface StateFrame {
 |---|---|---|
 | localUrl | string | 本机回环地址（`http://127.0.0.1:<localPort>`；远端来源强制返回空串） |
 | localPort | number | 本机主回环监听端口（远端来源强制返回 `0`） |
+| configuredPort | number | `config.json` 配置的期望主端口（远端为 `0`） |
+| portShifted | bool | 主端口是否因冲突自动顺延（`localPort != configuredPort`） |
 | token | string | 全局访问令牌（远端来源强制返回空串） |
 | activeCount | number | 当前正在监听的非回环地址数 |
 | allowedHosts | string[] | `config.json` 中额外放行的反代/穿透 Host 列表（远端来源强制返回 `[]`） |
+| extraHosts | string[] | 运行期动态配置的自定义放行域名 / 端口映射列表（`network/extra_hosts`） |
+| mdnsHost | string | 本机 `<hostname>.local` 局域网 mDNS 提示主机名（远端为空） |
 | isLocal | bool | 本次请求是否来自受信任本机回环 |
 | interfaces | NicState[] | 本机来源返回全部非回环网卡与离线规则（VPN/组网优先排序）；远端来源仅返回当前正在监听的网卡且清空内部错误细节与带令牌链接 |
 
@@ -745,9 +757,9 @@ interface StateFrame {
 
 ### 7.2 /s/（媒体流）
 
-- `HEAD`：`200` + `Content-Length=明文总量`（播放器探时长用）。
-- 空文件：`206` + `Content-Range: bytes 0-0/0`。
-- 正常：`206` + `Content-Range`，按 Range 逐 256KiB 窗口边解边发；受单次响应上限截断，播放器按续请拼接。
+- `HEAD`：`200` + `Content-Length=明文总量` + 强 `ETag`（播放器探时长与断点校验用）。
+- 空文件（0 字节）：无 Range 返回 `200 OK` + `Content-Length: 0`；带任意 Range 返回 `416` + `Content-Range: bytes */0`（RFC 9110）。
+- 正常：`206` + `Content-Range` + 强 `ETag`，按 RFC 9110 校验 `If-Range`（失配回退 `200` 全量）；按 256KiB 窗口边解边发；开放式 Range 截断 `2MiB`、显式闭区间放宽至 `4MiB`；附加 `?noprefetch=1` 时跳过后台 2MiB 缓存预读（视频封面抽帧用）。
 - `Range` 越界：`416` + `Content-Range: bytes */total`（不回退整文件）。
 - 首窗口失败：`502`（响应头未发）；中途窗口失败：断流（播放器感知 Content-Length 不足自动重试）。
 - `Content-Type` 按**展示名扩展名**推断（`MIMEForDisplayName`）——Chromium `<video>` 强依赖 MIME。
@@ -788,7 +800,7 @@ interface StateFrame {
 | 0b | **Origin 校验**（仅非 GET/HEAD/OPTIONS）：存在 Origin 时须与 Host 同口径；`null`/畸形一律拒绝；缺失放行（curl/托盘等非浏览器客户端）——防 CSRF 盲打 | `403` |
 | 1 | **回环来源永远免令牌**（本机浏览器/托盘/单实例探测零摩擦；配置 `require_auth_for_proxy` 且带反代头时除外） | — |
 | 2 | **非回环必须带令牌**；令牌为空时非回环一律拒绝（fail-closed） | `401`（API 返回 JSON `unauthorized`，页面返回登录页） |
-| 3 | **本机专属端点（19 条）**：`/api/app/quit`、`/api/fs/{drives,dirs,mkdir}`、`/api/transfer/{scanpaths,uploadpaths}`、`/api/files/export`、`/api/settings/{setcache,purgecache,setautolock,setsyncdir,syncnow}`、`/api/vault/{baiduauthurl,baidusaveauth,baiduclearauth}`、`/api/net/{refresh,apply,removerule,rotatetoken}`，远端即使令牌正确也拒绝；另 `/api/vault/open` 与 `/api/vault/connectother` 对远端本地密库仅允许解锁/切换到已登记记录 | `403`（API 路径回 JSON） |
+| 3 | **本机专属端点（21 条）**：`/api/app/{quit,logtail}`、`/api/fs/{drives,dirs,mkdir}`、`/api/transfer/{scanpaths,uploadpaths}`、`/api/files/export`、`/api/settings/{setcache,purgecache,setautolock,setsyncdir,syncnow}`、`/api/vault/{baiduauthurl,baidusaveauth,baiduclearauth}`、`/api/net/{refresh,apply,removerule,setextrahosts,rotatetoken}`，远端即使令牌正确也拒绝；另 `/api/vault/open` 与 `/api/vault/connectother` 对远端本地密库仅允许解锁/切换到已登记记录 | `403`（API 路径回 JSON） |
 
 ### 8.2 令牌呈现
 
