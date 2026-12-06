@@ -123,10 +123,9 @@ func (s *Store) Int(key string, def int) int {
 // SetInt 写入整数（字符串化存储，与 QSettings 一致）。
 func (s *Store) SetInt(key string, v int) { s.Set(key, strconv.Itoa(v)) }
 
-// JSONList 读取「JSON 字符串编码的对象列表」（pending 传输 / 最近密库），
-// 缺失或损坏容错返回空列表（对照 Python pending_transfers / recent_vaults）。
-func (s *Store) JSONList(key string) []map[string]any {
-	raw := s.Get(key, "")
+// jsonListLocked 在持有 s.mu 下解析 JSON 列表键。
+func (s *Store) jsonListLocked(key string) []map[string]any {
+	raw := s.values[key]
 	if raw == "" {
 		return nil
 	}
@@ -137,19 +136,34 @@ func (s *Store) JSONList(key string) []map[string]any {
 	return items
 }
 
-// SetJSONList 把对象列表编码为 JSON 字符串写入；空列表即清空
-// （对照 Python 端空列表写入空串的语义）。
-func (s *Store) SetJSONList(key string, items []map[string]any) {
+// setJSONListLocked 在持有 s.mu 下序列化并写入 JSON 列表键。
+func (s *Store) setJSONListLocked(key string, items []map[string]any) {
 	if len(items) == 0 {
-		s.Set(key, "")
+		s.values[key] = ""
 		return
 	}
 	data, err := json.Marshal(items)
 	if err != nil {
-		s.Set(key, "")
+		s.values[key] = ""
 		return
 	}
-	s.Set(key, string(data))
+	s.values[key] = string(data)
+}
+
+// JSONList 读取「JSON 字符串编码的对象列表」（pending 传输 / 最近密库），
+// 缺失或损坏容错返回空列表（对照 Python pending_transfers / recent_vaults）。
+func (s *Store) JSONList(key string) []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.jsonListLocked(key)
+}
+
+// SetJSONList 把对象列表编码为 JSON 字符串写入；空列表即清空
+// （对照 Python 端空列表写入空串的语义）。
+func (s *Store) SetJSONList(key string, items []map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setJSONListLocked(key, items)
 }
 
 // Sync 原子写盘：先写同目录临时文件再 rename 覆盖，避免写一半崩溃
@@ -179,6 +193,9 @@ func (s *Store) Sync() error {
 	b.WriteByte('}')
 
 	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(dir, ".settings-*.tmp")
 	if err != nil {
 		return err
@@ -253,8 +270,10 @@ func (s *Store) RememberVault(record map[string]any) {
 	rec["last_used"] = nowStamp()
 
 	key := recordKey(rec)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var kept []map[string]any
-	for _, r := range s.JSONList(KeyRecentVaults) {
+	for _, r := range s.jsonListLocked(KeyRecentVaults) {
 		if recordKey(r) != key {
 			kept = append(kept, r)
 		}
@@ -263,18 +282,20 @@ func (s *Store) RememberVault(record map[string]any) {
 	if len(kept) > MaxRecentVaults {
 		kept = kept[:MaxRecentVaults]
 	}
-	s.SetJSONList(KeyRecentVaults, kept)
+	s.setJSONListLocked(KeyRecentVaults, kept)
 }
 
 // ForgetVault 删除指定 key 的记录。对照 settings_store.py:238-241。
 func (s *Store) ForgetVault(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var kept []map[string]any
-	for _, r := range s.JSONList(KeyRecentVaults) {
+	for _, r := range s.jsonListLocked(KeyRecentVaults) {
 		if recordString(r, "key") != key {
 			kept = append(kept, r)
 		}
 	}
-	s.SetJSONList(KeyRecentVaults, kept)
+	s.setJSONListLocked(KeyRecentVaults, kept)
 }
 
 // nowStamp 生成 last_used 时间戳（分钟精度，与 Python strftime 一致）。

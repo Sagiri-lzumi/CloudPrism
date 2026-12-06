@@ -77,8 +77,15 @@ func parseQSettingsINI(r io.Reader) (map[string]string, error) {
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	firstLine := true
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		rawLine := sc.Text()
+		if firstLine {
+			// 兼容带 UTF-8 BOM 的旧版 INI 文件，防止首行 [section] 解析失败
+			rawLine = strings.TrimPrefix(rawLine, "\uFEFF")
+			firstLine = false
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
 			continue
 		}

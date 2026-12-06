@@ -91,8 +91,8 @@ func LanTokenFile() string {
 //
 // 不用系统 %TEMP%：部分沙箱/受管环境下 %TEMP% 的 ACL 不完整，创建临时
 // 文件会遭拒绝访问；改落产品自己管理的数据目录，跟随程序目录整体迁移。
-// create=true 时确保目录存在；创建失败返回 ok=false，调用方退回系统
-// 默认临时目录（对齐 Python 端返回 None 的语义）。
+// create=true 时确保目录存在；创建失败返回 ok=false，调用方报错或降级，
+// 绝不回退到系统 %TEMP%（遵守便携化与明文不落系统盘红线）。
 func TempDir(create bool) (dir string, ok bool) {
 	d := filepath.Join(DataDir(), "tmp")
 	if create {

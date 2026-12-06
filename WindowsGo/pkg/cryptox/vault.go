@@ -118,6 +118,7 @@ func CreateMarker(meta VaultMetadata, masterPassword string, recoveryBlob []byte
 	}
 
 	key := DeriveKey(masterPassword, meta.Salt)
+	defer clear(key[:])
 
 	// 名称截断防御：先按【字符数】截到上限，再 UTF-8 编码。
 	// Python 的 meta.name[:32] 是字符切片；Go 若按字节截会切坏多字节字符，
@@ -126,6 +127,7 @@ func CreateMarker(meta VaultMetadata, masterPassword string, recoveryBlob []byte
 
 	// 内部明文：标志 + 协议版本 + 保留 + 校验魔数 + 名称字段
 	inner := make([]byte, 0, vaultInnerHeadLen+len(nameBytes))
+	defer clear(inner)
 	if meta.FilenameEnc {
 		inner = append(inner, 0x01)
 	} else {
@@ -215,6 +217,7 @@ func VerifyMarker(fileBytes []byte, masterPassword string) (*VaultMetadata, erro
 	}
 
 	key := DeriveKey(masterPassword, salt)
+	defer clear(key[:])
 	gcm, err := NewGCM16(key[:])
 	if err != nil {
 		return nil, err
@@ -223,6 +226,7 @@ func VerifyMarker(fileBytes []byte, masterPassword string) (*VaultMetadata, erro
 	if err != nil {
 		return nil, ErrVaultPassword // GCM 标签校验失败 = 主密码错误
 	}
+	defer clear(inner)
 
 	// 内部明文至少要装得下 flag(1) + ProtocolVersion(4)。
 	// Python 侧此处直接下标访问 inner[0] 与 inner[1:5]，载荷过短会抛未捕获的
@@ -283,14 +287,17 @@ func BuildRecoveryBlob(recoverySecret []byte, masterPassword string) ([]byte, er
 // 仅供黄金向量测试与 Python 侧输出对拍（测试与被测代码同包，故不导出）。
 func buildRecoveryBlobWithSalt(recoverySecret []byte, masterPassword string, rsalt []byte) ([]byte, error) {
 	rkey := DeriveKeyRaw(recoverySecret, rsalt)
+	defer clear(rkey[:])
 	gcm, err := NewGCM16(rkey[:]) // 恢复块同样是 16 字节 nonce
 	if err != nil {
 		return nil, err
 	}
 
-	blob := make([]byte, 0, len(rsalt)+len(masterPassword)+protocol.GCMTagLen)
+	pwBytes := []byte(masterPassword)
+	defer clear(pwBytes)
+	blob := make([]byte, 0, len(rsalt)+len(pwBytes)+protocol.GCMTagLen)
 	blob = append(blob, rsalt...)
-	return gcm.Seal(blob, rsalt, []byte(masterPassword), nil), nil
+	return gcm.Seal(blob, rsalt, pwBytes, nil), nil
 }
 
 // DecryptRecoveryBlob 凭恢复码随机密钥解密恢复块，还原主密码。
@@ -309,6 +316,7 @@ func DecryptRecoveryBlob(blob, recoverySecret []byte) (string, error) {
 	body := blob[protocol.SaltLen:] // 密文 ‖ 标签
 
 	rkey := DeriveKeyRaw(recoverySecret, rsalt)
+	defer clear(rkey[:])
 	gcm, err := NewGCM16(rkey[:])
 	if err != nil {
 		return "", err
@@ -317,6 +325,7 @@ func DecryptRecoveryBlob(blob, recoverySecret []byte) (string, error) {
 	if err != nil {
 		return "", ErrRecoverySecret
 	}
+	defer clear(password)
 	if !utf8.Valid(password) {
 		return "", ErrRecoveryFormat
 	}

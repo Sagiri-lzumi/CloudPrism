@@ -293,3 +293,17 @@ func TestProgressCallbackPanicSafety(t *testing.T) {
 		t.Fatalf("回调 panic 不应中断流程: %v", err)
 	}
 }
+
+// TestOpenWithRecoveryMissingVaultReturnsErrBadRecovery 回归防线（MED-06）：
+// 目标位置无密库时 OpenWithRecovery 必须返回 ErrBadRecovery（非 ErrNoVault），
+// 隐藏密库存在性并确保进入恢复码防爆破限流。
+func TestOpenWithRecoveryMissingVaultReturnsErrBadRecovery(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newLocalManager(t)
+	secret := make([]byte, protocol.RecoverySecretLen)
+	code := EncodeRecoveryCode(secret)
+	_, _, err := m.OpenWithRecovery(ctx, code, "", nil)
+	if !errors.Is(err, ErrBadRecovery) {
+		t.Fatalf("无密库时 OpenWithRecovery 应返回 ErrBadRecovery，实得 %v", err)
+	}
+}

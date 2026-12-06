@@ -24,8 +24,8 @@ import (
 const (
 	// DefaultPort 默认监听端口（历史值 7840，保持不变）。
 	DefaultPort = 7840
-	// DefaultHost 默认监听地址：仅本机。
-	// 局域网档开启时由 main.go 改为 0.0.0.0（见 listen/lan 设置）。
+	// DefaultHost 默认主监听地址：恒定仅本机回环。
+	// 非回环网卡监听由「网络管理」（network/nic_rules）按网卡动态热启停。
 	DefaultHost = "127.0.0.1"
 	// DefaultPortRange 默认顺延范围：DefaultPort 起共这么多个端口。
 	DefaultPortRange = 10

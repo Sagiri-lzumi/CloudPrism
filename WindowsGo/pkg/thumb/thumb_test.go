@@ -3,7 +3,9 @@ package thumb
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -405,5 +407,44 @@ func TestCachePutIfGenSkipsAfterClear(t *testing.T) {
 
 	if got := c.Get("album/pic.cpenc"); got != nil {
 		t.Fatalf("Clear 后的过期 putIfGen 不应回写旧缩略图，实得 %d 字节", len(got))
+	}
+}
+
+// TestMakeThumbnailBlocksDecompressionBombAndCapsHeight 回归防线（HIGH-03）：
+//  1. 声明 30000×30000 尺寸的微型 PNG 头部必须在 DecodeConfig 阶段直接拒收，绝不分配数 GB 内存；
+//  2. 窄长图（如 192×3000）必须等比缩放至 ThumbMaxHeight 以内，避免跳过缩放致白底画布暴涨。
+func TestMakeThumbnailBlocksDecompressionBombAndCapsHeight(t *testing.T) {
+	// 构造合法 PNG 签名 + IHDR（宽 30000，高 30000）
+	var bomb bytes.Buffer
+	bomb.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], 30000)
+	binary.BigEndian.PutUint32(ihdr[4:8], 30000)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 6 // RGBA
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ihdr)))
+	bomb.Write(lenBuf[:])
+	bomb.WriteString("IHDR")
+	bomb.Write(ihdr)
+	crc := crc32.NewIEEE()
+	crc.Write([]byte("IHDR"))
+	crc.Write(ihdr)
+	var crcBuf [4]byte
+	binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+	bomb.Write(crcBuf[:])
+
+	if _, err := MakeThumbnail(bomb.Bytes()); err == nil {
+		t.Fatal("30000×30000 解压炸弹应被尺寸上限拒绝")
+	}
+
+	// 窄长图（192×2048）：应缩放到高度 <= ThumbMaxHeight（1024）
+	tallOut, err := MakeThumbnail(encodePNG(t, 192, 2048))
+	if err != nil {
+		t.Fatalf("窄长图生成缩略图失败: %v", err)
+	}
+	w, h := decodeJPEGBounds(t, tallOut)
+	if h > ThumbMaxHeight || w != 96 || h != ThumbMaxHeight {
+		t.Fatalf("192×2048 应等比缩放到 96×%d，实得 %dx%d", ThumbMaxHeight, w, h)
 	}
 }

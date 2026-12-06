@@ -30,7 +30,7 @@ func (fakeDPAPI) Unprotect(d []byte) ([]byte, error) {
 
 func (fakeDPAPI) Scheme() string { return "DPAPI" }
 
-// failProtector 模拟「有 DPAPI 能力但加密失败」，验证自动降级 PLAIN。
+// failProtector 模拟「有 DPAPI 能力但加密失败」，验证 fail-closed 绝不降级明文。
 type failProtector struct{}
 
 func (failProtector) Protect([]byte) ([]byte, error)     { return nil, os.ErrInvalid }

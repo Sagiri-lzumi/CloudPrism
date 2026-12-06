@@ -246,6 +246,7 @@ func (m *Manager) CreateWithRecovery(ctx context.Context, masterPassword string,
 	if err != nil {
 		return nil, "", err
 	}
+	defer clear(secret)
 	code := EncodeRecoveryCode(secret)
 
 	report(onProgress, "生成恢复码保护块（密钥派生，约需数秒）…")
@@ -299,17 +300,14 @@ func (m *Manager) Open(ctx context.Context, masterPassword, vaultPath string, on
 // 既有恢复码块（v3 尾部）原样保留，重命名不使恢复码失效。
 // 对照 vault_manager.py:208-234。
 func (m *Manager) Rename(ctx context.Context, masterPassword, newName, vaultPath string) (*cryptox.VaultMetadata, error) {
-	meta, err := m.Open(ctx, masterPassword, vaultPath, nil)
-	if err != nil {
-		// Python 端此处抛 VaultError("密码错误或后端无密库…")，
-		// 底层哨兵已含准确分类，直接透传
-		return nil, err
-	}
-
-	// 保留既有恢复码块：旧文件尾部 recovery_len(2B)+blob 原样带回
+	// 单次下载 Marker 同时完成主密码校验与旧恢复块尾部提取，避免重复下载
 	oldData, err := m.downloadMarker(ctx, vaultPath)
 	if err != nil {
 		return nil, err
+	}
+	meta, err := cryptox.VerifyMarker(oldData, masterPassword)
+	if err != nil {
+		return nil, ErrBadPassword
 	}
 	_, tail := cryptox.SplitRecoveryTail(oldData)
 	var blob []byte
@@ -404,6 +402,7 @@ func (m *Manager) GenerateRecoveryCode(ctx context.Context, masterPassword, vaul
 	if err != nil {
 		return "", nil, err
 	}
+	defer clear(secret)
 	code := EncodeRecoveryCode(secret)
 	report(onProgress, "派生保护密钥（约需数秒）…")
 	blob, err := cryptox.BuildRecoveryBlob(secret, masterPassword)
@@ -444,11 +443,13 @@ func (m *Manager) OpenWithRecovery(ctx context.Context, recoveryCode, vaultPath 
 	if err != nil {
 		return nil, "", ErrBadRecovery
 	}
+	defer clear(secret)
 	report(onProgress, "正在载入密库文件…")
 	data, err := m.downloadMarker(ctx, vaultPath)
 	if err != nil {
-		// 仅无密库归 ErrBadRecovery；网络故障/超时/5xx 如实透传，避免误记为恢复码错触发爆破退避
-		if errors.Is(err, storage.ErrNotFound) {
+		// downloadMarker 已将缺失折叠为 ErrNoVault；仅无密库归 ErrBadRecovery
+		// （隐藏存在性并纳入恢复码防爆破限流），网络故障/超时/5xx 如实透传。
+		if errors.Is(err, ErrNoVault) || errors.Is(err, storage.ErrNotFound) {
 			return nil, "", ErrBadRecovery
 		}
 		return nil, "", err

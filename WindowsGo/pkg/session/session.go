@@ -72,7 +72,7 @@ func (s *Session) DeriveKey(salt []byte) ([protocol.KeyLen]byte, error) {
 	s.mu.Unlock()
 
 	defer zeroize(pwCopy)
-	k := cryptox.DeriveKey(string(pwCopy), salt)
+	k := cryptox.DeriveKeyRaw(pwCopy, salt)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

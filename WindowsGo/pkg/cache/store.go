@@ -164,15 +164,28 @@ func Open(opt Options) (*Store, error) {
 
 // prepareDir 建立作用域目录并写入/校验占用标记。
 func (s *Store) prepareDir() error {
-	if err := os.MkdirAll(filepath.Join(s.dir, metaDirName), 0o755); err != nil {
-		return fmt.Errorf("cache: 创建缓存目录失败: %w", err)
-	}
-	marker := filepath.Join(s.dir, metaDirName, markerName)
+	metaDir := filepath.Join(s.dir, metaDirName)
+	marker := filepath.Join(metaDir, markerName)
+	// 先检查目录是否已有非本作用域缓存内容（含 .meta 之外的文件，或既有 .meta 下存在非法的 scope.json）
 	ents, err := os.ReadDir(s.dir)
-	if err == nil && len(ents) > 1 { // 除 .meta 之外还有内容
-		if _, statErr := os.Stat(marker); statErr != nil {
+	hasOther := err == nil && len(ents) > 0 && !(len(ents) == 1 && ents[0].Name() == metaDirName)
+	metaEnts, metaErr := os.ReadDir(metaDir)
+	hasExistingMeta := metaErr == nil && len(metaEnts) > 0
+	if hasOther || hasExistingMeta {
+		raw, rerr := os.ReadFile(marker)
+		if rerr != nil {
 			return fmt.Errorf("cache: 目录 %s 存在非缓存数据，已拒绝作为缓存使用", s.dir)
 		}
+		var mk struct {
+			V     int    `json:"v"`
+			Scope string `json:"scope"`
+		}
+		if jerr := json.Unmarshal(raw, &mk); jerr != nil || mk.V != markerVersion || mk.Scope != s.scope {
+			return fmt.Errorf("cache: 目录 %s 的占用标记无效或不匹配当前作用域，已拒绝作为缓存使用", s.dir)
+		}
+	}
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		return fmt.Errorf("cache: 创建缓存目录失败: %w", err)
 	}
 	body, err := json.Marshal(map[string]any{
 		"v": markerVersion, "scope": s.scope, "chunkSize": s.chunkSize,
@@ -245,7 +258,10 @@ func (s *Store) Close() error {
 
 	for _, e := range list {
 		e.mu.Lock()
-		_ = s.flushMeta(e, true)
+		// 跳过已被并发 Purge/Invalidate/淘汰移除的条目，防止已删 .meta 文件复活落盘
+		if !e.removed {
+			_ = s.flushMeta(e, true)
+		}
 		e.mu.Unlock()
 	}
 	return nil
@@ -679,6 +695,7 @@ func (s *Store) removeLocked(e *entry) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.removed = true
+	e.dirty = false
 
 	// 先按真实占用扣账，再删文件（删完就量不到了）
 	s.total -= s.measure(e.remote, e.meta)
@@ -712,6 +729,9 @@ func (s *Store) RootDir() string {
 func (s *Store) Invalidate(remote string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	if e, ok := s.entries[remote]; ok {
 		s.removeLocked(e) // 内部按 Store.mu → entry.mu 取锁（见 removeLocked）
 	}
@@ -727,6 +747,9 @@ func (s *Store) InvalidatePrefix(prefix string) {
 	sub := prefix + "/"
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	var targets []*entry
 	for rm, e := range s.entries {
 		norm := strings.Trim(rm, "/")
@@ -746,6 +769,10 @@ func (s *Store) InvalidatePrefix(prefix string) {
 // 由 removeLocked 内部按统一锁序取，这里**不能再自己取**（会自锁死）。
 func (s *Store) Purge() error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	remotes := make([]string, 0, len(s.entries))
 	for rm := range s.entries {
 		remotes = append(remotes, rm)
@@ -754,6 +781,10 @@ func (s *Store) Purge() error {
 
 	for _, rm := range remotes {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil
+		}
 		if e, ok := s.entries[rm]; ok {
 			s.removeLocked(e)
 		}

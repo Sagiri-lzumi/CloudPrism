@@ -16,6 +16,7 @@ package thumb
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -38,29 +39,58 @@ import (
 // ThumbWidth 缩略图目标宽度（像素）。高度按源图比例等比得出。
 const ThumbWidth = 192
 
+// ThumbMaxHeight 缩略图输出高度上限（像素），防止窄长图绕过宽度缩放造成超大画布分配。
+const ThumbMaxHeight = 1024
+
 // JPEGQuality 重编码质量（q82 对照 Python QImage 保存的质量档）。
 const JPEGQuality = 82
 
-// decodeAny 按内容解码任意受支持格式（PNG/JPEG/GIF/BMP/WebP）。
+const (
+	// maxDecodeEdge 与 maxDecodePixels 在调用 image.Decode 前由 image.DecodeConfig 校验，
+	// 拦截声明极大尺寸的压缩炸弹（如 30000×30000 或 192×10000000 的 PNG/GIF/WebP），防止 OOM。
+	maxDecodeEdge   = 16384
+	maxDecodePixels = 40_000_000
+)
+
+// decodeAny 按内容解码任意受支持格式（PNG/JPEG/GIF/BMP/WebP），解码前先校验图片尺寸上限。
 func decodeAny(data []byte) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxDecodeEdge || cfg.Height > maxDecodeEdge ||
+		int64(cfg.Width)*int64(cfg.Height) > maxDecodePixels {
+		return nil, fmt.Errorf("thumb: 图片尺寸超出安全上限 (%dx%d)", cfg.Width, cfg.Height)
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	return img, err
 }
 
-// scale192 等比缩放到 ThumbWidth 宽（原图更窄则保持原尺寸，不放大糊图）。
+// scale192 等比缩放到 ThumbWidth × ThumbMaxHeight 包围盒内（原图更小则保持原尺寸，不放大糊图）。
 //
 // draw.BiLinear 双线性采样是质量与耗时的平衡点（列表小图无需 Lanczos）。
 func scale192(src image.Image) image.Image {
 	b := src.Bounds()
-	if b.Dx() <= ThumbWidth {
+	w, h := int64(b.Dx()), int64(b.Dy())
+	if w <= ThumbWidth && h <= ThumbMaxHeight {
 		return src
 	}
-	// 等比缩放：高按宽的比例换算，向下取整到整数
-	h := int64(b.Dy()) * ThumbWidth / int64(b.Dx())
+	if w > ThumbWidth {
+		h = h * ThumbWidth / w
+		w = ThumbWidth
+	}
+	if h > ThumbMaxHeight {
+		w = w * ThumbMaxHeight / h
+		h = ThumbMaxHeight
+	}
+	if w < 1 {
+		w = 1
+	}
 	if h < 1 {
 		h = 1
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, ThumbWidth, int(h)))
+	dst := image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
 	draw.BiLinear.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
 	return dst
 }

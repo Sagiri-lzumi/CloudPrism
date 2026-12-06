@@ -362,6 +362,43 @@ func TestChunkedRemoveDoesNotDeleteRootSibling(t *testing.T) {
 	}
 }
 
+// TestCloseDoesNotResurrectRemovedMetaAndValidatesScopeJSON 回归防线（MED-10）：
+//  1. 已被 Invalidate/removeLocked 删除的脏条目即使残留在 Close 快照里也不得重新落盘 .meta；
+//  2. prepareDir 校验 scope.json 内容与当前作用域匹配，拒绝伪造或跨作用域占用标记。
+func TestCloseDoesNotResurrectRemovedMetaAndValidatesScopeJSON(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(Options{Root: root, Scope: "s1", ChunkMB: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Put("a.cpenc", "a.mp4", 1024, 0, make([]byte, 1024))
+	s.mu.Lock()
+	e := s.entries["a.cpenc"]
+	s.mu.Unlock()
+	metaFile := s.metaPath("a.cpenc")
+	s.Invalidate("a.cpenc")
+	// 模拟已移除条目被重新检查时，Close 不得复活已删 .meta 文件
+	e.mu.Lock()
+	if e.dirty || !e.removed {
+		t.Fatalf("removeLocked 后应置 removed=true, dirty=false，实得 removed=%v dirty=%v", e.removed, e.dirty)
+	}
+	e.mu.Unlock()
+	_ = s.Close()
+	if _, err := os.Stat(metaFile); !os.IsNotExist(err) {
+		t.Fatalf("Close 后不应复活已删条目的元信息文件 %s", metaFile)
+	}
+
+	// 伪造不匹配作用域的 scope.json + 残留文件，Open 应拒绝
+	badRoot := t.TempDir()
+	badScopeDir := filepath.Join(badRoot, "media", "s2")
+	_ = os.MkdirAll(filepath.Join(badScopeDir, metaDirName), 0o755)
+	_ = os.WriteFile(filepath.Join(badScopeDir, "user.txt"), []byte("keep"), 0o644)
+	_ = os.WriteFile(filepath.Join(badScopeDir, metaDirName, markerName), []byte(`{"v":1,"scope":"other"}`), 0o644)
+	if _, err := Open(Options{Root: badRoot, Scope: "s2", ChunkMB: 1}); err == nil {
+		t.Fatal("scope.json 作用域不匹配时 Open 应拒绝接入")
+	}
+}
+
 // itoa 是 strconv.Itoa 的小名，避免测试文件引入额外依赖时的命名冲突。
 func itoa(n int) string {
 	if n < 10 {

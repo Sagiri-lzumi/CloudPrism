@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -223,5 +225,39 @@ func TestForgetVault(t *testing.T) {
 	got := s.JSONList(KeyRecentVaults)
 	if len(got) != 1 || recordString(got[0], "path") == "C:\\v2" {
 		t.Errorf("v2 应被删除，实得 %v", got)
+	}
+}
+
+// TestRememberAndForgetVaultConcurrent 回归防线（MED-08）：
+// 验证并发 RememberVault / ForgetVault 在统一锁保护下不丢失记录、不崩溃。
+func TestRememberAndForgetVaultConcurrent(t *testing.T) {
+	s, _ := newTestStore(t)
+	var wg sync.WaitGroup
+	for i := 0; i < MaxRecentVaults; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			s.RememberVault(map[string]any{
+				"backend_type": "local",
+				"path":         "C:\\vault_" + itoa(idx),
+			})
+		}(i)
+	}
+	wg.Wait()
+	got := s.JSONList(KeyRecentVaults)
+	if len(got) != MaxRecentVaults {
+		t.Fatalf("并发写入 %d 条不重复记录后应全部保留，实得 %d", MaxRecentVaults, len(got))
+	}
+}
+
+// TestParseQSettingsINIWithUTF8BOM 验证首行带 UTF-8 BOM 的 INI 仍能正确识别 [section]。
+func TestParseQSettingsINIWithUTF8BOM(t *testing.T) {
+	ini := "\uFEFF[appearance]\ntheme_index=2\n"
+	kv, err := parseQSettingsINI(strings.NewReader(ini))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kv["appearance/theme_index"] != "2" {
+		t.Fatalf("BOM 首行 section 解析失败: %+v", kv)
 	}
 }

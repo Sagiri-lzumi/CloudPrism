@@ -38,6 +38,7 @@ func DeriveKeyRaw(password, salt []byte) [protocol.KeyLen]byte {
 		panic("cryptox: PBKDF2 参数非法: " + err.Error())
 	}
 
+	defer clear(dk)
 	copy(key[:], dk)
 	return key
 }

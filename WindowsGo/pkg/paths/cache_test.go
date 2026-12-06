@@ -47,7 +47,7 @@ func TestEnsureCacheDir(t *testing.T) {
 
 // TestSubCacheDirs 缩略图与媒体缓存共用同一根目录下的固定子目录。
 func TestSubCacheDirs(t *testing.T) {
-	root := filepath.Join("D:", "cp", "cache")
+	root := filepath.Join(`D:\`, "cp", "cache")
 	if got, want := ThumbCacheDir(root), filepath.Join(root, "thumbs"); got != want {
 		t.Errorf("ThumbCacheDir = %q，期望 %q", got, want)
 	}
@@ -60,15 +60,21 @@ func TestSubCacheDirs(t *testing.T) {
 func TestForbiddenCacheDir(t *testing.T) {
 	tmp := t.TempDir()
 	appdata := filepath.Join(tmp, "AppData", "Roaming")
-	t.Setenv("TEMP", tmp)
-	t.Setenv("TMP", tmp)
+	localAppData := filepath.Join(tmp, "AppData", "Local")
+	tmpAlt := filepath.Join(tmp, "AltTmp")
+	pf86 := filepath.Join(tmp, "Program Files (x86)")
+	winDir := filepath.Join(tmp, "WinDir")
+	progData := filepath.Join(tmp, "ProgramData")
+
+	t.Setenv("TEMP", filepath.Join(tmp, "TempDir"))
+	t.Setenv("TMP", tmpAlt)
 	t.Setenv("APPDATA", appdata)
-	t.Setenv("LOCALAPPDATA", filepath.Join(tmp, "AppData", "Local"))
+	t.Setenv("LOCALAPPDATA", localAppData)
 	t.Setenv("ProgramFiles", filepath.Join(tmp, "Program Files"))
-	t.Setenv("ProgramFiles(x86)", filepath.Join(tmp, "Program Files (x86)"))
+	t.Setenv("ProgramFiles(x86)", pf86)
 	t.Setenv("SystemRoot", filepath.Join(tmp, "Windows"))
-	t.Setenv("windir", filepath.Join(tmp, "Windows"))
-	t.Setenv("ProgramData", filepath.Join(tmp, "ProgramData"))
+	t.Setenv("windir", winDir)
+	t.Setenv("ProgramData", progData)
 	t.Setenv("USERPROFILE", filepath.Join(tmp, "Users", "me"))
 
 	cases := []struct {
@@ -76,21 +82,25 @@ func TestForbiddenCacheDir(t *testing.T) {
 		dir     string
 		blocked bool
 	}{
-		{"系统临时目录", filepath.Join(tmp, "cloudprism_cache"), false},
-		{"临时目录子路径", filepath.Join(tmp, "a", "b", "cache"), false},
-		{"漫游配置目录", filepath.Join(appdata, "CloudPrism"), false},
-		{"系统目录", filepath.Join(tmp, "Windows", "Temp"), false},
-		{"程序目录", filepath.Join(tmp, "Program Files", "CloudPrism"), false},
-		{"用户目录", filepath.Join(tmp, "Users", "me", "cache"), false},
-		{"独立盘位（放行）", filepath.Join("D:", "CloudPrismCache"), true},
+		{"系统临时目录 TEMP", filepath.Join(tmp, "TempDir", "cloudprism_cache"), true},
+		{"系统临时目录 TMP", filepath.Join(tmpAlt, "a", "b", "cache"), true},
+		{"漫游配置目录 APPDATA", filepath.Join(appdata, "CloudPrism"), true},
+		{"本地配置目录 LOCALAPPDATA", filepath.Join(localAppData, "CloudPrism"), true},
+		{"系统目录 SystemRoot", filepath.Join(tmp, "Windows", "Temp"), true},
+		{"系统目录 windir", filepath.Join(winDir, "cache"), true},
+		{"程序目录 ProgramFiles", filepath.Join(tmp, "Program Files", "CloudPrism"), true},
+		{"程序目录 ProgramFiles(x86)", filepath.Join(pf86, "CloudPrism"), true},
+		{"系统数据目录 ProgramData", filepath.Join(progData, "CloudPrism"), true},
+		{"用户目录 USERPROFILE", filepath.Join(tmp, "Users", "me", "cache"), true},
+		{"独立盘位（放行）", filepath.Join(`D:\`, "CloudPrismCache"), false},
 	}
 	for _, c := range cases {
 		got := ForbiddenCacheDir(c.dir)
-		if c.blocked && got != "" {
-			t.Fatalf("%s 应被拒绝，实得原因 %q", c.name, got)
+		if c.blocked && got == "" {
+			t.Fatalf("%s 应被拒绝（%s），却被放行", c.name, c.dir)
 		}
-		if !c.blocked && got == "" {
-			t.Fatalf("%s 应被放行（%s）", c.name, c.dir)
+		if !c.blocked && got != "" {
+			t.Fatalf("%s 应被放行（%s），实得拒绝原因 %q", c.name, c.dir, got)
 		}
 	}
 	if why := ForbiddenCacheDir(""); why != "" {
@@ -100,14 +110,14 @@ func TestForbiddenCacheDir(t *testing.T) {
 
 // TestWithin 前缀相似不等于包含（C:\TempX 不应被当作 C:\Temp 之下）。
 func TestWithin(t *testing.T) {
-	base := filepath.Join("C:", "Temp")
-	if within(base, filepath.Join("C:", "Temp")) != true {
+	base := filepath.Join(`C:\`, "Temp")
+	if within(base, filepath.Join(`C:\`, "Temp")) != true {
 		t.Fatal("同路径应判定为包含")
 	}
-	if within(base, filepath.Join("C:", "TempX")) {
+	if within(base, filepath.Join(`C:\`, "TempX")) {
 		t.Fatal("相似前缀不应判定为包含")
 	}
-	if within(base, filepath.Join("D:", "Temp", "x")) {
+	if within(base, filepath.Join(`D:\`, "Temp", "x")) {
 		t.Fatal("不同盘符不应判定为包含")
 	}
 }
