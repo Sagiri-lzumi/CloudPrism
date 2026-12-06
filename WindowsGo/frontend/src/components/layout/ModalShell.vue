@@ -84,6 +84,8 @@ const active = ref(false) // 本模态当前是否已入栈
 
 /** 打开前的焦点落点：关闭时归还，避免焦点丢到 body。 */
 let opener: HTMLElement | null = null
+/** 本次入栈压入的浏览器历史哨兵 ID，关闭或卸载时精准弹出。 */
+let overlayHistoryId = 0
 
 /** 移动端软键盘弹起时跟随 visualViewport 收缩遮罩高度并贴顶防遮挡（M2-2）。 */
 const vvHeight = ref(0)
@@ -159,7 +161,7 @@ function enter() {
   depth.value = pushModal(id, () => {
     if (props.esc) emit('close')
   })
-  pushOverlayHistory('modal')
+  overlayHistoryId = pushOverlayHistory('modal')
   window.addEventListener('keydown', onWindowKey)
   syncVisualViewport()
   window.visualViewport?.addEventListener('resize', syncVisualViewport)
@@ -186,7 +188,11 @@ function leave() {
   vvHeight.value = 0
   vvTop.value = 0
   popModal(id)
-  popOverlayHistory('modal')
+  if (overlayHistoryId > 0) {
+    const hid = overlayHistoryId
+    overlayHistoryId = 0
+    popOverlayHistory('modal', hid)
+  }
   // depth 故意不复位：离场过渡期间仍维持原层级，免得淡出时突然掉到最底层
   // 归还焦点：打开者可能已随页面切换卸载，必须确认它仍在文档里
   if (opener && document.contains(opener)) opener.focus()

@@ -4,16 +4,43 @@
 import {extOf} from './format'
 
 /** 可内嵌流式播放的视频扩展名（大小写不敏感，比对时已小写，与后端 mime.go 对齐） */
-export const VIDEO_EXTS = ['.mp4', '.m4v', '.mkv', '.avi', '.mov', '.webm', '.flv', '.3gp']
+export const VIDEO_EXTS = [
+  '.mp4',
+  '.m4v',
+  '.mkv',
+  '.avi',
+  '.mov',
+  '.webm',
+  '.flv',
+  '.3gp',
+  '.ts',
+  '.m2ts',
+  '.wmv',
+  '.mpg',
+  '.mpeg',
+]
 
 /** 可内嵌播放的音频扩展名（与后端 mime.go 对齐） */
 export const AUDIO_EXTS = ['.mp3', '.flac', '.wav', '.aac', '.ogg', '.oga', '.opus', '.m4a']
 
-/** 可请求加密缩略图并展示的图片扩展名（覆盖 iOS HEIC/HEIF 与 AVIF 现代图片） */
-export const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.avif', '.heic', '.heif']
+/** 可请求加密缩略图并展示的图片扩展名（覆盖 iOS HEIC/HEIF、AVIF 与 TIFF/ICO） */
+export const IMAGE_EXTS = [
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.bmp',
+  '.webp',
+  '.avif',
+  '.heic',
+  '.heif',
+  '.tif',
+  '.tiff',
+  '.ico',
+]
 
-/** 可代理拉取并纯文本渲染的扩展名 */
-export const TEXT_EXTS = ['.txt', '.md', '.log', '.json', '.xml', '.csv']
+/** 可代理拉取并纯文本渲染的扩展名（含外挂字幕 .srt/.vtt） */
+export const TEXT_EXTS = ['.txt', '.md', '.log', '.json', '.xml', '.csv', '.srt', '.vtt']
 
 /** 交给浏览器内置阅读器内嵌翻阅的扩展名（/s/ 以 application/pdf 内联输出） */
 export const DOC_EXTS = ['.pdf']

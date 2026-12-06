@@ -8,6 +8,7 @@
 import {computed, ref, watch} from 'vue'
 import type {appstate} from '../types/appstate'
 import {ui, listDir} from '../lib/store'
+import {pushNavHistory} from '../lib/history'
 import {Files, unwrap} from '../lib/api'
 import {showError} from '../lib/toast'
 import Icon from '../components/fluent/Icon.vue'
@@ -171,9 +172,15 @@ async function open(node: TreeNode) {
   // 先列目录成功再改面包屑：反过来（先改 crumbs 再 await）时若 listDir 失败，
   // 面包屑指向新目录而文件区还是旧目录，两者错位（listDir 内部捕获异常返回
   // null，代际过期也返回 null —— 那意味着更新的 listDir 已接管，同样不该写）
+  // 先在 listDir 之前快照面包屑链：若拉取期间 treeVersion/resetTreeAndReload() 重建子树，
+  // 结束后树节点尚未恢复时仍可回退到该快照，避免面包屑退化成根目录。
+  const gen = treeGen
+  const fallbackCrumbs = buildCrumbs(root.value, node.remote)
   const res = await listDir(node.remote)
   if (res === null) return
-  ui.crumbs = buildCrumbs(root.value, node.remote)
+  const freshCrumbs = gen === treeGen ? buildCrumbs(root.value, node.remote) : []
+  ui.crumbs = freshCrumbs.length > 0 || node.remote === '' ? freshCrumbs : fallbackCrumbs
+  pushNavHistory('files', node.remote, ui.crumbs)
 }
 
 function buildCrumbs(node: TreeNode, target: string): Array<{label: string; remote: string}> {

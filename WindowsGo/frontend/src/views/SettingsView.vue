@@ -896,7 +896,7 @@ function readBuild() {
     <!-- 本机运行日志尾部查看弹窗（仅本机 127.0.0.1 可用） -->
     <ModalShell
       :open="logOpen"
-      title="运行日志（最近 32KB）"
+      title="运行日志（最近 64KB）"
       :sub="logPath || 'data/logs/cloudprism.log'"
       icon="document"
       :width="720"

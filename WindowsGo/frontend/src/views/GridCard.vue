@@ -53,6 +53,7 @@ const up = computed(() => props.upload ?? null)
 
 // 触屏长按手势（仅 touch 指针触发，滑动超过 10px 立即取消，不干扰正常滚动）
 let lpTimer: ReturnType<typeof setTimeout> | null = null
+let lpSuppressTimer: ReturnType<typeof setTimeout> | null = null
 let lpStartX = 0
 let lpStartY = 0
 let suppressNextClick = false
@@ -64,15 +65,34 @@ function clearLongPress() {
   }
 }
 
+function clearSuppressClick() {
+  suppressNextClick = false
+  if (lpSuppressTimer) {
+    clearTimeout(lpSuppressTimer)
+    lpSuppressTimer = null
+  }
+}
+
+function armSuppressClick() {
+  clearSuppressClick()
+  suppressNextClick = true
+  // 兜底自动复位：部分移动浏览器长按后因手势取消/菜单中断不会派发后续 click，防吞掉下次轻触
+  lpSuppressTimer = setTimeout(() => {
+    suppressNextClick = false
+    lpSuppressTimer = null
+  }, 900)
+}
+
 function onTouchPointerDown(ev: PointerEvent) {
   if (up.value || ev.pointerType !== 'touch') return
   if ((ev.target as HTMLElement | null)?.closest?.('button')) return
   clearLongPress()
+  clearSuppressClick()
   lpStartX = ev.clientX
   lpStartY = ev.clientY
   lpTimer = setTimeout(() => {
     lpTimer = null
-    suppressNextClick = true
+    armSuppressClick()
     try {
       navigator.vibrate?.(12)
     } catch {
@@ -93,7 +113,7 @@ function onTouchPointerMove(ev: PointerEvent) {
 function onSelect(ev: MouseEvent) {
   if (up.value) return
   if (suppressNextClick) {
-    suppressNextClick = false
+    clearSuppressClick()
     return
   }
   emit('select', ev, props.entry)
@@ -240,6 +260,7 @@ function onThumbErr() {
 onBeforeUnmount(() => {
   disposed = true
   clearLongPress()
+  clearSuppressClick()
   observer?.disconnect()
   observer = null
   releaseMedia()

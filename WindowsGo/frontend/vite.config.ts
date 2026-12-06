@@ -14,12 +14,14 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
-    // 前端仍用相对路径请求，这里把 API/SSE/媒体流代理到后端实际端口。
+    // 前端仍用相对路径请求，这里把 API/SSE/媒体流/打包下载/远端登录代理到后端实际端口。
     proxy: {
       '/api': {target: backendOrigin, changeOrigin: true},
       '/s/': {target: backendOrigin, changeOrigin: true},
       '/t/': {target: backendOrigin, changeOrigin: true},
       '/d/': {target: backendOrigin, changeOrigin: true},
+      '/d-zip/': {target: backendOrigin, changeOrigin: true},
+      '/auth/': {target: backendOrigin, changeOrigin: true},
     },
   },
 })

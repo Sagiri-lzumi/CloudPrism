@@ -238,6 +238,7 @@ function onItemClick(ev: MouseEvent, e: appstate.FileEntry) {
 
 // 列表行触屏长按 480ms 进入多选模式（与 GridCard 保持完全一致的手感）
 let rowLpTimer: ReturnType<typeof setTimeout> | null = null
+let rowSuppressTimer: ReturnType<typeof setTimeout> | null = null
 let rowLpStartX = 0
 let rowLpStartY = 0
 let rowSuppressClick = false
@@ -249,15 +250,34 @@ function clearRowLongPress() {
   }
 }
 
+function clearRowSuppressClick() {
+  rowSuppressClick = false
+  if (rowSuppressTimer) {
+    clearTimeout(rowSuppressTimer)
+    rowSuppressTimer = null
+  }
+}
+
+function armRowSuppressClick() {
+  clearRowSuppressClick()
+  rowSuppressClick = true
+  // 兜底自动复位：防止触屏手势被中断未触发 click 时吞掉下次点击
+  rowSuppressTimer = setTimeout(() => {
+    rowSuppressClick = false
+    rowSuppressTimer = null
+  }, 900)
+}
+
 function onRowTouchDown(ev: PointerEvent, e: appstate.FileEntry) {
   if (ev.pointerType !== 'touch') return
   if ((ev.target as HTMLElement | null)?.closest?.('button')) return
   clearRowLongPress()
+  clearRowSuppressClick()
   rowLpStartX = ev.clientX
   rowLpStartY = ev.clientY
   rowLpTimer = setTimeout(() => {
     rowLpTimer = null
-    rowSuppressClick = true
+    armRowSuppressClick()
     try {
       navigator.vibrate?.(12)
     } catch {
@@ -276,7 +296,7 @@ function onRowTouchMove(ev: PointerEvent) {
 
 function onRowClick(ev: MouseEvent, e: appstate.FileEntry) {
   if (rowSuppressClick) {
-    rowSuppressClick = false
+    clearRowSuppressClick()
     return
   }
   onItemClick(ev, e)
@@ -367,6 +387,7 @@ function splitEnd() {
 // 不主动摘掉的话 splitMove 会一直挂在 window 上对每个 mousemove 空跑
 onBeforeUnmount(() => {
   clearRowLongPress()
+  clearRowSuppressClick()
   window.removeEventListener('pointermove', splitMove)
   window.removeEventListener('pointerup', splitEnd)
 })

@@ -30,6 +30,8 @@ const modalId = Symbol('lightbox')
 const depth = ref(0)
 const rootEl = ref<HTMLElement>()
 let opener: HTMLElement | null = null
+let active = false
+let overlayHistoryId = 0
 // 与 ModalShell 共用 --z-modal + 栈层级口径，避免硬编码 1500 与 CSS token 脱节
 const zIndex = computed(() => `calc(var(--z-modal) + ${depth.value * 10})`)
 
@@ -47,6 +49,7 @@ let panBaseX = 0
 let panBaseY = 0
 // M2-9：多指追踪表（双指捏合缩放 + 未放大单指左右滑切图 + 防滑动抬手误关灯箱）
 const activePointers = new Map<number, {x: number; y: number}>()
+const capturedPointers = new Set<number>()
 let pinchStartDist = 0
 let pinchStartScale = 1
 let pinchStartMidX = 0
@@ -55,6 +58,8 @@ let swipeStartX = 0
 let swipeStartY = 0
 let swipeActive = false
 let suppressBackdropClick = false
+// 仅当指针按下位置本身就是暗色画布背景（非图片主体）时，单击才允许关闭灯箱
+let pointerDownOnStage = false
 
 function resetTransform() {
   scale.value = 1
@@ -99,13 +104,40 @@ function twoPointerMetrics(): {dist: number; midX: number; midY: number} | null 
   }
 }
 
+function capturePointer(el: HTMLElement | null, id: number) {
+  if (!el || capturedPointers.has(id)) return
+  try {
+    el.setPointerCapture?.(id)
+    capturedPointers.add(id)
+  } catch {
+    /* 指针已释放时静默忽略 */
+  }
+}
+
+function releasePointer(el: HTMLElement | null, id: number) {
+  if (!capturedPointers.has(id)) return
+  capturedPointers.delete(id)
+  try {
+    el?.releasePointerCapture?.(id)
+  } catch {
+    /* 已自动释放时静默忽略 */
+  }
+}
+
 function onPointerDown(e: PointerEvent) {
   // 点击左右切换箭头或错误区下载按钮时交给按钮自身，不进入手势状态机
   if ((e.target as HTMLElement | null)?.closest?.('button')) return
+  const stage = e.currentTarget as HTMLElement | null
+  if (activePointers.size === 0) {
+    pointerDownOnStage = e.target === e.currentTarget
+  }
   activePointers.set(e.pointerId, {x: e.clientX, y: e.clientY})
-  ;(e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId)
 
+  // 不在单指按下时立刻 setPointerCapture：否则浏览器会把 click/dblclick 重定向到 .lb-stage，
+  // 导致单击图片触发 @click.self 误关灯箱且双击 <img> 无法触发 2x 缩放。
+  // 仅在真正进入双指捏合或单指滑动超过阈值后再懒捕获指针。
   if (activePointers.size === 2) {
+    for (const pid of activePointers.keys()) capturePointer(stage, pid)
     const m = twoPointerMetrics()!
     pinchStartDist = Math.max(10, m.dist)
     pinchStartScale = scale.value
@@ -116,6 +148,7 @@ function onPointerDown(e: PointerEvent) {
     panning.value = true
     swipeActive = false
     suppressBackdropClick = true
+    pointerDownOnStage = false
     return
   }
 
@@ -140,6 +173,7 @@ function onPointerDown(e: PointerEvent) {
 function onPointerMove(e: PointerEvent) {
   if (!activePointers.has(e.pointerId)) return
   activePointers.set(e.pointerId, {x: e.clientX, y: e.clientY})
+  const stage = e.currentTarget as HTMLElement | null
 
   if (activePointers.size >= 2) {
     const m = twoPointerMetrics()
@@ -155,16 +189,23 @@ function onPointerMove(e: PointerEvent) {
   if (panning.value && scale.value > 1) {
     const dx = e.clientX - panStartX
     const dy = e.clientY - panStartY
-    if (Math.hypot(dx, dy) > 4) suppressBackdropClick = true
+    if (Math.hypot(dx, dy) > 4) {
+      suppressBackdropClick = true
+      capturePointer(stage, e.pointerId)
+    }
     tx.value = panBaseX + dx
     ty.value = panBaseY + dy
   } else if (swipeActive) {
     const dx = e.clientX - swipeStartX
-    if (Math.abs(dx) > 12) suppressBackdropClick = true
+    if (Math.abs(dx) > 12) {
+      suppressBackdropClick = true
+      capturePointer(stage, e.pointerId)
+    }
   }
 }
 
 function onPointerUp(e: PointerEvent) {
+  releasePointer(e.currentTarget as HTMLElement | null, e.pointerId)
   const pt = activePointers.get(e.pointerId)
   activePointers.delete(e.pointerId)
 
@@ -199,11 +240,14 @@ function onPointerUp(e: PointerEvent) {
   }
 }
 
-function onStageClick() {
+function onStageClick(e: MouseEvent) {
+  const fromStage = pointerDownOnStage
+  pointerDownOnStage = false
   if (suppressBackdropClick) {
     suppressBackdropClick = false
     return
   }
+  if (!fromStage || e.target !== e.currentTarget) return
   emit('close')
 }
 
@@ -245,43 +289,47 @@ watch(
   },
 )
 
-watch(
-  () => props.open,
-  (open) => {
-    if (open) {
-      imgErr.value = false
-      panning.value = false
-      activePointers.clear()
-      swipeActive = false
-      resetTransform()
-      opener = (document.activeElement as HTMLElement | null) ?? null
-      depth.value = pushModal(modalId, () => emit('close'))
-      pushOverlayHistory('modal')
-      window.addEventListener('keydown', onKey)
-      void nextTick(() => {
-        if (props.open) rootEl.value?.focus()
-      })
-    } else {
-      activePointers.clear()
-      panning.value = false
-      swipeActive = false
-      window.removeEventListener('keydown', onKey)
-      popModal(modalId)
-      popOverlayHistory('modal')
-      // depth 故意不复位：离场淡出期间保持原层级，与 ModalShell 一致
-      if (opener && document.contains(opener)) opener.focus()
-      opener = null
-    }
-  },
-  {immediate: true},
-)
+function enter() {
+  if (active) return
+  active = true
+  imgErr.value = false
+  panning.value = false
+  activePointers.clear()
+  capturedPointers.clear()
+  swipeActive = false
+  pointerDownOnStage = false
+  resetTransform()
+  opener = (document.activeElement as HTMLElement | null) ?? null
+  depth.value = pushModal(modalId, () => emit('close'))
+  overlayHistoryId = pushOverlayHistory('modal')
+  window.addEventListener('keydown', onKey)
+  void nextTick(() => {
+    if (active) rootEl.value?.focus()
+  })
+}
 
-onBeforeUnmount(() => {
+function leave() {
+  if (!active) return
+  active = false
+  activePointers.clear()
+  capturedPointers.clear()
+  panning.value = false
+  swipeActive = false
+  pointerDownOnStage = false
   window.removeEventListener('keydown', onKey)
   popModal(modalId)
+  if (overlayHistoryId > 0) {
+    const hid = overlayHistoryId
+    overlayHistoryId = 0
+    popOverlayHistory('modal', hid)
+  }
+  // depth 故意不复位：离场淡出期间保持原层级，与 ModalShell 一致
   if (opener && document.contains(opener)) opener.focus()
   opener = null
-})
+}
+
+watch(() => props.open, (open) => (open ? enter() : leave()), {immediate: true})
+onBeforeUnmount(leave)
 
 const imgStyle = computed(() => ({
   transform: `translate(${tx.value}px, ${ty.value}px) scale(${scale.value}) rotate(${rotate.value}deg)`,

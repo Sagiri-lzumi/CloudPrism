@@ -11,6 +11,7 @@
 export interface HistoryNavState {
   cp: true
   overlay?: 'modal' | 'preview'
+  overlayId?: number
   page: string
   remote: string
   crumbs: {label: string; remote: string}[]
@@ -31,6 +32,9 @@ let hooks: HistoryHooks | null = null
 let active = false
 // 主动调用 history.back() 清理已关闭浮层的哨兵记录时，忽略随之触发的 popstate
 let suppressPopCount = 0
+// 内存态浮层历史栈：支持多层嵌套模态在同 tick 连续关闭时不因 history.back() 异步性误弹底层导航
+let nextOverlayId = 1
+const overlayStack: Array<{id: number; kind: 'modal' | 'preview'}> = []
 
 function isHistoryState(v: unknown): v is HistoryNavState {
   return !!v && typeof v === 'object' && (v as {cp?: unknown}).cp === true
@@ -78,6 +82,8 @@ export function stopHistory() {
   active = false
   window.removeEventListener('popstate', onPopState)
   hooks = null
+  overlayStack.length = 0
+  suppressPopCount = 0
 }
 
 /** 读取当前浏览器历史状态里保存的页面与目录（用于刷新/前进恢复）。 */
@@ -108,6 +114,8 @@ export function pushNavHistory(page: string, remote: string, crumbs: {label: str
       crumbs: cloneCrumbs(crumbs),
     }
     window.history.pushState(next, '', safeHash(page))
+    // 压入真实页面导航后，此前悬空的浮层哨兵不再位于栈顶，清空跟踪栈防止后续误退
+    overlayStack.length = 0
   } catch {
     /* 忽略受限环境异常 */
   }
@@ -124,33 +132,54 @@ export function replaceNavHistory(page: string, remote: string, crumbs: {label: 
       crumbs: cloneCrumbs(crumbs),
     }
     window.history.replaceState(next, '', safeHash(page))
+    overlayStack.length = 0
   } catch {
     /* 忽略受限环境异常 */
   }
 }
 
-/** 为模态/灯箱或手机全屏预览压入一条轻量级历史哨兵，使系统返回键可优雅关闭它。 */
-export function pushOverlayHistory(kind: 'modal' | 'preview') {
-  if (!active || !hooks || typeof window === 'undefined') return
+/** 为模态/灯箱或手机全屏预览压入一条轻量级历史哨兵，返回唯一标识供精准弹出。 */
+export function pushOverlayHistory(kind: 'modal' | 'preview'): number {
+  if (!active || !hooks || typeof window === 'undefined') return 0
+  const id = nextOverlayId++
   try {
     const next: HistoryNavState = {
       cp: true,
       overlay: kind,
+      overlayId: id,
       page: hooks.getPage(),
       remote: hooks.getRemote(),
       crumbs: cloneCrumbs(hooks.getCrumbs()),
     }
     window.history.pushState(next, '', safeHash(next.page))
+    overlayStack.push({id, kind})
+    return id
   } catch {
     /* 忽略受限环境异常 */
+    return 0
   }
 }
 
-/** 当用户通过页面内关闭按钮收起模态/手机预览时，清理栈顶匹配的哨兵记录。 */
-export function popOverlayHistory(kind: 'modal' | 'preview') {
+/** 当用户通过页面内关闭按钮或状态清理收起模态/手机预览时，清理栈顶匹配的哨兵记录。 */
+export function popOverlayHistory(kind: 'modal' | 'preview', id?: number) {
   if (!active || typeof window === 'undefined') return
-  const cur = window.history.state
-  if (isHistoryState(cur) && cur.overlay === kind) {
+  if (overlayStack.length === 0) return
+  const top = overlayStack[overlayStack.length - 1]
+  if (id !== undefined) {
+    if (id <= 0) return
+    if (top.id === id && top.kind === kind) {
+      overlayStack.pop()
+      suppressPopCount++
+      window.history.back()
+      return
+    }
+    // 非栈顶浮层被提前关闭（如底层弹窗卸载而顶层弹窗仍在）：仅从内存栈摘除，不误弹顶层历史
+    const idx = overlayStack.findIndex((x) => x.id === id)
+    if (idx >= 0) overlayStack.splice(idx, 1)
+    return
+  }
+  if (top.kind === kind) {
+    overlayStack.pop()
     suppressPopCount++
     window.history.back()
   }
@@ -164,15 +193,22 @@ function onPopState(ev: PopStateEvent) {
   }
   // 1. 最优先消费最顶层模态或全屏看图灯箱
   if (hooks.hasModal()) {
+    if (overlayStack.length > 0 && overlayStack[overlayStack.length - 1].kind === 'modal') {
+      overlayStack.pop()
+    }
     hooks.closeTopModal()
     return
   }
   // 2. 其次消费手机端全屏预览面板（≤640px）
   if (hooks.isMobilePreviewOpen()) {
+    if (overlayStack.length > 0 && overlayStack[overlayStack.length - 1].kind === 'preview') {
+      overlayStack.pop()
+    }
     hooks.closeMobilePreview()
     return
   }
   // 3. 其余情况按弹出后的历史记录同步 Tab 与目录栈
+  overlayStack.length = 0
   if (isHistoryState(ev.state)) {
     hooks.applyNavState({
       page: ev.state.page,

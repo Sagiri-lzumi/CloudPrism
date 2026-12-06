@@ -32,7 +32,8 @@ const snap = ref<NetworkSnapshot>({
   allowedHosts: [],
   extraHosts: [],
   mdnsHost: '',
-  isLocal: true,
+  // 默认 fail-closed：避免在状态返回前误允许远端编辑
+  isLocal: false,
   interfaces: [],
 })
 
@@ -118,7 +119,7 @@ function normalizeSnapshot(raw?: Partial<NetworkSnapshot> | null): NetworkSnapsh
     allowedHosts: Array.isArray(src.allowedHosts) ? src.allowedHosts : [],
     extraHosts: Array.isArray(src.extraHosts) ? src.extraHosts : [],
     mdnsHost: typeof src.mdnsHost === 'string' ? src.mdnsHost : '',
-    isLocal: src.isLocal !== false,
+    isLocal: src.isLocal === true,
     interfaces: list.map((nic) => ({
       iface: nic?.iface ?? '',
       kind: nic?.kind === 'vpn' || nic?.kind === 'lan' || nic?.kind === 'virtual' ? nic.kind : 'lan',
@@ -299,9 +300,17 @@ async function onRemoveOffline(nic: NicState) {
 async function onRotateToken() {
   if (!canEdit.value || busy.value) return
   busy.value = true
+  // 先递增序号作废在途 5s 轮询响应，防止旧令牌快照覆盖刚轮换的新令牌
+  ++snapSeq
   try {
-    await Network.RotateToken()
-    await fetchStatus(false, true)
+    const res = await Network.RotateToken()
+    if (res?.token) {
+      ++snapSeq
+      snap.value = {...snap.value, token: res.token}
+    }
+    const seq = ++snapSeq
+    const raw = await Network.Status()
+    if (seq === snapSeq) applySnapshot(raw)
     showSuccess('访问令牌已重置并立即生效，所有旧设备需重新验证')
   } catch (e) {
     showError('重置令牌失败：' + unwrap(e).message)

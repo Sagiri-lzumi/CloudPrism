@@ -334,6 +334,16 @@ watch(
   ([isConn], [wasConn]) => {
     others.value = []
     othersOpen.value = false
+    if (!isConn) {
+      // 锁库或断开后统一关闭已连接态专属弹窗并清空敏感字段，防止旧弹框滞留在欢迎页上
+      renameDlg.open = false
+      regenDlg.open = false
+      regenDlg.err = ''
+      otherConnDlg.open = false
+      otherConnDlg.path = ''
+      codeDlg.open = false
+      codeDlg.code = ''
+    }
     if (!isConn && wasConn) {
       void refreshRecents()
     }

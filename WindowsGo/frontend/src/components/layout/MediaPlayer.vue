@@ -116,6 +116,7 @@ function showHud(text: string) {
 const subBlobUrl = ref('')
 const subEnabled = ref(true)
 let subGen = 0
+let subAbort: AbortController | null = null
 
 /** 把常见 SRT 字幕转为浏览器原生可渲染的 WebVTT 格式。 */
 function srtToVtt(srt: string): string {
@@ -143,22 +144,29 @@ watch(
   () => props.subtitle,
   async (sub) => {
     const gen = ++subGen
+    subAbort?.abort()
+    subAbort = null
     if (subBlobUrl.value) {
       URL.revokeObjectURL(subBlobUrl.value)
       subBlobUrl.value = ''
     }
     if (!sub?.url) return
+    const ctrl = new AbortController()
+    subAbort = ctrl
     try {
-      const resp = await fetch(sub.url)
+      const resp = await fetch(sub.url, {signal: ctrl.signal})
       if (!resp.ok || gen !== subGen) return
       const raw = await resp.text()
       if (gen !== subGen) return
       const vtt = sub.isSrt ? srtToVtt(raw) : raw.replace(/^\uFEFF/, '')
       subBlobUrl.value = URL.createObjectURL(new Blob([vtt], {type: 'text/vtt;charset=utf-8'}))
       await nextTick()
+      if (gen !== subGen) return
       applyTrackMode()
     } catch {
-      /* 外挂字幕读取失败静默降级，不干扰视频播放 */
+      /* 外挂字幕读取失败或已中止时静默降级，不干扰视频播放 */
+    } finally {
+      if (subAbort === ctrl) subAbort = null
     }
   },
   {immediate: true},
@@ -621,7 +629,8 @@ watch(
     if (gen !== srcGen) return // 期间已再次切源，放弃本次陈旧续体
     const el = v.value
     if (!el) return
-    el.load()
+    // Vue 更新 :src 已触发浏览器加载，避免无条件 el.load() 重复发起首段 Range 请求
+    if (el.networkState === HTMLMediaElement.NETWORK_EMPTY) el.load()
     el.playbackRate = playbackRate.value
     if (last != null) {
       resumeSeekPending = true
@@ -651,6 +660,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  // 递增代际并中止在途字幕拉取，杜绝组件卸载后异步回写泄露 Blob URL
+  ++srcGen
+  ++subGen
+  subAbort?.abort()
+  subAbort = null
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('pointerdown', onDocPointerDown, true)

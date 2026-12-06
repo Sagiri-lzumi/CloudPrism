@@ -61,17 +61,19 @@ function stepImage(delta: -1 | 1) {
 const url = ref('')
 /** 同目录自动匹配到的外挂字幕源（视频专属；更换时吊销其 /s/ 令牌） */
 const subtitle = ref<SubtitleSource | null>(null)
-/** 文本预览内容与状态 */
+/** 文本预览内容与状态（textLoaded 区分「拉取中」与「0 字节空文件」） */
 const text = ref('')
+const textLoaded = ref(false)
 const textErr = ref('')
-/** 加载中（图片/媒体等待代理响应） */
+/** 加载中（图片/媒体等待代理响应，文本等待正文拉取完成） */
 const loading = ref(false)
 const loadErr = ref('')
 
-// 代际：快速切换条目时旧 URL 请求/吊销不串台
+// 代际：快速切换条目时旧 URL 请求/吊销不串台；textAbort 及时中止在途文本下载
 let urlGen = 0
 let curUrl = ''
 let curSubUrl = ''
+let textAbort: AbortController | null = null
 
 /** 在当前目录中寻找与视频同名的外挂加密字幕（.vtt 优先于 .srt，兼容 .zh/.chs 语言后缀）。 */
 function findCompanionSubtitle(videoDisplay: string) {
@@ -97,8 +99,11 @@ function findCompanionSubtitle(videoDisplay: string) {
 
 watch(sel, async (e) => {
   const gen = ++urlGen
+  textAbort?.abort()
+  textAbort = null
   url.value = ''
   text.value = ''
+  textLoaded.value = false
   textErr.value = ''
   loadErr.value = ''
   subtitle.value = null
@@ -122,9 +127,13 @@ watch(sel, async (e) => {
     }
     url.value = u
     curUrl = u
-    if (kind.value === 'text') void loadText(u, gen)
-    else if (kind.value === 'video') void loadCompanionSub(e.display, gen)
-    loading.value = false
+    if (kind.value === 'text') {
+      await loadText(u, gen)
+      if (gen === urlGen) loading.value = false
+    } else {
+      if (kind.value === 'video') void loadCompanionSub(e.display, gen)
+      loading.value = false
+    }
   } catch (err) {
     const apiErr = unwrap(err)
     if (gen !== urlGen) return
@@ -159,10 +168,12 @@ async function loadCompanionSub(videoDisplay: string, gen: number) {
 const TEXT_FETCH_MAX = 2 * 1024 * 1024
 
 /** 文本预览：走代理 URL fetch（Go 侧已带 Access-Control-Allow-Origin）。
- *  流式读取、封顶即停，绝不让整份大文件进内存。 */
+ *  流式读取、封顶即停，并绑定 AbortController 在切文件或卸载时立即断开连接。 */
 async function loadText(u: string, gen: number) {
+  const ctrl = new AbortController()
+  textAbort = ctrl
   try {
-    const resp = await fetch(u)
+    const resp = await fetch(u, {signal: ctrl.signal})
     if (gen !== urlGen) return
     if (!resp.ok) {
       textErr.value = `读取失败（HTTP ${resp.status}）`
@@ -174,6 +185,7 @@ async function loadText(u: string, gen: number) {
       const raw = await resp.text()
       if (gen !== urlGen) return
       text.value = raw
+      textLoaded.value = true
       return
     }
     const chunks: Uint8Array[] = []
@@ -204,9 +216,12 @@ async function loadText(u: string, gen: number) {
     text.value = new TextDecoder().decode(buf)
     // 触顶要显式标注：否则用户会把「前半份文件」当成完整内容
     if (capped) text.value += `\n\n……（文件过大，仅拉取前 ${Math.floor(TEXT_FETCH_MAX / 1024 / 1024)}MiB 预览；完整内容请下载）……`
+    textLoaded.value = true
   } catch {
-    if (gen !== urlGen) return
+    if (ctrl.signal.aborted || gen !== urlGen) return
     textErr.value = '文本拉取失败（网络或解码错误）'
+  } finally {
+    if (textAbort === ctrl) textAbort = null
   }
 }
 
@@ -235,7 +250,12 @@ async function retryPreview() {
   const e = sel.value
   if (!e || isDir.value) return
   const gen = ++urlGen
+  textAbort?.abort()
+  textAbort = null
   loadErr.value = ''
+  text.value = ''
+  textLoaded.value = false
+  textErr.value = ''
   loading.value = true
   if (curUrl) void revoke(curUrl).catch(() => {})
   curUrl = ''
@@ -248,6 +268,7 @@ async function retryPreview() {
     }
     url.value = u
     curUrl = u
+    if (kind.value === 'text') await loadText(u, gen)
   } catch (err) {
     if (gen !== urlGen) return
     loadErr.value = unwrap(err).message
@@ -292,6 +313,8 @@ const textShown = computed(() => {
 
 onBeforeUnmount(() => {
   urlGen++ // 阻止在途请求回写
+  textAbort?.abort()
+  textAbort = null
   if (curUrl) void revoke(curUrl).catch(() => {})
   curUrl = ''
   if (curSubUrl) void revoke(curSubUrl).catch(() => {})
@@ -403,12 +426,18 @@ const leadText = computed(() => {
           />
         </div>
 
-        <!-- 文本：fetch 后纯文本渲染 -->
+        <!-- 文本：fetch 后纯文本渲染（区分拉取中与 0 字节空文件） -->
         <div v-else-if="kind === 'text'" class="txt-wrap">
-          <pre v-if="text && !textErr" class="txt">{{ textShown }}</pre>
+          <div v-if="loading && !textLoaded && !textErr" class="center">
+            <div class="ring"><ProgressBar indeterminate /></div>
+          </div>
           <div v-else-if="textErr" class="center err-line">
             <p>{{ textErr }}</p>
           </div>
+          <div v-else-if="textLoaded && !text" class="center">
+            <p class="sub2">空文本文件（0 字节）</p>
+          </div>
+          <pre v-else-if="textLoaded" class="txt">{{ textShown }}</pre>
           <div v-else-if="!url && !loading" class="center"><p>无法读取文本</p></div>
         </div>
 

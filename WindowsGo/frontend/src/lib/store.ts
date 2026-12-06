@@ -151,7 +151,8 @@ export const ui = reactive<Ui>({
   multi: [],
   crumbs: [],
   settings: {},
-  isLocal: true,
+  // 默认 fail-closed：在 App.Session() 返回确认前不展示仅限本机的按钮，避免远端首帧闪烁或误触 403
+  isLocal: false,
   sessionResolved: false,
   sseOnline: true,
   sseReconnecting: false,
@@ -352,12 +353,13 @@ function scheduleRefreshAfterUpload(names: string[]) {
 }
 
 /** 立即刷新当前目录；若期望的条目没出现（网盘侧列表索引有短暂滞后），
- *  按 0.8s / 2s 各再试一次 —— 有界重试，不做无限轮询。 */
+ *  按 0.8s / 2s 各再试一次 —— 有界重试，不做无限轮询；若期间用户切换目录则立即停止。 */
 async function refreshAfterUpload(want: string[]) {
+  const startRemote = ui.remote
   for (const delay of [0, 800, 2000]) {
     if (delay) await sleep(delay)
-    if (ui.page !== 'files' || !ui.snap?.connected) return
-    const got = await listDir(ui.remote, {silent: true})
+    if (ui.page !== 'files' || !ui.snap?.connected || ui.remote !== startRemote) return
+    const got = await listDir(startRemote, {silent: true})
     if (!got || !want.length) return
     const names = new Set(got.map((e) => e.display))
     if (want.every((n) => names.has(n))) return
@@ -395,10 +397,11 @@ function scheduleRefreshAfterDelete(names: string[]) {
  * 说明为什么没删掉。
  */
 async function refreshAfterDelete(want: string[]) {
+  const startRemote = ui.remote
   for (const delay of [0, 800, 2000]) {
     if (delay) await sleep(delay)
-    if (ui.page !== 'files' || !ui.snap?.connected) return
-    const got = await listDir(ui.remote, {silent: true})
+    if (ui.page !== 'files' || !ui.snap?.connected || ui.remote !== startRemote) return
+    const got = await listDir(startRemote, {silent: true})
     if (!got) return
     const names = new Set(got.map((e) => e.display))
     if (!want.some((n) => names.has(n))) return // 已全部消失
@@ -439,7 +442,7 @@ const SSE_BACKOFF_STEPS = [1000, 2000, 5000, 15000]
 async function probeSession() {
   try {
     const sess = await App.Session()
-    ui.isLocal = sess.isLocal !== false
+    ui.isLocal = sess.isLocal === true
     ui.sessionResolved = true
   } catch {
     /* 401 已由 api.ts 触发 cp:unauthorized；短暂断网保持现状等待重试 */
@@ -573,8 +576,7 @@ export function start() {
     getCrumbs: () => ui.crumbs,
     isMobilePreviewOpen: () => isMobileViewport() && ui.page === 'files' && ui.sel !== null,
     closeMobilePreview: () => {
-      ui.sel = null
-      ui.multi = []
+      clearSel(false)
     },
     hasModal: () => hasOpenModal(),
     closeTopModal: () => closeTopModal(),
@@ -586,8 +588,7 @@ export function start() {
         if (st.remote !== ui.remote || ui.entries === null) {
           void listDir(st.remote ?? '')
         } else {
-          ui.sel = null
-          ui.multi = []
+          clearSel(false)
         }
       }
     },
@@ -720,8 +721,7 @@ export async function listDir(
   if (!opts.silent) {
     ui.loading = true
     ui.loadError = ''
-    ui.sel = null
-    ui.multi = []
+    clearSel(true)
   }
   try {
     const raw = await Files.List(remote, !!opts.silent)
@@ -732,8 +732,7 @@ export async function listDir(
       if (!entriesEqual(ui.entries, entries)) {
         ui.entries = entries
         if (ui.sel && !entries.some((e) => e.remote === ui.sel!.remote)) {
-          ui.sel = null
-          ui.multi = []
+          clearSel(true)
         } else {
           // 多选集合也按条目存活过滤（被删除/移动的 remote 移出）
           ui.multi = ui.multi.filter((m) => entries.some((e) => e.remote === m.remote))
@@ -787,11 +786,23 @@ export function reloadDir() {
   void listDir(ui.remote)
 }
 
+// 手机端全屏预览面板压入的历史哨兵 ID；任意路径清空 ui.sel 时同步弹出防悬空
+let previewHistoryId = 0
+
+function clearSel(popHistory = true) {
+  ui.sel = null
+  ui.multi = []
+  if (previewHistoryId > 0) {
+    const id = previewHistoryId
+    previewHistoryId = 0
+    if (popHistory) popOverlayHistory('preview', id)
+  }
+}
+
 function resetBrowse() {
   ui.remote = ''
   ui.entries = null
-  ui.sel = null
-  ui.multi = []
+  clearSel(false)
   ui.crumbs = []
   ui.seq++
   ui.treeVersion++
@@ -809,14 +820,15 @@ export function afterVaultSwitch() {
 /** 单选（普通单击 / 右键目标）：sel 与 multi 同步为该项，长度=1 即非批量态。
  *  手机端单栏下进入/退出全屏预览面板时同步维护历史哨兵，使返回手势可平滑收回列表。 */
 export function selectEntry(e: appstate.FileEntry | null) {
-  const wasOpen = isMobileViewport() && ui.page === 'files' && ui.sel !== null
   const willOpen = isMobileViewport() && ui.page === 'files' && e !== null
   ui.sel = e
   ui.multi = e ? [e] : []
-  if (!wasOpen && willOpen) {
-    pushOverlayHistory('preview')
-  } else if (wasOpen && !willOpen) {
-    popOverlayHistory('preview')
+  if (willOpen && previewHistoryId === 0) {
+    previewHistoryId = pushOverlayHistory('preview')
+  } else if (!willOpen && previewHistoryId > 0) {
+    const id = previewHistoryId
+    previewHistoryId = 0
+    popOverlayHistory('preview', id)
   }
 }
 
@@ -852,10 +864,9 @@ export function rangeMulti(e: appstate.FileEntry, anchorRemote: string | null, e
  *  直接 ui.multi.some 的话每次重渲染都是 O(条目数×选中数)。 */
 export const multiRemotes = computed(() => new Set(ui.multi.map((x) => x.remote)))
 
-/** 清空选择（切换目录/全不选时）。 */
+/** 清空选择（切换目录/全不选时），若手机全屏预览哨兵在栈顶则同步弹出。 */
 export function clearMulti() {
-  ui.sel = null
-  ui.multi = []
+  clearSel(true)
 }
 
 /** 进入目录（双击网格/列表中的目录行）。 */
@@ -895,14 +906,22 @@ export function navigate(p: PageId) {
 
 /** 在途浏览器 XHR 上传取消表（key → AbortController），供锁库/单条目取消使用。 */
 const uploadAborts = new Map<string, AbortController>()
+/** 进行中的上传批次级取消器（锁库时立即终止尚未轮到并发槽位的排队项）。 */
+const uploadBatchAborts = new Set<AbortController>()
+/** 已被用户取消但尚未轮到并发槽位的占位 key，worker 取到后直接跳过上传。 */
+const cancelledUploadKeys = new Set<string>()
 
 function abortAllBrowserUploads() {
+  for (const ctrl of uploadBatchAborts) ctrl.abort()
+  uploadBatchAborts.clear()
   for (const ctrl of uploadAborts.values()) ctrl.abort()
   uploadAborts.clear()
+  cancelledUploadKeys.clear()
 }
 
-/** 取消一条乐观上传占位：XHR 发送中则直接中止 HTTP 流；已入服务端队列则调 /api/transfer/cancel。 */
+/** 取消一条乐观上传占位：排队中则打取消标记；XHR 发送中则中止 HTTP 流；已入队则调 /api/transfer/cancel。 */
 export async function cancelUploadPlaceholder(key: string) {
+  cancelledUploadKeys.add(key)
   const ctrl = uploadAborts.get(key)
   if (ctrl) {
     ctrl.abort()
@@ -976,6 +995,8 @@ export async function uploadFiles(items: UploadItem[], remoteDir: string = ui.re
 
   const hasSubdir = deduped.some((it) => it.rel.includes('/'))
   const CONCURRENCY = 2
+  const batchAbort = new AbortController()
+  uploadBatchAborts.add(batchAbort)
   let cursor = 0
   let okCount = 0
   let failCount = 0
@@ -983,11 +1004,18 @@ export async function uploadFiles(items: UploadItem[], remoteDir: string = ui.re
 
   async function worker() {
     for (;;) {
+      if (batchAbort.signal.aborted) return
       const idx = cursor++
       if (idx >= deduped.length) return
       const it = deduped[idx]
       const ph = phByIndex.get(idx)
+      if (ph && cancelledUploadKeys.has(ph.key)) {
+        cancelledUploadKeys.delete(ph.key)
+        continue
+      }
       const ctrl = new AbortController()
+      const onBatchAbort = () => ctrl.abort()
+      batchAbort.signal.addEventListener('abort', onBatchAbort, {once: true})
       if (ph) uploadAborts.set(ph.key, ctrl)
       try {
         const res = await Transfer.UploadFileXHR(it, remoteDir, {
@@ -999,8 +1027,16 @@ export async function uploadFiles(items: UploadItem[], remoteDir: string = ui.re
             }
           },
         })
+        if (ph && cancelledUploadKeys.has(ph.key)) {
+          // 恰好在 HTTP 收尾瞬间点击了取消：立即向后端补发取消，不计入成功数
+          cancelledUploadKeys.delete(ph.key)
+          if (res?.taskIds && res.taskIds.length > 0) {
+            void Transfer.Cancel(res.taskIds[0]).catch(() => {})
+          }
+          ui.uploads = ui.uploads.filter((u) => u.key !== ph.key)
+          continue
+        }
         if (ph) {
-          uploadAborts.delete(ph.key)
           ph.stage = 'queued'
           ph.state = 'waiting'
           if (res?.taskIds && res.taskIds.length > 0) {
@@ -1010,20 +1046,30 @@ export async function uploadFiles(items: UploadItem[], remoteDir: string = ui.re
         okCount++
       } catch (e) {
         if (ph) {
-          uploadAborts.delete(ph.key)
           ui.uploads = ui.uploads.filter((u) => u.key !== ph.key)
         }
         const err = unwrap(e)
-        if (err.message !== '已取消上传') {
+        // ApiError.message 带 `[timeout]` 前缀，必须同时核对信号中止态与 rawMessage，避免把用户取消误报为失败
+        const cancelled = ctrl.signal.aborted || batchAbort.signal.aborted || err.rawMessage === '已取消上传'
+        if (!cancelled) {
           failCount++
           lastErrMsg = err.message
         }
+      } finally {
+        batchAbort.signal.removeEventListener('abort', onBatchAbort)
+        if (ph) uploadAborts.delete(ph.key)
       }
     }
   }
 
-  await Promise.all(Array.from({length: Math.min(CONCURRENCY, deduped.length)}, () => worker()))
+  try {
+    await Promise.all(Array.from({length: Math.min(CONCURRENCY, deduped.length)}, () => worker()))
+  } finally {
+    uploadBatchAborts.delete(batchAbort)
+    for (const ph of batch) cancelledUploadKeys.delete(ph.key)
+  }
 
+  if (batchAbort.signal.aborted) return
   if (okCount > 0 && failCount === 0) {
     const scope = hasSubdir ? '（含文件夹，保留目录结构）' : ''
     showInfo(`已加入加密上传队列：${okCount} 个文件${scope}`)
@@ -1158,12 +1204,15 @@ export async function confirmUploadByPaths(): Promise<void> {
   const targetDir = st.remoteDir
 
   // 占位规则与拖放通路完全一致：只给**直接落在目标目录**的文件占位
-  // （rel 带 '/' 的会进子目录，占在当前目录是错位）。清单正好提供了名字与大小。
+  // （rel 带 '/' 的会进子目录，占在当前目录是错位）。同时记录每项在 plan.items 中的原始下标，
+  // 以便后端返回与 expandLocalPaths 同序的 taskIds 时，即使混含子目录也能精准绑定。
   const stamp = Date.now()
-  const batch: UploadPlaceholder[] = (plan.items ?? [])
-    .filter((it) => !it.rel.includes('/'))
-    .map((it, i) => ({
-      key: `${stamp}-${i}-${it.rel}`,
+  const batch: UploadPlaceholder[] = []
+  const flatIndices: number[] = []
+  ;(plan.items ?? []).forEach((it, origIdx) => {
+    if (it.rel.includes('/')) return
+    batch.push({
+      key: `${stamp}-${origIdx}-${it.rel}`,
       name: it.rel,
       size: it.size,
       dir: targetDir,
@@ -1171,15 +1220,20 @@ export async function confirmUploadByPaths(): Promise<void> {
       taskId: 0,
       progress: null,
       state: '',
-    }))
+    })
+    flatIndices.push(origIdx)
+  })
   if (batch.length) ui.uploads.push(...batch)
 
   try {
     const res = await Transfer.UploadPaths(submitPaths, targetDir)
-    // 绑定后端返回的精确 taskIds（直传全部落在当前目录且数量一致时一对一映射）
-    if (res?.taskIds && res.taskIds.length === batch.length) {
+    // 绑定后端返回的精确 taskIds（ScanUploadPaths 与 UploadPathsWithIDs 共享 expandLocalPaths 顺序）
+    if (res?.taskIds && !plan.truncated && res.taskIds.length === plan.totalFiles) {
       batch.forEach((ph, idx) => {
-        ph.taskId = res.taskIds![idx]
+        const origIdx = flatIndices[idx]
+        if (origIdx < res.taskIds!.length) {
+          ph.taskId = res.taskIds![origIdx]
+        }
       })
     }
     // 明文不由浏览器经手，后端边读边加密；净效果与拖放一致。
@@ -1466,7 +1520,14 @@ export async function deleteSel(targets?: appstate.FileEntry[]) {
     // 只摘远端路径命中的那些，不整表清空（后台刷新可能已经换了目录）
     const gone = new Set(list.map((e) => e.remote))
     if (ui.entries) ui.entries = ui.entries.filter((e) => !gone.has(e.remote))
-    if (ui.sel && gone.has(ui.sel.remote)) ui.sel = null
+    if (ui.sel && gone.has(ui.sel.remote)) {
+      ui.sel = null
+      if (previewHistoryId > 0) {
+        const id = previewHistoryId
+        previewHistoryId = 0
+        popOverlayHistory('preview', id)
+      }
+    }
     ui.multi = ui.multi.filter((m) => !gone.has(m.remote))
     const n = enqueued || list.length
     showInfo(`已开始删除 ${n} 项，可在「传输」页查看进度`)

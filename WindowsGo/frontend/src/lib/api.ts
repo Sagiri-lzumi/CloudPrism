@@ -34,14 +34,16 @@ export const ApiCode = {
 
 export type ApiCodeValue = (typeof ApiCode)[keyof typeof ApiCode]
 
-/** ApiError：保留 Go 侧分类 code，UI 可按 code 决定文案与恢复动作。 */
+/** ApiError：保留 Go 侧分类 code 与原始文案，UI 可按 code/rawMessage 决定文案与恢复动作。 */
 export class ApiError extends Error {
+  public readonly rawMessage: string
   constructor(
     public readonly code: ApiCodeValue | string,
     message: string,
   ) {
     super(`[${code}] ${message}`)
     this.name = 'ApiError'
+    this.rawMessage = message
   }
 }
 
