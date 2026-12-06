@@ -386,6 +386,10 @@ func deleteRemoteFull(ctx context.Context, conn *connState, full string, onItem 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return true, ctxErr
 		}
+		// 防御恶意/畸形远端列表返回 ".", "..", 路径分隔符或 NUL 触发递归越界删除或死循环
+		if e.Name == "" || e.Name == "." || e.Name == ".." || strings.ContainsAny(e.Name, "/\\\x00") {
+			continue
+		}
 		if _, err := deleteRemoteFull(ctx, conn, joinRemote(full, e.Name), onItem); err != nil {
 			return true, err
 		}
@@ -427,8 +431,24 @@ func parentRemote(remote string) string {
 	return ""
 }
 
+// isWindowsReservedDevice 判断单段文件名是否命中 Windows DOS 保留设备名。
+func isWindowsReservedDevice(name string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(name), " .")
+	if trimmed == "" {
+		return false
+	}
+	stem, _, _ := strings.Cut(trimmed, ".")
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
 // sanitizeLocalSegment 清洗解密后的单个文件名或目录名段，防止恶意密文名包含
-// ".."、路径分隔符、控制字符或 Windows 保留字符导致落盘路径穿越出目标目录。
+// ".."、路径分隔符、控制字符、Windows 保留字符或 DOS 保留设备名导致落盘异常或路径穿越。
 func sanitizeLocalSegment(name string) string {
 	var b strings.Builder
 	b.Grow(len(name))
@@ -445,6 +465,9 @@ func sanitizeLocalSegment(name string) string {
 	out := strings.TrimSpace(strings.TrimRight(b.String(), ". "))
 	if out == "" || out == "." || out == ".." {
 		return "unnamed"
+	}
+	if isWindowsReservedDevice(out) {
+		return "_" + out
 	}
 	return out
 }
@@ -473,6 +496,10 @@ func (s *State) ExportRemote(ctx context.Context, remote, localDir string) (stri
 	defer mcancel()
 	dec := &pipeline.Decryptor{Sess: conn.sess, Backend: conn.backend, Workers: opts.MaxWorkers}
 	err = dec.DownloadAndDecrypt(mctx, joinRemote(conn.vaultPath, cleanRemote), dest, nil)
+	if err != nil {
+		// 导出失败或被取消时清理截断的半成品明文，避免明文碎片残留在目标目录
+		_ = os.Remove(dest)
+	}
 	return dest, err
 }
 

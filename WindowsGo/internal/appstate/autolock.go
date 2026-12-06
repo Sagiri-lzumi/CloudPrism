@@ -101,12 +101,12 @@ func (s *State) autoLockLoop(stop <-chan struct{}) {
 func (s *State) checkAutoLockDue() {
 	s.mu.RLock()
 	min := s.autoLockMin
-	connected := s.conn != nil
+	conn := s.conn
 	idleFor := time.Since(s.lastActive)
 	syncRunning := s.syncRun.Running
 	s.mu.RUnlock()
 
-	if min <= 0 || !connected {
+	if min <= 0 || conn == nil {
 		return
 	}
 	// 传输进行中、同步批次运行中或浏览器 multipart 正在落盘：豁免锁库并续期 lastActive，
@@ -115,8 +115,23 @@ func (s *State) checkAutoLockDue() {
 		s.Activity()
 		return
 	}
-	if idleFor >= time.Duration(min)*time.Minute {
-		s.cfg.Log.Info("空闲超时，自动锁定密库", "idleMin", min)
-		s.LockVault()
+	if idleFor < time.Duration(min)*time.Minute {
+		return
 	}
+	// 持 connOpMu 二次确认仍是同一连接且仍满足空闲超时，消除与 ApplyAutoLockIndex(0)/ApplyConnection 的窗口竞态
+	s.connOpMu.Lock()
+	s.mu.RLock()
+	stillDue := s.conn == conn && s.autoLockMin > 0 &&
+		!s.syncRun.Running && time.Since(s.lastActive) >= time.Duration(s.autoLockMin)*time.Minute
+	curMin := s.autoLockMin
+	s.mu.RUnlock()
+	if !stillDue || s.cfg.Queue.HasActive() || s.activeUploads.Load() > 0 {
+		s.connOpMu.Unlock()
+		return
+	}
+	if s.cfg.Log != nil {
+		s.cfg.Log.Info("空闲超时，自动锁定密库", "idleMin", curMin)
+	}
+	s.lockVaultLocked(true)
+	s.connOpMu.Unlock()
 }

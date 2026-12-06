@@ -226,6 +226,14 @@ func validateLocalDirName(name string) error {
 	if strings.TrimRight(name, ". ") != name {
 		return errors.New("文件夹名不能以句点或空格结尾")
 	}
+	// 拦截 Windows DOS 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9 及其带扩展名形态）
+	stem, _, _ := strings.Cut(strings.TrimRight(strings.TrimSpace(name), " ."), ".")
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return errors.New("文件夹名不能使用 Windows 系统保留设备名")
+	}
 	return nil
 }
 

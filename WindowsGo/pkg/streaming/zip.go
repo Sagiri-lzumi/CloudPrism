@@ -112,7 +112,23 @@ func (s *Server) RegisterZip(ctx context.Context, archiveName string, sources []
 	})
 }
 
-// uniqueZipMemberName 清洗并去重 ZIP 成员文件名，杜绝 Zip Slip 路径穿越与同名覆盖。
+// isWindowsReservedZipName 判断成员名是否命中 Windows DOS 保留设备名，避免用户在 Windows 解压失败。
+func isWindowsReservedZipName(name string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(name), " .")
+	if trimmed == "" {
+		return false
+	}
+	stem, _, _ := strings.Cut(trimmed, ".")
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+// uniqueZipMemberName 清洗并去重 ZIP 成员文件名，杜绝 Zip Slip 路径穿越、保留设备名与同名覆盖。
 func uniqueZipMemberName(raw string, seen map[string]bool) string {
 	clean := strings.TrimSpace(raw)
 	clean = strings.ReplaceAll(clean, "\\", "/")
@@ -128,6 +144,9 @@ func uniqueZipMemberName(raw string, seen map[string]bool) string {
 	clean = strings.TrimRight(strings.TrimSpace(clean), ". ")
 	if clean == "" || clean == "." || clean == ".." {
 		clean = "file"
+	}
+	if isWindowsReservedZipName(clean) {
+		clean = "_" + clean
 	}
 	key := strings.ToLower(clean)
 	if !seen[key] {
@@ -162,6 +181,14 @@ func (s *Server) serveZip(w http.ResponseWriter, r *http.Request, e *Entry) {
 	w.WriteHeader(http.StatusOK)
 	zw := zip.NewWriter(w)
 	flusher, _ := w.(http.Flusher)
+	// 已发送 200 OK（分块传输）后若中途失败，必须以 http.ErrAbortHandler 中止连接，
+	// 防止 net/http 写出合法 0\r\n\r\n 结束块致浏览器把截断损坏的 ZIP 误判为「已下载完成」。
+	completed := false
+	defer func() {
+		if !completed {
+			panic(http.ErrAbortHandler)
+		}
+	}()
 
 	for i := range e.ZipItems {
 		if r.Context().Err() != nil {
@@ -224,8 +251,11 @@ func (s *Server) serveZip(w http.ResponseWriter, r *http.Request, e *Entry) {
 			pos = batchEnd + 1
 		}
 	}
-	_ = zw.Close()
+	if err := zw.Close(); err != nil {
+		return
+	}
 	if flusher != nil {
 		flusher.Flush()
 	}
+	completed = true
 }

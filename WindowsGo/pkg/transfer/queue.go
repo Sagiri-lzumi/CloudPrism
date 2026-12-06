@@ -203,12 +203,24 @@ func New() *Queue {
 // 注意 Bind 不动 runner：执行器由 SetRunner 单独注入（两者生命周期独立）。
 func (q *Queue) Bind(session *session.Session, backend storage.Backend, kdfSalt []byte) {
 	q.mu.Lock()
+	// 若未先 Clear 即重新 Bind，先取消并摘除上一代 running 映射，避免旧 worker 因 gen 变化而永久泄漏并发槽位
+	var staleCancels []context.CancelFunc
+	if len(q.running) > 0 {
+		staleCancels = make([]context.CancelFunc, 0, len(q.running))
+		for _, c := range q.running {
+			staleCancels = append(staleCancels, c)
+		}
+		q.running = map[*Task]context.CancelFunc{}
+	}
 	q.Session = session
 	q.Backend = backend
 	q.KDFSalt = kdfSalt
 	q.gen++
 	q.draining = false
 	q.mu.Unlock()
+	for _, c := range staleCancels {
+		c()
+	}
 	q.kick()
 }
 
@@ -430,6 +442,11 @@ func (q *Queue) Clear() {
 	for _, c := range cancels {
 		c()
 	}
+	// 唤醒可能停在 <-q.notify 的 pump 协程，令其及时检查空状态退出而不常驻阻塞
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
 }
 
 // ClearAndWait 清场取消全部任务并等待在飞 worker 退出（最多等待 timeout），
@@ -581,8 +598,9 @@ func (q *Queue) pump() {
 		q.pumping = false
 		// 退出窗口竞态：pumping 置位期间若任务被加回 waiting（如失败重试
 		// 的 kick 落在这轮 pump 退出后），这里兜底再唤醒一轮，避免任务
-		// 滞留无人调度。
-		active := len(q.running) > 0 || q.hasWaitingLocked()
+		// 滞留无人调度；未绑定且无运行任务时直接退出避免空转阻塞。
+		bound := q.Session != nil && q.Backend != nil && q.runner != nil
+		active := len(q.running) > 0 || (bound && q.hasWaitingLocked())
 		q.mu.Unlock()
 		if active {
 			q.kick()
@@ -623,7 +641,7 @@ func (q *Queue) pumpOnce() bool {
 		q.wg.Add(1)
 		go q.runOne(ctx, t, gen)
 	}
-	return len(q.running) > 0 || q.hasWaitingLocked()
+	return len(q.running) > 0 || (bound && q.hasWaitingLocked())
 }
 
 func (q *Queue) hasWaitingLocked() bool {

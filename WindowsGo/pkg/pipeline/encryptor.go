@@ -201,14 +201,16 @@ func encryptOneShard(ctx context.Context, src io.ReaderAt, dst io.WriterAt, ctr 
 		clear(*buf)
 		cryptox.PutLarge(buf)
 	}()
-	n, err := src.ReadAt(*buf, s.Offset)
+	// 按分片计划长度 s.Length 切片读取，防止源文件在并行加密期间并发增长导致末片超读
+	readBuf := (*buf)[:s.Length]
+	n, err := src.ReadAt(readBuf, s.Offset)
 	if err != nil && err != io.EOF {
 		return err
 	}
 	if n == 0 {
 		return nil
 	}
-	part := (*buf)[:n]
+	part := readBuf[:n]
 	ctr.XORAt(part, part, uint64(s.Offset)/uint64(protocol.BlockSize))
 	if _, err := dst.WriteAt(part, hl+s.Offset); err != nil {
 		return err

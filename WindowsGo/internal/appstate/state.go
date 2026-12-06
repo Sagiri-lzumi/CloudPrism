@@ -298,10 +298,15 @@ func (s *State) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	syncSnap := s.syncRun
+	if syncSnap.Errors == nil {
+		// 保证 JSON 序列化为 [] 而非 null，与前端 SyncStatus.errors: string[] 契约一致
+		syncSnap.Errors = []string{}
+	}
 	snap := Snapshot{
 		ResumeCount: s.resumeCount,
 		AutoLockMin: s.autoLockMin,
-		Sync:        s.syncRun,
+		Sync:        syncSnap,
 		StatsDone:   s.statsDone,
 		StatsTotal:  s.statsTotal,
 		StatsFiles:  s.statsFiles,

@@ -13,6 +13,7 @@ import (
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/pipeline"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/protocol"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/storage"
 )
 
 // errContainerShort 表示解密窗口取到的密文不足（远端容器被截断/覆盖），
@@ -167,10 +168,11 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, e *Entry) {
 		rangeHeader = ""
 	}
 
+	rng, hasRange, ok := parseRange(rangeHeader, total)
 	// 空文件按 RFC 9110 规范响应（与 serveDownload 对齐）：
-	// 无 Range 返回 200 + Content-Length: 0；带 Range 返回 416 + Content-Range: bytes */0。
+	// 无有效 bytes= Range 返回 200 + Content-Length: 0；带 bytes= Range 返回 416 + Content-Range: bytes */0。
 	if total <= 0 {
-		if rangeHeader != "" {
+		if hasRange {
 			writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
 				"Content-Range", "bytes */0")
 			return
@@ -179,16 +181,14 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, e *Entry) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-
-	rng, ok := ParseRangeHeader(rangeHeader, total)
 	if !ok {
 		writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
 			"Content-Range", "bytes */"+strconv.FormatInt(total, 10))
 		return
 	}
-	// 截断只作用于带 Range 的播放器请求：开口区间（bytes=0-）沿用 MaxResponseBytes(2MiB)，
-	// 显式有界区间（bytes=start-end）放宽至 MaxBoundedRangeBytes(4MiB) 降低高延迟移动网络 RTT。
-	hasRange := rangeHeader != ""
+	// 截断只作用于带有效 bytes= Range 的播放器请求：开口区间（bytes=0-）沿用 MaxResponseBytes(2MiB)，
+	// 显式有界区间（bytes=start-end）放宽至 MaxBoundedRangeBytes(4MiB) 降低高延迟移动网络 RTT；
+	// 非 bytes= 头（如 items=1-5）按 RFC 9110 忽略，回 200 全量而不截断。
 	end := rng.End
 	if hasRange {
 		capBytes := int64(MaxResponseBytes)
@@ -422,8 +422,9 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry)
 	if rangeHeader != "" && !ifRangeMatches(r.Header.Get("If-Range"), etag) {
 		rangeHeader = ""
 	}
+	rng, hasRange, ok := parseRange(rangeHeader, total)
 	if total <= 0 {
-		if rangeHeader != "" {
+		if hasRange {
 			writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
 				"Content-Range", "bytes */0")
 			return
@@ -433,8 +434,6 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-
-	rng, ok := ParseRangeHeader(rangeHeader, total)
 	if !ok {
 		writeError(w, http.StatusRequestedRangeNotSatisfiable, "",
 			"Content-Range", "bytes */"+strconv.FormatInt(total, 10))
@@ -449,7 +448,7 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, e *Entry)
 
 	statusCode := http.StatusOK
 	contentRange := ""
-	if rangeHeader != "" {
+	if hasRange {
 		statusCode = http.StatusPartialContent
 		contentRange = fmt.Sprintf("bytes %d-%d/%d", rng.Start, rng.End, total)
 	}
@@ -484,7 +483,9 @@ func (s *Server) fetchCipherBatch(
 	return raw, cr, nil
 }
 
-// readCipher 取密文区间 [start, end]（含两端），优先走本地分块缓存。
+// readCipher 取密文区间 [start, end]（含两端），优先走本地分块缓存；
+// 未命中时预分配定长切片经 storage.ReadRangeInto 直读（消除 Parted 分卷拼接 append 扩容，
+// 同时维持 memguard.go 非 sync.Pool 的明文安全边界）。
 // writeCache=false 时仅读穿缓存、未命中拉取后不回填缓存（/d/ 避免大下载污染缓存配额）。
 func (s *Server) readCipher(ctx context.Context, e *Entry, start, end int64, writeCache bool) ([]byte, error) {
 	if s.cc != nil {
@@ -492,10 +493,16 @@ func (s *Server) readCipher(ctx context.Context, e *Entry, start, end int64, wri
 			return data, nil
 		}
 	}
-	raw, err := s.backend.DownloadRange(ctx, e.RemotePath, start, end)
+	want := end - start + 1
+	if want <= 0 {
+		return nil, nil
+	}
+	buf := make([]byte, want)
+	n, err := storage.ReadRangeInto(ctx, s.backend, e.RemotePath, start, end, buf)
 	if err != nil {
 		return nil, err
 	}
+	raw := buf[:n]
 	if writeCache && s.cc != nil && len(raw) > 0 {
 		s.cc.Put(e.RemotePath, e.DisplayName, e.CipherSize, start, raw)
 	}

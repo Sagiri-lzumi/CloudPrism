@@ -164,8 +164,8 @@ func TestConcurrencyCap(t *testing.T) {
 	c.mu.Lock()
 	peak, done := c.peak, len(c.runs)
 	c.mu.Unlock()
-	if peak > q.MaxConcurrent {
-		t.Errorf("并发峰值 %d 超过上限 %d", peak, q.MaxConcurrent)
+	if peak > q.Options().MaxConcurrent {
+		t.Errorf("并发峰值 %d 超过上限 %d", peak, q.Options().MaxConcurrent)
 	}
 	if done != n {
 		t.Errorf("执行次数 %d != 任务数 %d", done, n)
@@ -349,8 +349,8 @@ func TestClearSuppressesCallbacks(t *testing.T) {
 	if got := atomic.LoadInt32(&cbCount); got != 0 {
 		t.Errorf("Clear 后不应有终态回调，实得 %d", got)
 	}
-	if len(q.tasks) != 0 {
-		t.Errorf("Clear 后任务列表应清空，实得 %d 项", len(q.tasks))
+	if got := len(q.AllTasks()); got != 0 {
+		t.Errorf("Clear 后任务列表应清空，实得 %d 项", got)
 	}
 }
 

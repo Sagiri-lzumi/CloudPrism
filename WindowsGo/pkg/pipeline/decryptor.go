@@ -104,10 +104,13 @@ func (d *Decryptor) DecryptRangeToBytes(ctx context.Context, remote string, star
 	}
 
 	out := make([]byte, len(ct))
+	defer clear(out)
 	ctr.XORAt(out, ct, uint64(r.FirstBlock))
 	from := start % int64(protocol.BlockSize)
-	// 视图切片：明文字节在解密块中的起点（起点处 start 可不对齐 16）
-	return out[from : from+(end-start)], nil
+	// 复制出精确请求区间并擦除对齐前后缀明文，避免底层数组残留未请求的明文字节
+	res := make([]byte, end-start)
+	copy(res, out[from:from+(end-start)])
+	return res, nil
 }
 
 // DownloadAndDecrypt 整文件下载并解密到本地明文文件。

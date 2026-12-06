@@ -58,8 +58,17 @@ type OpenVaultResult struct {
 // 进度约定：本文件只发 EventOpProgress 阶段文案；busy 复位收口在前端
 // store.ts（调用方 finally endOp + 快照 connected 兜底），不补发终态事件。
 func (s *State) OpenVault(ctx context.Context, req OpenRequest) (OpenVaultResult, error) {
-	if !req.Create && s.unlockLim != nil {
-		release, lerr := s.unlockLim.acquire(ctx)
+	if s.unlockLim != nil {
+		// 建库同样消耗 2×200000 轮 PBKDF2，统一受并发槽限流防 CPU DoS；仅开库校验受失败退避约束
+		var (
+			release func()
+			lerr    error
+		)
+		if req.Create {
+			release, lerr = s.unlockLim.acquireSlot(ctx)
+		} else {
+			release, lerr = s.unlockLim.acquire(ctx)
+		}
 		if lerr != nil {
 			return OpenVaultResult{}, lerr
 		}

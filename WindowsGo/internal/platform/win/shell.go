@@ -40,8 +40,15 @@ func OpenURL(url string) error {
 		5,
 	)
 	if uintptr(r1) <= 32 {
+		// proc.Call 在 Windows 上总是返回非 nil 的 syscall.Errno；Errno(0) 表示未设置 LastError，
+		// 此时必须返回 r1 中的 SE_ERR_* 错误码而非用 Errno(0) 遮蔽失败原因。
+		if errno, ok := callErr.(syscall.Errno); ok && errno != 0 {
+			return errno
+		}
 		if callErr != nil {
-			return callErr
+			if _, isErrno := callErr.(syscall.Errno); !isErrno {
+				return callErr
+			}
 		}
 		return syscall.Errno(uintptr(r1))
 	}

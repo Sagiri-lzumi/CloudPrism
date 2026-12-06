@@ -53,7 +53,9 @@ func (s *State) RequestStats(ctx context.Context) {
 		s.statsCancel = nil
 		if err != nil {
 			s.statsFailed = true
-			s.cfg.Log.Warn("云端占用统计失败", "err", err)
+			if s.cfg.Log != nil {
+				s.cfg.Log.Warn("云端占用统计失败", "err", err)
+			}
 			return
 		}
 		s.statsDone = true

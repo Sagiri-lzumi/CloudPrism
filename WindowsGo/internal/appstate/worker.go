@@ -268,8 +268,9 @@ func (s *State) runUploadTask(ctx context.Context, conn *connState, task *transf
 	if ent.tmpRemote != "" {
 		target = ent.tmpRemote
 	}
-	if !reused && ent.tmpRemote == "" {
-		// 首次直传目标路径前确保无残余同名对象/分卷
+	if !reused {
+		// 首次上传新密文容器（无论直传最终路径还是安全覆盖临时路径 .cp-tmp.cpenc）前，
+		// 必须清理远端可能残留的同名旧对象/分卷（例如上次覆盖崩溃留下的不同 IV 临时密文）。
 		if err := s.prepareOverwrite(ctx, conn, ent.cipherPath, target); err != nil {
 			return err
 		}

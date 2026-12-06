@@ -26,7 +26,9 @@ func (s *State) RenameCurrentVault(ctx context.Context, newName string) error {
 	if newName == "" {
 		return errors.New("名称不能为空")
 	}
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 
 	// 重命名需用主密码重加密 Marker：取自会话（密码仅驻内存，不落盘）
@@ -65,7 +67,9 @@ func (s *State) RegenerateRecoveryCode(ctx context.Context, masterPassword strin
 	if err != nil {
 		return "", err
 	}
-	opCtx, cancel := contextWithTimeout(ctx, opTimeout)
+	mctx, mcancel := mergeConnCtx(ctx, conn)
+	defer mcancel()
+	opCtx, cancel := contextWithTimeout(mctx, opTimeout)
 	defer cancel()
 
 	mgr := vault.NewManager(conn.backend)

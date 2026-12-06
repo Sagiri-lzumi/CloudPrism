@@ -229,4 +229,10 @@ func TestCreateLocalDir(t *testing.T) {
 	if _, err := CreateLocalDir(root, ".."); err == nil {
 		t.Error("「..」应报错")
 	}
+	if _, err := CreateLocalDir(root, "CON"); err == nil {
+		t.Error("Windows 保留设备名 CON 应报错")
+	}
+	if _, err := CreateLocalDir(root, "nul.txt"); err == nil {
+		t.Error("Windows 保留设备名 nul.txt 应报错")
+	}
 }

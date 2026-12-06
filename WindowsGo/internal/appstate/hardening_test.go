@@ -2,14 +2,17 @@ package appstate
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
+	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/pipeline"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/protocol"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/session"
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/settings"
@@ -461,5 +464,68 @@ func TestPhase2DirSeqCancelAndFailedResume(t *testing.T) {
 	}
 	if t2 := e.queue.FindByID(ids[1]); t2 == nil || t2.Snapshot().State != transfer.StateWaiting {
 		t.Fatalf("任务 2 应保持 waiting")
+	}
+}
+
+// TestRunUploadTaskCleansStaleOverwriteTmp 回归防线（HIGH-02）：
+// 覆盖上传远端已存在文件时，即使远端残留了上次崩溃留下的同尺寸 .cp-tmp.cpenc（不同随机 IV），
+// runUploadTask 也必须先 prepareOverwrite 清理临时目标，防止续传短路或静默覆盖出损坏密文。
+func TestRunUploadTaskCleansStaleOverwriteTmp(t *testing.T) {
+	e := newTestEnv(t)
+	e.mustConnect(true) // 新建明文文件名库，便于直接定位远端文件与 .cp-tmp.cpenc
+	defer e.st.LockVault()
+
+	conn, err := e.st.requireConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	// 1. 先上传初版 "old-data!!"（10B）
+	src := writeLocalFile(t, dir, "doc.txt", "old-data!!")
+	task1 := transfer.NewTask(src, "doc.txt.cpenc", transfer.DirUpload)
+	if err := e.st.runUploadTask(context.Background(), conn, task1, nil); err != nil {
+		t.Fatalf("首次上传失败: %v", err)
+	}
+	origSize, err := conn.backend.GetSize(context.Background(), "doc.txt.cpenc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. 在远端预置一个与新密文同尺寸（origSize）的残留损坏 .cp-tmp.cpenc
+	staleLocal := writeLocalFile(t, dir, "stale.bin", strings.Repeat("Z", int(origSize)))
+	if err := conn.backend.UploadChunked(context.Background(), staleLocal, "doc.txt.cpenc"+overwriteTmpSuffix, 1<<20, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 3. 写入等长新版明文 "NEW-DATA!!"（10B），触发覆盖上传
+	src2 := writeLocalFile(t, dir, "doc.txt", "NEW-DATA!!")
+	task2 := transfer.NewTask(src2, "doc.txt.cpenc", transfer.DirUpload)
+	if err := e.st.runUploadTask(context.Background(), conn, task2, nil); err != nil {
+		t.Fatalf("覆盖上传失败: %v", err)
+	}
+	// 4. 解密验证远端内容必为 "NEW-DATA!!"（而非残留的 "ZZZZ..." 垃圾密文）
+	dec := &pipeline.Decryptor{Sess: conn.sess, Backend: conn.backend}
+	got, err := dec.DecryptRangeToBytes(context.Background(), "doc.txt.cpenc", 0, 10)
+	if err != nil {
+		t.Fatalf("覆盖后解密失败（疑似未清理残留 .cp-tmp.cpenc）: %v", err)
+	}
+	if string(got) != "NEW-DATA!!" {
+		t.Fatalf("覆盖后内容错误，期望 NEW-DATA!!，实得 %q", string(got))
+	}
+}
+
+// TestSanitizeReservedDeviceAndSnapshotNonNullErrors 验证 Windows DOS 保留设备名转义与 Snapshot JSON 无 null。
+func TestSanitizeReservedDeviceAndSnapshotNonNullErrors(t *testing.T) {
+	if got := sanitizeLocalSegment("CON.txt"); got != "_CON.txt" {
+		t.Fatalf("CON.txt 应前置下划线转义，实得 %q", got)
+	}
+	if got := sanitizeLocalSegment("nul"); got != "_nul" {
+		t.Fatalf("nul 应前置下划线转义，实得 %q", got)
+	}
+	e := newTestEnv(t)
+	raw, err := json.Marshal(e.st.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"errors":[]`) {
+		t.Fatalf("Snapshot.Sync.Errors 应序列化为空数组 [] 而非 null: %s", string(raw))
 	}
 }

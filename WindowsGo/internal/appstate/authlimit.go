@@ -50,6 +50,16 @@ func (l *unlockLimiter) acquire(ctx context.Context) (func(), error) {
 	}
 }
 
+// acquireSlot 仅占用 PBKDF2 并发槽位（不触发密码错误退避窗口），用于新建密库等高开销派生限流。
+func (l *unlockLimiter) acquireSlot(ctx context.Context) (func(), error) {
+	select {
+	case l.sem <- struct{}{}:
+		return func() { <-l.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // record 根据本次解锁结果更新退避状态（成功立即清零；密码/恢复码错误递增退避）。
 func (l *unlockLimiter) record(err error, isAuthFailure func(error) bool) {
 	l.mu.Lock()

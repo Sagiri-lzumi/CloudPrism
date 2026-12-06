@@ -580,12 +580,12 @@ func TestClientAbortSilent(t *testing.T) {
 	}
 	conn.Close()
 
-	// 等服务端写完剩余窗口（应静默失败而非 panic/污染后续）
-	deadline := time.Now().Add(3 * time.Second)
-	for slow.calls.Load() < 3 && time.Now().Before(deadline) {
+	// 等服务端尝试写出后续窗口（UpstreamReadChunk 2MiB 合批后共约 2 次远端读，应静默退出而非 panic/污染后续）
+	deadline := time.Now().Add(1 * time.Second)
+	for slow.calls.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 
 	// 服务端应仍健康：正常小请求 206
 	status, data, _ := get(t, ts.URL+entry.URLPath(), map[string]string{"Range": "bytes=0-99"})

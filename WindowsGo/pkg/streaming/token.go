@@ -275,6 +275,7 @@ func (r *Registry) RevokeAll() {
 // 覆盖上传后 /s/ 吐出 `J1\xb6^`），Range 数学同样失真。写路径（上传/重命名/
 // 删除）完成后必须调用，让下一次预览重新读头注册。
 func (r *Registry) RevokePath(path string) {
+	norm := strings.Trim(path, "/")
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, kind := range []Kind{KindStream, KindThumb, KindDownload} {
@@ -289,9 +290,23 @@ func (r *Registry) RevokePath(path string) {
 			e.dispose()
 		}
 	}
+	// KindZip 成员文件被覆盖/改名/删除时同步吊销对应打包令牌，避免复用旧头/旧密钥解密
+	for tok, e := range r.byToken {
+		if e.Kind != KindZip {
+			continue
+		}
+		for i := range e.ZipItems {
+			if strings.Trim(e.ZipItems[i].RemotePath, "/") == norm {
+				delete(r.byToken, tok)
+				delete(r.byKey, tokenKey(e.Kind, e.RemotePath))
+				e.dispose()
+				break
+			}
+		}
+	}
 }
 
-// RevokePrefix 吊销指定路径及其全部子路径（prefix+"/"）上的全部流/缩略图/下载令牌，
+// RevokePrefix 吊销指定路径及其全部子路径（prefix+"/"）上的全部流/缩略图/下载/打包令牌，
 // 用于目录重命名或删除后清除子项的陈旧句柄与派生密钥。
 func (r *Registry) RevokePrefix(prefix string) {
 	norm := strings.Trim(prefix, "/")
@@ -299,11 +314,23 @@ func (r *Registry) RevokePrefix(prefix string) {
 		return
 	}
 	sub := norm + "/"
+	match := func(raw string) bool {
+		p := strings.Trim(raw, "/")
+		return p == norm || strings.HasPrefix(p, sub)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for tok, e := range r.byToken {
-		p := strings.Trim(e.RemotePath, "/")
-		if p == norm || strings.HasPrefix(p, sub) {
+		hit := match(e.RemotePath)
+		if !hit && e.Kind == KindZip {
+			for i := range e.ZipItems {
+				if match(e.ZipItems[i].RemotePath) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
 			delete(r.byToken, tok)
 			delete(r.byKey, tokenKey(e.Kind, e.RemotePath))
 			e.dispose()
