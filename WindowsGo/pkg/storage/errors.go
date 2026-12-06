@@ -1,6 +1,10 @@
 package storage
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
 
 // 后端错误哨兵值。
 //
@@ -52,3 +56,41 @@ var (
 	// 其余哨兵都是确定性失败，重试只是浪费时间。
 	ErrBackend = errors.New("存储后端故障")
 )
+
+// validateRemoteRelPath 校验并拆解远程存储后端（WebDAV / Baidu）的相对路径，
+// 拒绝 NUL 字节、"." 与 ".." 上跳段以及非法反斜杠；allowRoot=false 时同时禁止对根目录本身执行操作。
+func validateRemoteRelPath(raw string, allowRoot bool) ([]string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return nil, fmt.Errorf("%w: 路径含 NUL 字节", ErrPathEscape)
+	}
+	trimmed := strings.Trim(raw, "/")
+	if trimmed == "" {
+		if !allowRoot {
+			return nil, fmt.Errorf("%w: 禁止对后端根目录本身执行该操作", ErrPathEscape)
+		}
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, "/")
+	segs := make([]string, 0, len(parts))
+	for _, s := range parts {
+		if s == "" {
+			continue
+		}
+		if s == "." || s == ".." || strings.ContainsRune(s, '\\') {
+			return nil, fmt.Errorf("%w: 非法路径段 %q", ErrPathEscape, raw)
+		}
+		segs = append(segs, s)
+	}
+	if len(segs) == 0 && !allowRoot {
+		return nil, fmt.Errorf("%w: 禁止对后端根目录本身执行该操作", ErrPathEscape)
+	}
+	return segs, nil
+}
+
+// isSafeListingName 校验远端列目录返回的单条目名称，过滤恶意或畸形服务端注入的 ".", "..", 路径分隔符或 NUL。
+func isSafeListingName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\\x00")
+}

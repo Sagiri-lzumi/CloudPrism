@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -74,12 +75,47 @@ func NewWebDAV(baseURL, user, pass string) (*WebDAV, error) {
 	if u.Host == "" {
 		return nil, fmt.Errorf("%w: WebDAV 地址 %q 缺少主机名", ErrBackend, redacted)
 	}
+	// 若用户在 URL 中内嵌了 user:pass@，拆入凭据字段并从 baseURL 剥离，
+	// 防止明文密码通过 BaseURL()/Describe()/MOVE Destination 泄漏至设置文件与 SSE 快照。
+	if u.User != nil {
+		if user == "" {
+			user = u.User.Username()
+			if p, ok := u.User.Password(); ok {
+				pass = p
+			}
+		}
+		u.User = nil
+		trimmed = u.String()
+	}
+	baseHost := u.Host
+	client := &http.Client{
+		Transport: sharedTransport,
+		// 仅允许同主机安全重定向（如目录补尾斜杠或 http→https 升级），
+		// 拦截跨主机 SSRF（含跳转 127.0.0.1 其它端口）以及 https→http 降级明文透传 Basic Auth。
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("WebDAV 重定向次数过多")
+			}
+			prev := via[len(via)-1].URL
+			next := req.URL
+			if !strings.EqualFold(next.Scheme, "http") && !strings.EqualFold(next.Scheme, "https") {
+				return fmt.Errorf("拒绝非法协议重定向: %s", next.Scheme)
+			}
+			if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
+				return fmt.Errorf("拒绝 HTTPS 降级重定向至 %s", next.Redacted())
+			}
+			if !strings.EqualFold(next.Host, baseHost) {
+				return fmt.Errorf("拒绝跨主机重定向至 %s", next.Host)
+			}
+			return nil
+		},
+	}
 
 	return &WebDAV{
 		baseURL: strings.TrimRight(trimmed, "/"),
 		user:    user,
 		pass:    pass,
-		client:  &http.Client{Transport: sharedTransport},
+		client:  client,
 	}, nil
 }
 
@@ -117,17 +153,48 @@ func quoteSegment(seg string) string {
 	return sb.String()
 }
 
-// remoteURL 把相对路径拼成完整请求 URL。对照 webdav_backend.py:51-58。
-func (b *WebDAV) remoteURL(path string) string {
-	rel := strings.Trim(path, "/")
-	if rel == "" {
-		return b.baseURL + "/"
+// remoteURLChecked 把相对路径校验并拼成完整请求 URL，拒绝 ../. 逃逸；allowRoot=false 同时拒绝根目录。
+func (b *WebDAV) remoteURLChecked(path string, allowRoot bool) (string, error) {
+	segs, err := validateRemoteRelPath(path, allowRoot)
+	if err != nil {
+		return "", err
 	}
-	segs := strings.Split(rel, "/")
+	if len(segs) == 0 {
+		return b.baseURL + "/", nil
+	}
 	for i, s := range segs {
 		segs[i] = quoteSegment(s)
 	}
-	return b.baseURL + "/" + strings.Join(segs, "/")
+	return b.baseURL + "/" + strings.Join(segs, "/"), nil
+}
+
+// maxPropfindBytes 限制单次 PROPFIND 响应流的最大读取量（64 MiB），防止恶意服务端 OOM。
+const maxPropfindBytes = 64 << 20
+
+// countingLimitReader 在 LimitReader 之上记录是否触及上限，便于流式 XML 解码识别超限截断。
+type countingLimitReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+}
+
+func (c *countingLimitReader) Read(p []byte) (int, error) {
+	if c.read > c.limit {
+		c.exceeded = true
+		return 0, io.EOF
+	}
+	rem := (c.limit + 1) - c.read
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	if c.read > c.limit {
+		c.exceeded = true
+		return n, io.EOF
+	}
+	return n, err
 }
 
 // newRequest 构造带认证与取消信号的请求。
@@ -179,7 +246,10 @@ type davProp struct {
 // 检查）—— 与 Python 的 response.find 语义一致，真实服务器对存在路径只回
 // 一个 200 propstat。
 func (b *WebDAV) ListDir(ctx context.Context, path string) ([]Entry, error) {
-	url := b.remoteURL(path)
+	targetURL, err := b.remoteURLChecked(path, true)
+	if err != nil {
+		return nil, err
+	}
 	body := `<?xml version="1.0" encoding="utf-8"?>` +
 		`<D:propfind xmlns:D="DAV:">` +
 		`<D:prop><D:resourcetype/><D:getcontentlength/><D:displayname/></D:prop>` +
@@ -188,7 +258,7 @@ func (b *WebDAV) ListDir(ctx context.Context, path string) ([]Entry, error) {
 	reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
 	defer stop()
 
-	req, err := b.newRequest(reqCtx, "PROPFIND", url, strings.NewReader(body))
+	req, err := b.newRequest(reqCtx, "PROPFIND", targetURL, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -197,22 +267,24 @@ func (b *WebDAV) ListDir(ctx context.Context, path string) ([]Entry, error) {
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: PROPFIND %s 失败: %v", ErrBackend, redactURLString(url), err)
+		return nil, fmt.Errorf("%w: PROPFIND %s 失败: %v", ErrBackend, redactURLString(targetURL), err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 207 && resp.StatusCode != 200 {
-		return nil, statusErr("PROPFIND", url, resp.StatusCode)
+		return nil, statusErr("PROPFIND", targetURL, resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(newWatchdogReader(resp.Body, feed, nil))
-	if err != nil {
-		return nil, fmt.Errorf("%w: 读取 PROPFIND 响应失败: %v", ErrBackend, err)
+	// 直接流式送入 xml.NewDecoder（不整包 io.ReadAll + string 拷贝），同时施加 64 MiB 响应上限
+	lr := &countingLimitReader{r: newWatchdogReader(resp.Body, feed, nil), limit: maxPropfindBytes}
+	entries, err := b.parseMultistatus(lr, resp.Request.URL)
+	if lr.exceeded {
+		return nil, fmt.Errorf("%w: PROPFIND 响应体超过上限（%d MiB）", ErrBackend, maxPropfindBytes>>20)
 	}
-	return b.parseMultistatus(data, resp.Request.URL)
+	return entries, err
 }
 
-// parseMultistatus 解析 PROPFIND 多状态响应。
+// parseMultistatus 流式解析 PROPFIND 多状态响应。
 //
 // 条目筛选对照 webdav_backend.py:86-123；「跳过自身」的判定是**有意的修正**：
 // Python 用「解码后的 href 以 quote(请求路径) 结尾」判断（quote/unquote 域
@@ -220,12 +292,12 @@ func (b *WebDAV) ListDir(ctx context.Context, path string) ([]Entry, error) {
 // 放进 multistatus —— 于是中文路径下列出自己、根下列出根。Go 端改为比较
 // 解码后的完整路径相等，两种情形都正确，且不会误伤子目录（服务器 href 是
 // 完整链，仅自身会整段相等）。
-func (b *WebDAV) parseMultistatus(data []byte, self *url.URL) ([]Entry, error) {
+func (b *WebDAV) parseMultistatus(r io.Reader, self *url.URL) ([]Entry, error) {
 	// 自身 href 的归一化形态：解码路径 + 去尾斜杠。self 是实际请求的 URL，
 	// 服务器回显的自身条目 href 与它等价（可能带尾斜杠、全 URL 或纯路径）。
 	selfPath := strings.TrimSuffix(self.Path, "/")
 
-	dec := xml.NewDecoder(strings.NewReader(string(data)))
+	dec := xml.NewDecoder(r)
 	out := make([]Entry, 0)
 	for {
 		tok, err := dec.Token()
@@ -240,16 +312,16 @@ func (b *WebDAV) parseMultistatus(data []byte, self *url.URL) ([]Entry, error) {
 			continue
 		}
 
-		var r davResponse
-		if err := dec.DecodeElement(&r, &se); err != nil {
+		var respItem davResponse
+		if err := dec.DecodeElement(&respItem, &se); err != nil {
 			return nil, fmt.Errorf("%w: PROPFIND 响应解析 <response> 失败: %v", ErrBackend, err)
 		}
-		if strings.TrimSpace(r.Href) == "" {
+		if strings.TrimSpace(respItem.Href) == "" {
 			continue
 		}
 
 		// href 可能是完整 URL、绝对路径或相对路径；取解码后的路径做归一化
-		href := strings.TrimSpace(r.Href)
+		href := strings.TrimSpace(respItem.Href)
 		hrefPath := href
 		if u, perr := url.Parse(href); perr == nil && u.Path != "" {
 			hrefPath = u.Path
@@ -261,18 +333,18 @@ func (b *WebDAV) parseMultistatus(data []byte, self *url.URL) ([]Entry, error) {
 			continue
 		}
 
-		// 取最后一段作为名称（Python 同：rstrip("/").rsplit("/",1)[-1]）
+		// 取最后一段作为名称（Python 同：rstrip("/").rsplit("/",1)[-1]）并过滤 ".", "..", 分隔符等非法名
 		name := hrefPath
 		if i := strings.LastIndex(name, "/"); i >= 0 {
 			name = name[i+1:]
 		}
-		if name == "" {
+		if !isSafeListingName(name) {
 			continue
 		}
 
-		isDir := r.Propstat.Prop.ResourceType.Collection != nil
+		isDir := respItem.Propstat.Prop.ResourceType.Collection != nil
 		var size int64
-		if txt := strings.TrimSpace(r.Propstat.Prop.ContentLength); txt != "" {
+		if txt := strings.TrimSpace(respItem.Propstat.Prop.ContentLength); txt != "" {
 			// Python 端 int() 解析失败会抛异常让上层崩；Go 端按 0 容错。
 			// 服务器不回 getcontentlength 时 size=0 是正常形态。
 			if n, perr := strconv.ParseInt(txt, 10, 64); perr == nil {
@@ -291,19 +363,22 @@ func (b *WebDAV) parseMultistatus(data []byte, self *url.URL) ([]Entry, error) {
 // 其它失败区分语义（Python 同样把 404 归 ConnectionError），且上层对
 // 不存在的判定走 Exists。
 func (b *WebDAV) GetSize(ctx context.Context, path string) (int64, error) {
-	url := b.remoteURL(path)
-	req, err := b.newRequest(ctx, http.MethodHead, url, nil)
+	targetURL, err := b.remoteURLChecked(path, true)
+	if err != nil {
+		return 0, err
+	}
+	req, err := b.newRequest(ctx, http.MethodHead, targetURL, nil)
 	if err != nil {
 		return 0, err
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("%w: HEAD %s 失败: %v", ErrBackend, redactURLString(url), err)
+		return 0, fmt.Errorf("%w: HEAD %s 失败: %v", ErrBackend, redactURLString(targetURL), err)
 	}
 	resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return 0, statusErr("HEAD", url, resp.StatusCode)
+		return 0, statusErr("HEAD", targetURL, resp.StatusCode)
 	}
 	// Content-Length 缺失/非数字 → 0（Python int(cl) if cl else 0）
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
@@ -331,11 +406,14 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 	if start < 0 || end < start {
 		return nil, fmt.Errorf("%w: [%d, %d]", ErrRange, start, end)
 	}
+	targetURL, err := b.remoteURLChecked(path, false)
+	if err != nil {
+		return nil, err
+	}
 	reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
 	defer stop()
 
-	url := b.remoteURL(path)
-	req, err := b.newRequest(reqCtx, http.MethodGet, url, nil)
+	req, err := b.newRequest(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +421,7 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: GET Range %s 失败: %v", ErrBackend, redactURLString(url), err)
+		return nil, fmt.Errorf("%w: GET Range %s 失败: %v", ErrBackend, redactURLString(targetURL), err)
 	}
 	defer resp.Body.Close()
 
@@ -357,6 +435,9 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 		}
 		return data, nil
 	case http.StatusOK:
+		if end == math.MaxInt64 {
+			return nil, fmt.Errorf("%w: 200 回退结束偏移溢出: %d", ErrRange, end)
+		}
 		// **性能修正（对照 Python 的有意差异）**：Python 端 r.content 会把
 		// 不支持 Range 的服务器整文件（可达 GB 级）全部载入内存，只为切出
 		// 一段。Go 端只读到 end+1 字节即止 —— 结果语义完全一致
@@ -380,7 +461,7 @@ func (b *WebDAV) DownloadRange(ctx context.Context, path string, start, end int6
 		// len(data) == end+1 时 data[start:] 恰长 end-start+1
 		return data[start:], nil
 	default:
-		return nil, statusErr("GET", url, resp.StatusCode)
+		return nil, statusErr("GET", targetURL, resp.StatusCode)
 	}
 }
 
@@ -422,7 +503,10 @@ func (b *WebDAV) UploadChunked(
 		return fmt.Errorf("%w: 本地源不是文件：%s", ErrNotFound, local)
 	}
 	total := fi.Size()
-	url := b.remoteURL(remote)
+	url, err := b.remoteURLChecked(remote, false)
+	if err != nil {
+		return err
+	}
 
 	// 断点续传基准：远端已存在大小；HEAD 失败（含 404）或远端比源大 → 从头
 	offset, err := b.Head(ctx, remote)
@@ -551,7 +635,10 @@ func (b *WebDAV) UploadRange(
 	}
 	length = min64(length, info.Size()-off) // 末卷按源文件长度夹一次
 
-	url := b.remoteURL(remote)
+	url, err := b.remoteURLChecked(remote, false)
+	if err != nil {
+		return err
+	}
 	// 续传基准：本卷目标已存在的字节数
 	var pos int64
 	if head, herr := b.Head(ctx, remote); herr == nil && head <= length {
@@ -615,7 +702,10 @@ func (b *WebDAV) UploadRange(
 // Mkdir 用 MKCOL 建目录。对照 webdav_backend.py:220-225。
 // 405 = 已存在（幂等成功）：同步任务会重复 Mkdir，报错会让整批失败。
 func (b *WebDAV) Mkdir(ctx context.Context, path string) error {
-	url := b.remoteURL(path)
+	url, err := b.remoteURLChecked(path, true)
+	if err != nil {
+		return err
+	}
 	req, err := b.newRequest(ctx, "MKCOL", url, nil)
 	if err != nil {
 		return err
@@ -635,9 +725,16 @@ func (b *WebDAV) Mkdir(ctx context.Context, path string) error {
 
 // Rename 用 MOVE 重命名/移动。对照 webdav_backend.py:227-234。
 // Destination 必须是与请求同源的完整 URL；Overwrite: T 允许覆盖已存在目标。
+// 与 Local.resolveNonRoot 对齐：拒绝根目录与 ".." 越界路径。
 func (b *WebDAV) Rename(ctx context.Context, old, new string) error {
-	src := b.remoteURL(old)
-	dst := b.remoteURL(new)
+	src, err := b.remoteURLChecked(old, false)
+	if err != nil {
+		return err
+	}
+	dst, err := b.remoteURLChecked(new, false)
+	if err != nil {
+		return err
+	}
 	req, err := b.newRequest(ctx, "MOVE", src, nil)
 	if err != nil {
 		return err
@@ -659,9 +756,12 @@ func (b *WebDAV) Rename(ctx context.Context, old, new string) error {
 }
 
 // Delete 用 DELETE 删除文件或目录。对照 webdav_backend.py:236-241。
-// 404 = 已不存在（幂等成功）。
+// 404 = 已不存在（幂等成功）；禁止删除根目录本身或越界路径。
 func (b *WebDAV) Delete(ctx context.Context, path string) error {
-	url := b.remoteURL(path)
+	url, err := b.remoteURLChecked(path, false)
+	if err != nil {
+		return err
+	}
 	req, err := b.newRequest(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return err
@@ -683,7 +783,10 @@ func (b *WebDAV) Delete(ctx context.Context, path string) error {
 // 仅 404/410 视为「确实不存在」（返回 false, nil）；401/403/5xx 等鉴权或服务端故障
 // 必须向上返回 ErrBackend，避免上层 downloadMarker 误报「无密库」或 Parted 删旧静默吞错。
 func (b *WebDAV) Exists(ctx context.Context, path string) (bool, error) {
-	url := b.remoteURL(path)
+	url, err := b.remoteURLChecked(path, true)
+	if err != nil {
+		return false, err
+	}
 	req, err := b.newRequest(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return false, err

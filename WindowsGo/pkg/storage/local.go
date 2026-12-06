@@ -77,13 +77,17 @@ func (b *Local) Root() string { return b.root }
 //
 // 因此这里先拒绝绝对路径与 ".." 前缀，Join 之后再核一次相对关系做双保险。
 func (b *Local) resolve(path string) (string, error) {
+	if strings.ContainsRune(path, 0) {
+		return "", fmt.Errorf("%w: %s", ErrPathEscape, path)
+	}
 	rel := strings.Trim(path, "/")
 	if rel == "" {
 		return b.root, nil // 空路径或 "/" 视为根
 	}
 
 	cleaned := filepath.Clean(filepath.FromSlash(rel))
-	if filepath.IsAbs(cleaned) || isDotDot(cleaned) {
+	if filepath.IsAbs(cleaned) || filepath.VolumeName(cleaned) != "" ||
+		strings.HasPrefix(cleaned, string(filepath.Separator)) || isDotDot(cleaned) {
 		return "", fmt.Errorf("%w: %s", ErrPathEscape, path)
 	}
 

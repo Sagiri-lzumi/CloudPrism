@@ -3,6 +3,10 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -199,7 +203,6 @@ func TestPartedRetryShrinkNoPanicAndSingleFallback(t *testing.T) {
 	p.mu.Lock()
 	p.cache["shrink.cpenc"] = &remoteLayout{
 		parted: true,
-		found:  true,
 		size:   200,
 		parts: []partedPart{
 			{index: 1, name: "shrink.cpenc.part-1", start: 0, length: 100},
@@ -222,7 +225,6 @@ func TestPartedRetryShrinkNoPanicAndSingleFallback(t *testing.T) {
 		p.mu.Lock()
 		p.cache["single.cpenc"] = &remoteLayout{
 			parted: true,
-			found:  true,
 			size:   200,
 			parts: []partedPart{
 				{index: 1, name: "single.cpenc.part-1", start: 0, length: 100},
@@ -244,5 +246,141 @@ func TestPartedRetryShrinkNoPanicAndSingleFallback(t *testing.T) {
 	n, err := p.DownloadRangeInto(ctx, "single.cpenc", 0, 11, dst)
 	if err != nil || string(dst[:n]) != "hello-single" {
 		t.Fatalf("DownloadRangeInto 分卷改单对象重试失败: got=%q err=%v", dst[:n], err)
+	}
+}
+
+// TestPartedReadPartsMaxInt64NoPanic 验证 end=math.MaxInt64 不会因 int64 溢出触发 makeslice panic。
+func TestPartedReadPartsMaxInt64NoPanic(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	loc, err := NewLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "big.cpenc.part-1"), []byte("hello-"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "big.cpenc.part-2"), []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := NewParted(loc, 6)
+	got, err := p.DownloadRange(ctx, "big.cpenc", 0, math.MaxInt64)
+	if err != nil || string(got) != "hello-world" {
+		t.Fatalf("MaxInt64 读取分卷应夹紧至真实大小并无 panic，实得 got=%q err=%v", got, err)
+	}
+}
+
+// TestWebDAVAndBaiduSecurityHardening 验证 WebDAV/Baidu 路径遍历拦截、根目录保护、
+// URL 内嵌密码脱敏、不安全重定向拦截、列表非法项过滤及目录 GetSize 语义。
+func TestWebDAVAndBaiduSecurityHardening(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. WebDAV URL 内嵌 user:pass@ 剥离与 Describe 脱敏
+	wb, err := NewWebDAV("https://alice:topsecret@dav.example.com/dav/", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(wb.BaseURL(), "topsecret") {
+		t.Fatalf("BaseURL 不得保留内嵌密码: %s", wb.BaseURL())
+	}
+	_, addr, _ := Describe(wb)
+	if strings.Contains(addr, "topsecret") {
+		t.Fatalf("Describe 不得泄露 WebDAV 内嵌密码: %s", addr)
+	}
+	if wb.user != "alice" || wb.pass != "topsecret" {
+		t.Fatalf("应提取内嵌凭据至 user/pass 字段")
+	}
+
+	// 2. WebDAV 禁止 .. 越界与根目录 Delete/Rename
+	for _, bad := range []string{"../other", "a/../../b", "a/./b"} {
+		if _, err := wb.ListDir(ctx, bad); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("WebDAV.ListDir(%q) 应报 ErrPathEscape，实得 %v", bad, err)
+		}
+	}
+	for _, root := range []string{"", "/"} {
+		if err := wb.Delete(ctx, root); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("WebDAV.Delete(%q) 应报 ErrPathEscape，实得 %v", root, err)
+		}
+		if err := wb.Rename(ctx, root, "x"); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("WebDAV.Rename(%q, x) 应报 ErrPathEscape，实得 %v", root, err)
+		}
+	}
+
+	// 3. WebDAV 拦截跨主机重定向（SSRF 防护）
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("跨主机重定向目标不应被请求到")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+	wbRedir, err := NewWebDAV(redirSrv.URL, "u", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wbRedir.GetSize(ctx, "a.cpenc"); err == nil {
+		t.Fatal("WebDAV 跨主机重定向应被拦截")
+	}
+
+	// 4. WebDAV parseMultistatus 过滤恶意 "." 与 ".." 条目
+	selfU, _ := url.Parse("http://example.com/dav/sub")
+	xmlBody := `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">` +
+		`<D:response><D:href>/dav/sub/..</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>` +
+		`<D:response><D:href>/dav/sub/.</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>` +
+		`<D:response><D:href>/dav/sub/ok.cpenc</D:href><D:propstat><D:prop><D:getcontentlength>12</D:getcontentlength></D:prop></D:propstat></D:response>` +
+		`</D:multistatus>`
+	ents, err := wb.parseMultistatus(strings.NewReader(xmlBody), selfU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 1 || ents[0].Name != "ok.cpenc" {
+		t.Fatalf("parseMultistatus 应过滤恶意 . 和 .. 条目，实得 %+v", ents)
+	}
+
+	// 5. Baidu 根目录保护、.. 越界保护、目录 GetSize 返回 ErrIsDir 与条目缓存容量上限
+	bb, bm := newBaiduPair(t, defaultCred())
+	bm.mu.Lock()
+	bm.addDir("/folder")
+	bm.mu.Unlock()
+	if _, err := bb.GetSize(ctx, "/folder"); !errors.Is(err, ErrIsDir) {
+		t.Errorf("Baidu.GetSize(目录) 应返回 ErrIsDir，实得 %v", err)
+	}
+	for _, root := range []string{"", "/"} {
+		if err := bb.Delete(ctx, root); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("Baidu.Delete(%q) 应报 ErrPathEscape，实得 %v", root, err)
+		}
+		if err := bb.Rename(ctx, root, "x"); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("Baidu.Rename(%q, x) 应报 ErrPathEscape，实得 %v", root, err)
+		}
+	}
+	if _, err := bb.ListDir(ctx, "../escape"); !errors.Is(err, ErrPathEscape) {
+		t.Errorf("Baidu.ListDir(../escape) 应报 ErrPathEscape，实得 %v", err)
+	}
+	// 验证 baiduEntryCache 有上限，不会无限增长
+	bc := newBaiduEntryCache()
+	bigBatch := make([]baiduEntry, baiduEntryCacheMax+500)
+	for i := range bigBatch {
+		bigBatch[i] = baiduEntry{Name: fmt.Sprintf("f-%d.cpenc", i), Size: int64(i)}
+	}
+	bc.seedDir("/many", bigBatch)
+	bc.mu.Lock()
+	gotLen := len(bc.items)
+	bc.mu.Unlock()
+	if gotLen > baiduEntryCacheMax {
+		t.Errorf("baiduEntryCache 条目数应受上限 %d 约束，实得 %d", baiduEntryCacheMax, gotLen)
+	}
+
+	// 6. Local.resolve 拒绝盘符相对路径与 NUL
+	loc, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loc.resolve("a\x00b"); !errors.Is(err, ErrPathEscape) {
+		t.Errorf("Local.resolve 含 NUL 应报 ErrPathEscape，实得 %v", err)
+	}
+	if _, err := loc.resolve("C:relative.txt"); !errors.Is(err, ErrPathEscape) {
+		t.Errorf("Local.resolve 盘符相对路径应报 ErrPathEscape，实得 %v", err)
 	}
 }

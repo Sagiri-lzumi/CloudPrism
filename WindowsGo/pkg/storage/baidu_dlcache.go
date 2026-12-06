@@ -4,10 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+// baiduEntryCacheMax 是路径元信息缓存的上限（防长会话目录树无限增长）。
+const baiduEntryCacheMax = 8192
 
 // baiduEntryCache 是路径 → {fsid,size,isdir,dlink} 的组合缓存。
 //
@@ -106,12 +110,44 @@ func waitCall(ctx context.Context, call *inflightCall) error {
 // 回填给新路径——放弃写入，但结果仍广播（本次调用方照常使用）。
 //
 // flightKey 是带前缀的航班键（e:/d: 区分两类回源，见 acquire 调用处）。
+// pruneLocked 在缓存触顶时先清理已过期条目，若仍超限则淘汰最旧的 25%（须持有 c.mu）。
+func (c *baiduEntryCache) pruneLocked(now time.Time) {
+	if len(c.items) < baiduEntryCacheMax {
+		return
+	}
+	for k, e := range c.items {
+		if now.Sub(e.entryAt) >= baiduEntryTTL {
+			delete(c.items, k)
+		}
+	}
+	if len(c.items) < baiduEntryCacheMax {
+		return
+	}
+	type kv struct {
+		key string
+		at  time.Time
+	}
+	all := make([]kv, 0, len(c.items))
+	for k, e := range c.items {
+		all = append(all, kv{key: k, at: e.entryAt})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
+	drop := len(all) / 4
+	if drop < 1 {
+		drop = 1
+	}
+	for i := 0; i < drop; i++ {
+		delete(c.items, all[i].key)
+	}
+}
+
 func (c *baiduEntryCache) store(flightKey string, call *inflightCall, fn func() (cachedEntry, error)) {
 	e, err := fn()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err == nil {
 		if _, alive := c.calls[flightKey]; alive {
+			c.pruneLocked(time.Now())
 			c.items[flightKey[2:]] = e // 去掉 e:/d: 前缀即路径键
 		}
 		call.val = &e
@@ -286,9 +322,13 @@ func (c *baiduEntryCache) seedDir(dirAbs string, entries []baiduEntry) {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.pruneLocked(now)
 	for _, e := range entries {
 		if e.Name == "" {
 			continue
+		}
+		if len(c.items) >= baiduEntryCacheMax {
+			c.pruneLocked(now)
 		}
 		key := base + "/" + e.Name
 		item := cachedEntry{

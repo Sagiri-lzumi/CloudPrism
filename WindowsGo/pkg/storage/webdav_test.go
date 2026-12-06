@@ -843,7 +843,10 @@ func TestWebDAVRemoteURL(t *testing.T) {
 	})
 
 	t.Run("空格编码保留分隔", func(t *testing.T) {
-		u := b.remoteURL("my dir/file name.cpenc")
+		u, err := b.remoteURLChecked("my dir/file name.cpenc", true)
+		if err != nil {
+			t.Fatalf("remoteURLChecked 失败: %v", err)
+		}
 		if strings.Contains(u, " ") {
 			t.Errorf("URL 含未编码空格: %s", u)
 		}
@@ -860,17 +863,19 @@ func TestWebDAVRemoteURL(t *testing.T) {
 	})
 
 	t.Run("空路径指向根", func(t *testing.T) {
-		if got := b.remoteURL(""); got != b.BaseURL()+"/" {
-			t.Errorf("remoteURL(\"\") = %q", got)
+		if got, err := b.remoteURLChecked("", true); err != nil || got != b.BaseURL()+"/" {
+			t.Errorf("remoteURLChecked(\"\") = (%q, %v)", got, err)
 		}
-		if got := b.remoteURL("/"); got != b.BaseURL()+"/" {
-			t.Errorf("remoteURL(\"/\") = %q", got)
+		if got, err := b.remoteURLChecked("/", true); err != nil || got != b.BaseURL()+"/" {
+			t.Errorf("remoteURLChecked(\"/\") = (%q, %v)", got, err)
 		}
 	})
 
 	t.Run("首尾斜杠可有可无", func(t *testing.T) {
-		if a, c := b.remoteURL("a/b"), b.remoteURL("/a/b/"); a != c {
-			t.Errorf("路径规范化不一致: %q vs %q", a, c)
+		a, err1 := b.remoteURLChecked("a/b", true)
+		c, err2 := b.remoteURLChecked("/a/b/", true)
+		if err1 != nil || err2 != nil || a != c {
+			t.Errorf("路径规范化不一致: (%q,%v) vs (%q,%v)", a, err1, c, err2)
 		}
 	})
 

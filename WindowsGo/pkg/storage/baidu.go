@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -169,7 +170,10 @@ func (b *Baidu) refreshLocked(ctx context.Context) error {
 	q.Set("client_id", b.appKey)
 	q.Set("client_secret", b.secretKey)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.oauthTokenURL+"?"+q.Encode(), nil)
+	reqCtx, feed, stop := newIdleWatchdog(ctx, idleIOTimeout)
+	defer stop()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, b.oauthTokenURL+"?"+q.Encode(), nil)
 	if err != nil {
 		return fmt.Errorf("%w: 构造刷新 token 请求失败: %v", ErrBackend, sanitizeHTTPErr(err))
 	}
@@ -180,8 +184,8 @@ func (b *Baidu) refreshLocked(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	var out map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return fmt.Errorf("%w: 刷新 token 响应非 JSON: %v", ErrBackend, err)
+	if err := json.NewDecoder(newWatchdogReader(io.LimitReader(resp.Body, 1<<20), feed, nil)).Decode(&out); err != nil {
+		return fmt.Errorf("%w: 刷新 token 响应非 JSON: %v", ErrBackend, sanitizeHTTPErr(err))
 	}
 	tok, ok := out["access_token"].(string)
 	if !ok || tok == "" {
@@ -454,7 +458,19 @@ func truncateJSON(m map[string]any) string {
 // 路径与条目查询
 // ---------------------------------------------------------------------------
 
-// abs 相对路径 → 百度绝对路径（以 / 开头，根为 /）。
+// baiduAbsChecked 校验并转换相对路径为百度绝对路径；拒绝 ../. 越界段，allowRoot=false 时禁止根目录。
+func baiduAbsChecked(path string, allowRoot bool) (string, error) {
+	segs, err := validateRemoteRelPath(path, allowRoot)
+	if err != nil {
+		return "", err
+	}
+	if len(segs) == 0 {
+		return "/", nil
+	}
+	return "/" + strings.Join(segs, "/"), nil
+}
+
+// abs 相对路径 → 百度绝对路径（以 / 开头，根为 /），供已校验路径或缓存键使用。
 // 对照 baidu_backend.py:195-198。
 func baiduAbs(path string) string {
 	rel := strings.Trim(path, "/")
@@ -514,8 +530,12 @@ func (b *Baidu) listByDir(ctx context.Context, dir string) ([]baiduEntry, error)
 			if !ok {
 				continue
 			}
+			name := jsonStr(m, "server_filename")
+			if !isSafeListingName(name) {
+				continue
+			}
 			entries = append(entries, baiduEntry{
-				Name:  jsonStr(m, "server_filename"),
+				Name:  name,
 				IsDir: jsonIsDir(m),
 				Size:  jsonInt(m, "size"),
 				FsID:  jsonInt(m, "fs_id"),
@@ -579,7 +599,10 @@ func (b *Baidu) entryOf(ctx context.Context, path string) (*baiduEntry, error) {
 // ListDir 列出目录条目并回填条目缓存（消除后续 GetSize/下载的 N+1 listParent）。
 // 对照 baidu_backend.py:287-300。
 func (b *Baidu) ListDir(ctx context.Context, path string) ([]Entry, error) {
-	absDir := baiduAbs(path)
+	absDir, err := baiduAbsChecked(path, true)
+	if err != nil {
+		return nil, err
+	}
 	entries, err := b.listByDir(ctx, absDir)
 	if err != nil {
 		return nil, err
@@ -595,10 +618,17 @@ func (b *Baidu) ListDir(ctx context.Context, path string) ([]Entry, error) {
 // GetSize 取文件字节大小。对照 baidu_backend.py:302-304。
 // 经 entry 缓存（fsid/size 保鲜 5 分钟），把 Python 端每次 Range 请求
 // 都要付的「列父目录 + filemetas」两次 API 调用降为 0。
+// 与 Backend 契约一致：目标是目录时返回 ErrIsDir。
 func (b *Baidu) GetSize(ctx context.Context, path string) (int64, error) {
+	if _, err := baiduAbsChecked(path, false); err != nil {
+		return 0, err
+	}
 	e, err := b.cache.getEntry(ctx, b, path)
 	if err != nil {
 		return 0, err
+	}
+	if e.IsDir {
+		return 0, fmt.Errorf("%w: %s", ErrIsDir, path)
 	}
 	return e.Size, nil
 }
@@ -613,7 +643,14 @@ func (b *Baidu) Head(ctx context.Context, path string) (int64, error) {
 // 注意错误分类：仅「确实查不到」返回 false；errno -9/-8 是百度对部分接口
 // 的「不存在」表达，也折叠为 false；网络故障等仍返回 error。
 func (b *Baidu) Exists(ctx context.Context, path string) (bool, error) {
-	_, err := b.cache.getEntry(ctx, b, path)
+	abs, err := baiduAbsChecked(path, true)
+	if err != nil {
+		return false, err
+	}
+	if abs == "/" {
+		return true, nil
+	}
+	_, err = b.cache.getEntry(ctx, b, path)
 	if err == nil {
 		return true, nil
 	}
@@ -636,6 +673,9 @@ func (b *Baidu) Exists(ctx context.Context, path string) (bool, error) {
 func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64) ([]byte, error) {
 	if start < 0 || end < start {
 		return nil, fmt.Errorf("%w: [%d, %d]", ErrRange, start, end)
+	}
+	if _, err := baiduAbsChecked(path, false); err != nil {
+		return nil, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		fsid, dlink, err := b.cache.getDlink(ctx, b, path)
@@ -692,13 +732,18 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 			}
 			return data, nil
 		case http.StatusOK:
+			if end == math.MaxInt64 {
+				resp.Body.Close()
+				stop()
+				return nil, fmt.Errorf("%w: 200 回退结束偏移溢出: %d", ErrRange, end)
+			}
 			// 与 WebDAV 后端同款性能修正：只读 end+1 字节而非整文件
 			need := end + 1
 			data, err := io.ReadAll(newWatchdogReader(io.LimitReader(resp.Body, need), feed, nil))
 			resp.Body.Close()
 			stop()
 			if err != nil {
-				return nil, fmt.Errorf("%w: 读取 %s 下载响应失败: %v", ErrBackend, path, err)
+				return nil, fmt.Errorf("%w: 读取 %s 下载响应失败: %v", ErrBackend, path, sanitizeHTTPErr(err))
 			}
 			if int64(len(data)) != need {
 				// 从偏移 0 起读且服务端明确完整返回了短文件（定长或分块传输完整收尾，
@@ -725,13 +770,20 @@ func (b *Baidu) DownloadRange(ctx context.Context, path string, start, end int64
 // Mkdir 创建目录。对照 baidu_backend.py:466-478。
 // errno=-8（目录已存在）幂等成功。
 func (b *Baidu) Mkdir(ctx context.Context, path string) error {
+	abs, err := baiduAbsChecked(path, true)
+	if err != nil {
+		return err
+	}
+	if abs == "/" {
+		return nil
+	}
 	form := url.Values{}
-	form.Set("path", baiduAbs(path))
+	form.Set("path", abs)
 	form.Set("isdir", "1")
 	form.Set("size", "0")
 	q := url.Values{}
 	q.Set("method", "create")
-	_, err := b.api(ctx, apiParams{endpoint: "file", query: q, form: form})
+	_, err = b.api(ctx, apiParams{endpoint: "file", query: q, form: form})
 	if err == nil {
 		return nil
 	}
@@ -743,10 +795,16 @@ func (b *Baidu) Mkdir(ctx context.Context, path string) error {
 }
 
 // Rename 重命名或移动。同目录走 rename 接口，跨目录走 filemanager move。
-// 对照 baidu_backend.py:480-506。
+// 对照 baidu_backend.py:480-506；与 Local.resolveNonRoot 对齐，拒绝根目录与越界路径。
 func (b *Baidu) Rename(ctx context.Context, old, new string) error {
-	oldAbs := baiduAbs(old)
-	newAbs := baiduAbs(new)
+	oldAbs, err := baiduAbsChecked(old, false)
+	if err != nil {
+		return err
+	}
+	newAbs, err := baiduAbsChecked(new, false)
+	if err != nil {
+		return err
+	}
 	oldParent := oldAbs[:strings.LastIndex(oldAbs, "/")]
 	if oldParent == "" {
 		oldParent = "/"
@@ -783,17 +841,21 @@ func (b *Baidu) Rename(ctx context.Context, old, new string) error {
 }
 
 // Delete 删除文件或目录。对照 baidu_backend.py:508-521。
-// errno=-9/-12（目标不存在）幂等成功。
+// errno=-9/-12（目标不存在）幂等成功；禁止删除根目录本身或越界路径。
 func (b *Baidu) Delete(ctx context.Context, path string) error {
+	abs, err := baiduAbsChecked(path, false)
+	if err != nil {
+		return err
+	}
 	q := url.Values{}
 	q.Set("method", "filemanager")
 	q.Set("opera", "delete")
 	form := url.Values{}
 	form.Set("async", "0")
-	filelist, _ := json.Marshal([]string{baiduAbs(path)})
+	filelist, _ := json.Marshal([]string{abs})
 	form.Set("filelist", string(filelist))
 
-	_, err := b.api(ctx, apiParams{endpoint: "file", query: q, form: form})
+	_, err = b.api(ctx, apiParams{endpoint: "file", query: q, form: form})
 	if err == nil {
 		b.cache.remove(path)
 		return nil
@@ -831,7 +893,10 @@ func (b *Baidu) UploadChunked(
 		return fmt.Errorf("%w: 本地源不是文件：%s", ErrNotFound, local)
 	}
 	total := fi.Size()
-	abs := baiduAbs(remote)
+	abs, err := baiduAbsChecked(remote, false)
+	if err != nil {
+		return err
+	}
 
 	// 远端已存在且大小一致：视为已完成（断点续传命中）
 	if size, err := b.GetSize(ctx, remote); err == nil && size == total {
@@ -904,7 +969,10 @@ func (b *Baidu) UploadOverwrite(ctx context.Context, local, remote string) error
 		return fmt.Errorf("%w: 本地源不是文件：%s", ErrNotFound, local)
 	}
 	total := fi.Size()
-	abs := baiduAbs(remote)
+	abs, err := baiduAbsChecked(remote, false)
+	if err != nil {
+		return err
+	}
 
 	if total <= baiduSimpleUploadMax {
 		if err := b.uploadSimple(ctx, f, abs); err != nil {

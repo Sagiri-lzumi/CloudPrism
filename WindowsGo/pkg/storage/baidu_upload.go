@@ -51,6 +51,8 @@ func (b *Baidu) uploadSuperfile(
 		}
 	}
 	blockList, _ := json.Marshal(md5s)
+	// MD5 计算完成即释放 4 MiB 临时缓冲，避免与步骤 3 的 3×4 MiB 并发分片缓冲叠加占内存
+	buf = nil
 
 	// 2) precreate 预创建，取 uploadid（百度据此合并分片）
 	q := url.Values{}
@@ -159,6 +161,9 @@ waitAll:
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// 4) create 合并分片为最终文件

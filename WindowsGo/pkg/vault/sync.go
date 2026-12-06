@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sagiri-lzumi/cloudprism/windowsgo/pkg/cryptox"
@@ -77,6 +78,7 @@ type SyncEngine struct {
 	vaultPath   string // 密库位置（空=后端根目录；否则为子目录名，无首尾斜杠）
 	filenameEnc bool   // 密库是否开启文件名加密
 	nameSalt    []byte // 文件名加密密钥盐（= 密库元信息 salt）
+	indexMu     sync.Mutex
 }
 
 // NewSyncEngine 构造同步引擎。filename_enc 为 True 时 nameSalt 必传
@@ -117,6 +119,7 @@ func (e *SyncEngine) encName(name string, isFile bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(key[:])
 	if isFile {
 		return cryptox.EncryptFilename(name, key[:])
 	}
@@ -132,9 +135,13 @@ func (e *SyncEngine) RemotePath(relPath string) (string, error) {
 	segs := strings.Split(strings.ReplaceAll(relPath, "\\", "/"), "/")
 	parts := make([]string, 0, len(segs))
 	for _, s := range segs {
-		if s != "" {
-			parts = append(parts, s)
+		if s == "" {
+			continue
 		}
+		if s == "." || s == ".." {
+			return "", fmt.Errorf("vault: 相对路径含非法越界段：%q", relPath)
+		}
+		parts = append(parts, s)
 	}
 	if len(parts) == 0 {
 		return "", errors.New("vault: 空相对路径无法生成远程路径")
@@ -207,6 +214,15 @@ func (e *SyncEngine) encryptWhole(payload []byte) ([]byte, error) {
 func (e *SyncEngine) decryptWholeFile(ctx context.Context, remotePath string) ([]byte, error) {
 	size, err := e.backend.GetSize(ctx, remotePath)
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, err
+		}
+		// WebDAV 等后端 HEAD 404 按约定归为 ErrBackend、不存在判定走 Exists；
+		// 仅当 Exists 明确返回 (false, nil) 时折叠为 ErrNotFound（修复 WebDAV 首次同步建索引必败），
+		// 鉴权/网络等故障时 Exists 返回错误，仍原样透出阻断盲覆。
+		if exists, exErr := e.backend.Exists(ctx, remotePath); exErr == nil && !exists {
+			return nil, fmt.Errorf("%w: %s", storage.ErrNotFound, remotePath)
+		}
 		return nil, err
 	}
 	if size <= 0 {
@@ -219,6 +235,9 @@ func (e *SyncEngine) decryptWholeFile(ctx context.Context, remotePath string) ([
 	header, err := cryptox.ParseBytes(ct)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errIndexCorrupt, err)
+	}
+	if len(header.Salt) != protocol.SaltLen {
+		return nil, fmt.Errorf("%w: 文件头盐长度异常（%d）", errIndexCorrupt, len(header.Salt))
 	}
 	offset := int64(header.HeaderLength)
 	if size <= offset || int64(len(ct)) <= offset || int64(len(ct)) < size {
@@ -282,6 +301,9 @@ type FileState struct {
 // UpdateIndex 合并上传成功的条目并安全覆盖重写索引。
 // 遇瞬态网络/后端读错直接报错返回，绝不以空索引为基底覆盖抹掉历史同步记录。
 func (e *SyncEngine) UpdateIndex(ctx context.Context, entries map[string]FileState) error {
+	e.indexMu.Lock()
+	defer e.indexMu.Unlock()
+
 	index, err := e.loadIndexStrict(ctx)
 	if err != nil {
 		return fmt.Errorf("vault: 读取既有同步索引失败（中止覆盖以防丢失历史）: %w", err)

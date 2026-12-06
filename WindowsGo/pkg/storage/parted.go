@@ -298,13 +298,15 @@ func (p *Parted) UploadChunked(
 	}
 	size := st.Size()
 	partSize := p.PartSize()
+	// 无论单对象还是多分卷、成功还是中途失败，均在返回时清理该路径的布局缓存，
+	// 防止前序分卷已覆盖旧对象后中途失败而留下过期布局。
+	defer p.forget(remote)
 
 	if partSize <= 0 || size <= partSize {
 		// 单对象路径：与未分卷时逐字节等价的既有行为
 		if err := p.inner.UploadChunked(ctx, local, remote, chunk, onProgress); err != nil {
 			return err
 		}
-		p.forget(remote)
 		// 文件由大变小（或重传）：清掉不再属于它的旧分卷，
 		// 否则读路径会优先命中单对象、把分卷留成永久垃圾
 		p.pruneParts(ctx, remote, 0)
@@ -328,7 +330,6 @@ func (p *Parted) UploadChunked(
 	if err := p.deleteSingle(ctx, remote); err != nil {
 		return err
 	}
-	p.forget(remote)
 	return nil
 }
 
@@ -519,9 +520,13 @@ func (p *Parted) readLogical(ctx context.Context, path string, start, end int64)
 
 // readParts 取 [start,end] 覆盖到的各卷并拼接。
 func (p *Parted) readParts(ctx context.Context, dir string, lay *remoteLayout, start, end int64) ([]byte, error) {
+	// 先夹紧 end 至 lay.size-1，避免 end=math.MaxInt64 时 end-start+1 发生 int64 溢出致 make panic
+	if end >= lay.size {
+		end = lay.size - 1
+	}
 	want := end - start + 1
-	if want > lay.size-start {
-		want = lay.size - start
+	if want < 0 {
+		want = 0
 	}
 	out := make([]byte, 0, want)
 	for _, part := range lay.parts {

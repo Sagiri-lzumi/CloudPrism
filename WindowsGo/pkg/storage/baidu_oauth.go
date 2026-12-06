@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -42,7 +43,8 @@ func ExchangeBaiduToken(ctx context.Context, appKey, secretKey, code string) (Ba
 	if err != nil {
 		return BaiduCredData{}, fmt.Errorf("构造授权请求失败: %w", sanitizeHTTPErr(err))
 	}
-	resp, err := http.DefaultClient.Do(req)
+	oauthClient := &http.Client{Transport: sharedTransport, Timeout: 30 * time.Second}
+	resp, err := oauthClient.Do(req)
 	if err != nil {
 		return BaiduCredData{}, fmt.Errorf("授权请求失败（网络/凭证无效）: %w", sanitizeHTTPErr(err))
 	}
@@ -53,7 +55,7 @@ func ExchangeBaiduToken(ctx context.Context, appKey, secretKey, code string) (Ba
 		RefreshToken string  `json:"refresh_token"`
 		ExpiresIn    float64 `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
 		return BaiduCredData{}, fmt.Errorf("授权响应解析失败: %w", err)
 	}
 	// 成功响应必有 access_token；缺失按 Python 语义整体判定为授权失败

@@ -67,7 +67,7 @@ func Describe(b Backend) (name, addr, kind string) {
 	case *Local:
 		return "本地文件夹", v.Root(), "local"
 	case *WebDAV:
-		return "WebDAV", v.baseURL, "webdav"
+		return "WebDAV", redactURLString(v.baseURL), "webdav"
 	case *Baidu:
 		return "百度网盘", "百度网盘（开放平台授权）", "baidu"
 	case *Parted:

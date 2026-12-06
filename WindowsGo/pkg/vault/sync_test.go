@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -420,5 +421,49 @@ func TestUpdateIndexAbortsOnTransientBackendError(t *testing.T) {
 	idx := eng.LoadIndex(ctx)
 	if _, ok := idx["old.txt"]; !ok {
 		t.Fatalf("瞬态错误后历史同步记录不应丢失，实得: %+v", idx)
+	}
+}
+
+// webdav404GetSizeBackend 模拟 WebDAV 语义：对不存在路径 GetSize 返回 ErrBackend (HTTP 404)，
+// 但 Exists 明确返回 (false, nil)。
+type webdav404GetSizeBackend struct {
+	storage.Backend
+}
+
+func (w *webdav404GetSizeBackend) GetSize(ctx context.Context, path string) (int64, error) {
+	sz, err := w.Backend.GetSize(ctx, path)
+	if errors.Is(err, storage.ErrNotFound) {
+		return 0, fmt.Errorf("%w: HEAD %s 失败：HTTP 404", storage.ErrBackend, path)
+	}
+	return sz, err
+}
+
+// TestUpdateIndexFirstSyncOnWebDAV404 回归防线（HIGH-01）：
+// WebDAV 首次同步尚无 .cloudprism_index 时，GetSize 返回 ErrBackend (404)，
+// decryptWholeFile 必须经 Exists 判缺失为 ErrNotFound，让首次 UpdateIndex 顺利建索引。
+func TestUpdateIndexFirstSyncOnWebDAV404(t *testing.T) {
+	ctx := context.Background()
+	_, b, _ := newSyncFixture(t)
+	wb := &webdav404GetSizeBackend{Backend: b}
+
+	sess := session.New("sync-pw")
+	defer sess.Close()
+	eng := NewSyncEngine(sess, wb, "", true, []byte("fixed-salt-16B!"))
+	if err := eng.UpdateIndex(ctx, map[string]FileState{
+		"first.txt": {Size: 42, Mtime: 123, Remote: "first.cpenc"},
+	}); err != nil {
+		t.Fatalf("WebDAV 首次同步建索引不应失败: %v", err)
+	}
+	idx := eng.LoadIndex(ctx)
+	if got, ok := idx["first.txt"]; !ok || got.Size != 42 {
+		t.Fatalf("建索引后读回内容不符: %+v", idx)
+	}
+
+	// RemotePath 必须拒绝 "." / ".." 段
+	if _, err := eng.RemotePath("../escape.txt"); err == nil {
+		t.Fatal("RemotePath 应拒绝 .. 越界段")
+	}
+	if _, err := eng.RemotePath("a/./b.txt"); err == nil {
+		t.Fatal("RemotePath 应拒绝 . 路径段")
 	}
 }
