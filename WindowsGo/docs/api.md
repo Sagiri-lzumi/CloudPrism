@@ -109,7 +109,7 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 | 17 | `POST /api/app/version` | 运行时版本串（Go 版本 + 内嵌前端构建指纹） | 默认 |
 | 18 | `POST /api/app/session` | 查询当前来源是否为本机回环（`{isLocal, hasRemote}`） | 默认 |
 | 19 | `POST /api/app/quit` | 优雅退出进程 | **本机** |
-| 20 | `POST /api/app/logtail` | 读取最近 32KB 脱敏运行日志（`{content, path}`） | **本机** |
+| 20 | `POST /api/app/logtail` | 读取最近 64KB（64 KiB）脱敏运行日志（`{content, path}`） | **本机** |
 | 21 | `POST /auth/login` | 令牌登录（校验通过种 HttpOnly Cookie，支持 JSON 原地返回） | 公开（带失败限流） |
 | 22 | `POST /auth/logout` | 清除远端访问 Cookie | 默认 |
 | 23 | `GET /api/events` | SSE 事件流（附 `X-Accel-Buffering: no`、`retry: 2000` 与 15s keepalive） | 默认 |
@@ -118,36 +118,36 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 23 | `POST /api/files/list` | 列目录（支持 `silent: true` 静默刷新不续期自动锁） | 默认 |
-| 24 | `POST /api/files/newfolder` | 新建文件夹 | 默认 |
-| 25 | `POST /api/files/rename` | 重命名条目 | 默认 |
-| 26 | `POST /api/files/delete` | 批量删除（目录递归，异步入队） | 默认 |
-| 27 | `POST /api/files/export` | 解密导出到宿主机指定本地目录 | **本机** |
+| 24 | `POST /api/files/list` | 列目录（支持 `silent: true` 静默刷新不续期自动锁） | 默认 |
+| 25 | `POST /api/files/newfolder` | 新建文件夹 | 默认 |
+| 26 | `POST /api/files/rename` | 重命名条目 | 默认 |
+| 27 | `POST /api/files/delete` | 批量删除（目录递归，异步入队） | 默认 |
+| 28 | `POST /api/files/export` | 解密导出到宿主机指定本地目录 | **本机** |
 
 ### 2.4 LocalFS 域（3，仅本机）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 28 | `POST /api/fs/drives` | 列盘符（目录选择器「此电脑」视图） | **本机** |
-| 29 | `POST /api/fs/dirs` | 列指定目录的子目录 | **本机** |
-| 30 | `POST /api/fs/mkdir` | 在指定目录下新建文件夹 | **本机** |
+| 29 | `POST /api/fs/drives` | 列盘符（目录选择器「此电脑」视图） | **本机** |
+| 30 | `POST /api/fs/dirs` | 列指定目录的子目录 | **本机** |
+| 31 | `POST /api/fs/mkdir` | 在指定目录下新建文件夹 | **本机** |
 
 ### 2.5 Settings 域（12）
 
 | # | 路径 | 用途 | 权限 |
 |---|---|---|---|
-| 31 | `POST /api/settings/get` | 聚合返回全部设置 | 默认 |
-| 32 | `POST /api/settings/settheme` | 主题档位 | 默认 |
-| 33 | `POST /api/settings/setfontsize` | 界面字号 px | 默认 |
-| 34 | `POST /api/settings/setcache` | 缓存上限 + 缓存根目录 | **本机** |
-| 35 | `POST /api/settings/setchunksize` | 分块大小（=分块阈值） | 默认 |
-| 36 | `POST /api/settings/cacheinfo` | 缓存运行时信息 | 默认 |
-| 37 | `POST /api/settings/purgecache` | 清空缓存，返回清空后状态 | **本机** |
-| 38 | `POST /api/settings/settransfer` | 分块档位 + 并发任务数 | 默认 |
-| 39 | `POST /api/settings/setautolock` | 自动锁档位 | **本机** |
-| 40 | `POST /api/settings/setmaxcores` | 单任务加密核心数 | 默认 |
-| 41 | `POST /api/settings/setsyncdir` | 文件夹同步本地目录 | **本机** |
-| 42 | `POST /api/settings/syncnow` | 触发一轮增量同步 | **本机** |
+| 32 | `POST /api/settings/get` | 聚合返回全部设置 | 默认 |
+| 33 | `POST /api/settings/settheme` | 主题档位 | 默认 |
+| 34 | `POST /api/settings/setfontsize` | 界面字号 px | 默认 |
+| 35 | `POST /api/settings/setcache` | 缓存上限 + 缓存根目录 | **本机** |
+| 36 | `POST /api/settings/setchunksize` | 分块大小（=分块阈值） | 默认 |
+| 37 | `POST /api/settings/cacheinfo` | 缓存运行时信息 | 默认 |
+| 38 | `POST /api/settings/purgecache` | 清空缓存，返回清空后状态 | **本机** |
+| 39 | `POST /api/settings/settransfer` | 分块档位 + 并发任务数 | 默认 |
+| 40 | `POST /api/settings/setautolock` | 自动锁档位 | **本机** |
+| 41 | `POST /api/settings/setmaxcores` | 单任务加密核心数 | 默认 |
+| 42 | `POST /api/settings/setsyncdir` | 文件夹同步本地目录 | **本机** |
+| 43 | `POST /api/settings/syncnow` | 触发一轮增量同步 | **本机** |
 
 ### 2.6 Transfer 域（10）
 
@@ -288,18 +288,22 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 - 请求体：无。响应：运行时版本串（由 `main.go` 注入 `versionFn`，含 Go 版本与内嵌前端构建指纹；未注入时回退 `"web-mode"`）。
 
 #### 3.2.3 `POST /api/app/session`
-- 请求体：无。响应：`SessionInfo`（§4.12）= `{"isLocal": bool, "hasRemote": bool}`。
+- 请求体：无。响应：`SessionInfo`（§4.11）= `{"isLocal": bool, "hasRemote": bool}`。
 - 说明：告知前端当前请求是否为本机回环来源（决定上传通路与宿主机专属功能可见性）以及服务端是否存在活跃远端入口。
 
 #### 3.2.4 `POST /api/app/quit`
 - 请求体：无。响应：`{"ok":true}`（延迟约 200ms 让本响应先刷新再退出）。
 - **权限：仅本机**（远端即使令牌正确也 403）。
 
-#### 3.2.5 `POST /auth/login`
-- 请求体：`application/x-www-form-urlencoded`（`token=<访问令牌>`）。
-- 响应：校验通过种下 `cp_lan_token` Cookie（`HttpOnly; SameSite=Lax; Max-Age=30d`，HTTPS/反代下自动附 `Secure`）并 `303 See Other` 跳转 `/`；失败回 `401` 登录页（计入失败限流）。
+#### 3.2.5 `POST /api/app/logtail`
+- 请求体：无。响应：`{"content": string, "path": string}`（最近 64 KiB 已脱敏运行日志内容与日志文件路径）。
+- **权限：仅本机**（远端即使令牌正确也 403）。
 
-#### 3.2.6 `POST /auth/logout`
+#### 3.2.6 `POST /auth/login`
+- 请求体：`application/x-www-form-urlencoded`（`token=<访问令牌>`）。
+- 响应：校验通过种下 `cp_lan_token` Cookie（`HttpOnly; SameSite=Lax; Max-Age=30d`，HTTPS/反代下自动附 `Secure`）并 `303 See Other` 跳转 `/`（请求带 `Accept: application/json` 时返回 `{"ok":true}`）；失败回 `401` 登录页或 JSON 错误（计入失败限流）。
+
+#### 3.2.7 `POST /auth/logout`
 - 请求体：无。响应：`{"ok":true}`（清除 `cp_lan_token` Cookie，`Max-Age=-1`）。
 
 ### 3.3 Files 域
@@ -336,11 +340,11 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 
 #### 3.4.1 `POST /api/fs/drives`
 - 请求体：无。
-- 响应：`LocalListing`（§4.8）：`{"path":"", "parent":"", "drives":[...], "dirs":[]}`。
+- 响应：`LocalListing`（§4.7）：`{"path":"", "parent":"", "drives":[...], "dirs":[]}`。
 
 #### 3.4.2 `POST /api/fs/dirs`
 - 请求体：`{"path": string, "files": bool}`（path 空串等价于 drives；`files` 缺省 false）。
-- 响应：`LocalListing`（§4.8；`drives` 仅在 path 空串时有值；`files` 仅 `files=true` 时有值）。
+- 响应：`LocalListing`（§4.7；`drives` 仅在 path 空串时有值；`files` 仅 `files=true` 时有值）。
 - 说明：`files=true` 为「上传文件」选择器模式，一并返回本层文件（`LocalFileEntry`，含 size）；目录选择器一律不传。单层最多 2000 项（**两种模式都只按实际返回条目计**，目录模式不因同层文件多而被挤掉目录），超出置 `truncated=true`；隐藏/系统属性条目保留并标记 `hidden`。
 
 #### 3.4.3 `POST /api/fs/mkdir`
@@ -380,10 +384,10 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 - 说明：该值同时是「是否分块」的阈值；clamp 到 [MinChunkMB, MaxChunkMB]。对后续新建缓存条目生效。
 
 #### 3.5.6 `POST /api/settings/cacheinfo`
-- 请求体：无。响应：`CacheInfo`（§4.7）。
+- 请求体：无。响应：`CacheInfo`（§4.6）。
 
 #### 3.5.7 `POST /api/settings/purgecache`
-- 请求体：无。响应：`CacheInfo`（§4.7，清空后状态）。
+- 请求体：无。响应：`CacheInfo`（§4.6，清空后状态）。
 
 #### 3.5.8 `POST /api/settings/settransfer`
 - 请求体：`{"chunkIndex": number, "concurrent": number}`。响应：`{"ok":true}`。
@@ -408,45 +412,54 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 
 #### 3.6.1 `POST /api/transfer/upload`（multipart）
 - 请求体：`multipart/form-data`，字段：
-  - `files`: 文件数组（字段名 `files`；`<input type=file>`/拖放的 File 对象）
-  - `paths`: **JSON 数组字符串**，与 files 同序——第 i 项的相对路径（如 `["photos/2026/a.jpg"]`）；不传时退化为按文件名平铺上传
-  - `remoteDir`: 目标远端目录（空串 = 密库根）
-- 响应：`{"enqueued": number}`（本次实际入队文件数）。
+  - `files`: 文件数组（字段名 `files`；`<input type=file>`/拖放的 File 对象，单次最多 10000 个文件 part）
+  - `paths`: **JSON 数组字符串**（上限 16 MiB，超限报错不静默截断），与 files 同序——第 i 项的相对路径（如 `["photos/2026/a.jpg"]`）；不传时退化为按文件名平铺上传
+  - `remoteDir`: 目标远端目录（上限 64 KiB，超限报错；空串 = 密库根）
+- 响应：`{"enqueued": number, "taskIds": number[]}`（本次实际入队文件数与对应任务 ID 列表，平铺重名自动编号防覆盖）。
 - 说明：
-  - 文件先落本地暂存目录（镜像相对路径为嵌套目录），再经 `appstate.UploadPaths` 异步入队加密上传；
+  - 文件先落本地暂存目录（镜像相对路径为嵌套目录），再经 `appstate.UploadPathsWithIDs` 异步入队加密上传；
   - **暂存回收由任务终态回调负责**，入队失败分支由本函数兜底清理；
-  - 相对路径是**不可信输入**：含 `..`、绝对路径、盘符、NUL 的路径使整次上传被拒绝（不做静默降级）；
+  - 相对路径与文件名均为**不可信输入**：含 `..`、绝对路径、盘符、NUL、Windows 保留设备名（`CON`/`NUL`/`COM1` 等）的路径使整次上传被拒绝（不做静默降级）；
   - 加密发生在入队后的传输管线（上传 = 加密 → 分块上传），前端「拖入即加密」只是把文件交给队列。
 
 #### 3.6.2 `POST /api/transfer/scanpaths`（仅本机，v1.02 新增）
 - 请求体：`{"paths": string[]}`（本机绝对路径，目录或文件；空数组报错）。
-- 响应：`UploadPlan`（§4.10）：`{"items": UploadPlanItem[], "totalFiles": number, "totalDirs": number, "totalBytes": number, "truncated": bool}`。
+- 响应：`UploadPlan`（§4.9）：`{"items": UploadPlanItem[], "totalFiles": number, "totalDirs": number, "totalBytes": number, "truncated": bool}`。
 - 说明：**只扫描、不入队**——给用户一份「待上传清单」确认（误选整个盘符的代价太大）；纯本地操作，**未连接密库也能预览**。明细最多 500 条（`scanMaxDetail`），文件总数上限 200000（`scanMaxFiles`，超限置 `truncated=true`，统计不完整必须如实告知）。
 - **权限：仅本机**——能读主机任意路径的文件内容，比 /api/fs/* 更硬，远端即使令牌正确也 403。
 
 #### 3.6.3 `POST /api/transfer/uploadpaths`（仅本机，v1.02 新增）
 - 请求体：`{"paths": string[], "remoteDir": string}`（paths 空数组报错）。
-- 响应：`{"enqueued": number}`。
+- 响应：`{"enqueued": number, "taskIds": number[]}`（`taskIds` 与 `expandLocalPaths` / `UploadPlan.items` 顺序严格一致，供前端精准绑定上传占位）。
 - 说明：**直读本机路径入队上传**：后端自己打开这些文件，内容完全不经过浏览器，也不在 C 盘留暂存副本。与 scanpaths 同源于 `appstate.expandLocalPaths`，清单与实际传输不会不一致。
 - **权限：仅本机**（理由同 scanpaths）。
 
 #### 3.6.4 `POST /api/transfer/downloadurl`
 - 请求体：`{"remote": string, "display": string}`（display 用于响应头文件名）。
-- 响应：`{"url": string}`（相对路径，形如 `/d/{token}/{display}`）。
+- 响应：`{"url": string}`（相对路径，形如 `/d/{token}/{display}`；远端访问自动附加 `?mt=` HMAC 签名）。
 - 错误：`not-found` / `not-vault-file` / `backend` / `locked`。
 
-#### 3.6.5 `POST /api/transfer/tasks`
+#### 3.6.5 `POST /api/transfer/downloadzip`
+- 请求体：`{"items": [{"remote": string, "display": string}], "name"?: string}`（`items` 必填且上限 500 项；`name` 为期望归档文件名，缺省由后端补全 `.zip`）。
+- 响应：`{"url": string}`（相对路径，形如 `/d-zip/{token}/{archive}.zip`；远端访问自动附加 `?mt=` HMAC 签名）。
+- 错误：`not-found` / `not-vault-file` / `backend` / `locked`。
+
+#### 3.6.6 `POST /api/transfer/tasks`
 - 请求体：无。响应：`TaskView[]`（§4.3）。
 - 说明：只服务页面初始化与下拉刷新；活动传输的实时明细由 `st:frame` 推送。
 
-#### 3.6.6 `POST /api/transfer/retry`
+#### 3.6.7 `POST /api/transfer/retry`
 - 请求体：`{"id": number}`。响应：`{"ok":true}`。
-- 错误：`not-found`（任务不存在）等。
+- 说明：将失败或已取消的任务重新入队；任务不存在或已被清理时幂等忽略并返回 `{"ok":true}`。
 
-#### 3.6.7 `POST /api/transfer/cancelall`
+#### 3.6.8 `POST /api/transfer/cancel`
+- 请求体：`{"id": number}`。响应：`{"ok":true}`。
+- 说明：取消单个等待中或进行中的任务并清理其重试暂存加密容器；任务不存在或已终结时幂等返回。
+
+#### 3.6.9 `POST /api/transfer/cancelall`
 - 请求体：无。响应：`{"ok":true}`。说明：已完成的保留供清理。
 
-#### 3.6.8 `POST /api/transfer/clearfinished`
+#### 3.6.10 `POST /api/transfer/clearfinished`
 - 请求体：无。响应：`{"ok":true}`。说明：失败任务需先 Retry 或经此移除。
 
 ### 3.7 Preview 域
@@ -486,7 +499,12 @@ UI 按 `code` 分流（见 §5 错误码目录）；`message` 为可直接展示
 - 请求体：`{"iface": string}`。响应：`NetworkSnapshot`（§4.10）。
 - **权限：仅本机**。先持久化有序规则再更新内存，删除指定离线网卡的残留规则并触发对账。
 
-#### 3.8.5 `POST /api/net/rotatetoken`
+#### 3.8.5 `POST /api/net/setextrahosts`
+- 请求体：`{"hosts": string[]}`（自定义额外放行域名或 NAT 端口映射列表，如 `["home.example.com:17840"]`；空数组表示清空）。
+- 响应：`NetworkSnapshot`（§4.10）。
+- **权限：仅本机**。持久化至 `network/extra_hosts` 并立即触发闸门对账（自动确保访问令牌已激活；经 `extra_hosts` 或反代头到达回环的请求一律按远端强制鉴权并受 `localOnlyPaths` 拦截），同时踢断既有远端 SSE 令权限变更即时生效。
+
+#### 3.8.6 `POST /api/net/rotatetoken`
 - 请求体：无。响应：`{"token": string}`（新令牌）。
 - **权限：仅本机**。立即刷新访问闸门令牌并踢断所有存量远端 SSE。
 
@@ -658,7 +676,7 @@ interface StateFrame {
 
 ### 4.10 NetworkSnapshot / NicState / NicRule
 
-`web.NetworkSnapshot` —— `POST /api/net/{status,refresh,apply,removerule}` 响应（全部切片保证为空数组 `[]`，绝不序列化为 `null`）：
+`web.NetworkSnapshot` —— `POST /api/net/{status,refresh,apply,removerule,setextrahosts}` 响应（全部切片保证为空数组 `[]`，绝不序列化为 `null`）：
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
@@ -739,7 +757,7 @@ interface StateFrame {
 
 ---
 
-## 7. 媒体 / 流式路由（/s/ /t/ /d/）
+## 7. 媒体 / 流式路由（/s/ /t/ /d/ /d-zip/）
 
 ### 7.1 URL 形态
 
@@ -748,6 +766,7 @@ interface StateFrame {
 | /s/ | `/s/{token}/{display-name}` | 视频/音频流（Range + 流式解密） |
 | /t/ | `/t/{token}` | 缩略图 JPEG（注册时注入） |
 | /d/ | `/d/{token}/{display-name}` | 全文件下载（`<a download>`） |
+| /d-zip/ | `/d-zip/{token}/{archive}.zip` | 多文件流式无压缩 Store ZIP 打包下载 |
 
 - `token`：32 位十六进制（16 字节 crypto/rand），仅注册方（后端）与拿到 URL 的前端可见；
   display-name 参与路径只为可读性（复制链接/书签），**服务端按 token 找 entry，尾巴不参与判定**。
@@ -760,7 +779,7 @@ interface StateFrame {
 - `HEAD`：`200` + `Content-Length=明文总量` + 强 `ETag`（播放器探时长与断点校验用）。
 - 空文件（0 字节）：无 Range 返回 `200 OK` + `Content-Length: 0`；带任意 Range 返回 `416` + `Content-Range: bytes */0`（RFC 9110）。
 - 正常：`206` + `Content-Range` + 强 `ETag`，按 RFC 9110 校验 `If-Range`（失配回退 `200` 全量）；按 256KiB 窗口边解边发；开放式 Range 截断 `2MiB`、显式闭区间放宽至 `4MiB`；附加 `?noprefetch=1` 时跳过后台 2MiB 缓存预读（视频封面抽帧用）。
-- `Range` 越界：`416` + `Content-Range: bytes */total`（不回退整文件）。
+- `Range` 越界或空范围（如 `bytes=-`）：`416` + `Content-Range: bytes */total`（不回退整文件）；非 `bytes=` 单位的 `Range` 头按 RFC 9110 忽略并回退 `200` 全量。
 - 首窗口失败：`502`（响应头未发）；中途窗口失败：断流（播放器感知 Content-Length 不足自动重试）。
 - `Content-Type` 按**展示名扩展名**推断（`MIMEForDisplayName`）——Chromium `<video>` 强依赖 MIME。
 - **v1.02 内联类型白名单**（`StreamContentType`）：只有 `mimeByExt` 表内**纯媒体/文档**类型（视频/音频/位图/PDF/纯文本/JSON，含 avif/heic/heif/tif/tiff/ico/csv 等新增项）内联渲染；白名单外的扩展名（`.html`/`.svg`/`.xml` 与所有未知类型）一律降级为 `application/octet-stream` + `Content-Disposition: attachment`——否则密库里的文件会在应用源上被当页面执行（存储型 XSS：回环来源免令牌，脚本可直接调 /api/*）。
@@ -777,12 +796,18 @@ interface StateFrame {
 - `Content-Type: application/octet-stream`。
 - `Content-Disposition: attachment`，双轨文件名：`filename`（ASCII 安全回退名）+ `filename*`（RFC 5987 UTF-8 原名，中文保留）。
 
-### 7.5 令牌生命周期
+### 7.5 /d-zip/（多文件流式打包下载）
+
+- 采用无压缩 `zip.Store` 模式逐个成员按 256KiB 窗口边解边写、写后 `memguard.Scrub` 擦除明文，零额外临时磁盘占用；不支持 Range（不输出 `Content-Length`）。
+- 重名成员自动编号去重，Windows DOS 保留设备名（如 `CON.txt`）自动加前缀 `_` 防解压异常。
+- 若响应头发出后中途读取或解密出错，直接以 `panic(http.ErrAbortHandler)` 切断 TCP 连接，绝不写出 ZIP 中央目录尾，防止客户端把残缺包误判为完整下载。
+
+### 7.6 令牌生命周期
 
 - 注册：媒体/缩略图/下载 URL 签发时注册 entry（同 kind+同远端路径幂等，重复注册返回既有令牌并递增服务端引用计数 `refs`）。
 - 吊销：`POST /api/preview/revoke {token}`（前端从 URL 路径第 2 段取 token）；播放器关闭/离开预览页调用。服务端递减 `refs`，仅在引用计数归零时真正移除条目并清零密钥，防止多标签页或多设备共用同一媒体时提前失效。
 - 锁库：注册表整体 `RevokeAll`（忽略引用计数强制清空，派生密钥一并清零）。
-- **v1.02 写路径自动吊销**（`RevokeRemote` → `RevokePath`/`RevokePrefix`）：上传/重命名/删除完成后，后端强制吊销该远端路径（及目录前缀）上的全部注册（三种 Kind 一并扫，忽略引用计数）——幂等注册冻结了注册时刻的文件头/密钥/大小，覆盖后旧 Entry 会解出乱码，必须让下次预览重新注册。
+- **v1.02 写路径自动吊销**（`RevokeRemote` → `RevokePath`/`RevokePrefix`）：上传/重命名/删除完成后，后端强制吊销该远端路径（及目录前缀）上的全部注册（包含 `/s/`、`/t/`、`/d/` 与引用到该路径的 `/d-zip/` 条目，忽略引用计数）——幂等注册冻结了注册时刻的文件头/密钥/大小，覆盖后旧 Entry 会解出乱码，必须让下次预览重新注册。
 - 注册表容量上限 4096；触及上限时自动按最久未使用（LRU，`evictOldestLocked`）淘汰最老条目并清零其密钥，避免历史令牌泄漏导致新媒体无法注册。
 - 幂等前提是「注册后文件内容不变」——远端文件被覆盖后需强制吊销旧令牌再注册。
 
@@ -796,9 +821,9 @@ interface StateFrame {
 
 | # | 规则 | 失败响应 |
 |---|---|---|
-| 0a | **Host 白名单**：只认本机回环 + 主端口、当前已启用的逐网卡动态绑定 `(ip, port)`（80/443 自动兼容省略端口）及 `config.json` 的 `allowed_hosts`——防 DNS rebinding 与未授权网卡越界访问 | `403` |
-| 0b | **Origin 校验**（仅非 GET/HEAD/OPTIONS）：存在 Origin 时须与 Host 同口径；`null`/畸形一律拒绝；缺失放行（curl/托盘等非浏览器客户端）——防 CSRF 盲打 | `403` |
-| 1 | **回环来源永远免令牌**（本机浏览器/托盘/单实例探测零摩擦；配置 `require_auth_for_proxy` 且带反代头时除外） | — |
+| 0a | **Host 白名单**：只认本机回环 + 主端口、当前已启用的逐网卡动态绑定 `(ip, port)`（80/443 自动兼容省略端口）、运行期 `extra_hosts` 及 `config.json` 的 `allowed_hosts`——防 DNS rebinding 与未授权网卡越界访问 | `403` |
+| 0b | **Origin 校验**（仅非 GET/HEAD/OPTIONS）：存在 Origin 时须为 `http`/`https` 协议且与 Host 同口径；`null`/畸形/非 HTTP(S) 一律拒绝；缺失放行（curl/托盘等非浏览器客户端）——防 CSRF 盲打 | `403` |
+| 1 | **回环来源永远免令牌**（本机浏览器/托盘/单实例探测零摩擦；Host 命中 `extra_hosts`，或启用 `require_auth_for_proxy` / 非空 `extra_hosts` 且携带 `X-Forwarded-For`/`X-Real-IP`/`CF-Connecting-IP`/`Forwarded` 反代头时除外，强制走令牌鉴权并受本机专属端点拦截） | — |
 | 2 | **非回环必须带令牌**；令牌为空时非回环一律拒绝（fail-closed） | `401`（API 返回 JSON `unauthorized`，页面返回登录页） |
 | 3 | **本机专属端点（21 条）**：`/api/app/{quit,logtail}`、`/api/fs/{drives,dirs,mkdir}`、`/api/transfer/{scanpaths,uploadpaths}`、`/api/files/export`、`/api/settings/{setcache,purgecache,setautolock,setsyncdir,syncnow}`、`/api/vault/{baiduauthurl,baidusaveauth,baiduclearauth}`、`/api/net/{refresh,apply,removerule,setextrahosts,rotatetoken}`，远端即使令牌正确也拒绝；另 `/api/vault/open` 与 `/api/vault/connectother` 对远端本地密库仅允许解锁/切换到已登记记录 | `403`（API 路径回 JSON） |
 
@@ -910,7 +935,7 @@ src/
 8. **删除是异步的**（v1.02）：`Files.Delete` 只返回 `enqueued`，删除进度/成败看传输任务；提交成功后的乐观摘除是「已受理」语义——真失败由终态刷新带回，不要显示「已删除」而要说「已开始删除」。
 9. **两条上传通路不可混用**：拖放只能走 multipart（无绝对路径）；按钮必须走 scanpaths/uploadpaths（仅本机端点，远端 403）。
 10. **方法必须是 POST**（v1.02 起后端强制）：任何 GET 调用 `/api/*` 都会 405；单实例探测（ping）也已是 POST。
-12. **`/s/` 白名单语义**：非白名单类型（html/svg/xml/未知）会被强制当附件下载，预览页不要假设任意扩展名都能内联播放。
+11. **`/s/` 白名单语义**：非白名单类型（html/svg/xml/未知）会被强制当附件下载，预览页不要假设任意扩展名都能内联播放。
 
 ---
 
