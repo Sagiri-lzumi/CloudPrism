@@ -528,3 +528,96 @@ func TestStripToken(t *testing.T) {
 		}
 	}
 }
+
+// TestGuardExtraHostsRequiresAuthWithoutConfigProxyFlag 回归防线（CRIT-01）：
+// 默认 require_auth_for_proxy=false 时，通过 UI 配置的 extra_hosts 经本机反代/隧道访问
+// 绝不可被视为可信回环，必须强制令牌鉴权并受 21 条 localOnlyPaths 限制；
+// 而本机直接访问 127.0.0.1:7840 仍保持免令牌。
+func TestGuardExtraHostsRequiresAuthWithoutConfigProxyFlag(t *testing.T) {
+	const tok = "secret-token"
+	g := newTestGuard(tok)
+	g.setExtraHosts([]string{"tunnel.example.com"})
+
+	// 1. 经本机反代（RemoteAddr=127.0.0.1）访问 extra_hosts 且无令牌 -> 401
+	w := serve(g, http.MethodGet, "/api/app/state", "127.0.0.1:54321", func(r *http.Request) {
+		r.Host = "tunnel.example.com"
+	})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("回环反代命中 extra_hosts 无令牌应 401，实得 %d", w.Code)
+	}
+
+	// 2. 携带正确令牌访问普通接口 -> 200，访问 localOnlyPaths -> 403
+	wOK := serve(g, http.MethodPost, "/api/vault/state", "127.0.0.1:54321", func(r *http.Request) {
+		r.Host = "tunnel.example.com"
+		r.Header.Set("Authorization", "Bearer "+tok)
+	})
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("extra_hosts 携带合法令牌访问普通 API 应 200，实得 %d", wOK.Code)
+	}
+	for path := range localOnlyPaths {
+		wForbid := serve(g, http.MethodPost, path, "127.0.0.1:54321", func(r *http.Request) {
+			r.Host = "tunnel.example.com"
+			r.Header.Set("Authorization", "Bearer "+tok)
+		})
+		if wForbid.Code != http.StatusForbidden {
+			t.Fatalf("extra_hosts 远端访问本机端点 %s 应 403，实得 %d", path, wForbid.Code)
+		}
+	}
+
+	// 3. 反代改写 Host 为 127.0.0.1:7840 但带 Forwarded / X-Forwarded-For -> 401
+	for _, hdr := range [][2]string{
+		{"X-Forwarded-For", "203.0.113.5"},
+		{"Forwarded", "for=203.0.113.5;proto=https"},
+	} {
+		wProxy := serve(g, http.MethodGet, "/api/app/state", "127.0.0.1:54321", func(r *http.Request) {
+			r.Host = "127.0.0.1:7840"
+			r.Header.Set(hdr[0], hdr[1])
+		})
+		if wProxy.Code != http.StatusUnauthorized {
+			t.Fatalf("带代理头 %s 访问回环 Host 应 401，实得 %d", hdr[0], wProxy.Code)
+		}
+	}
+
+	// 4. 本机直接访问 127.0.0.1:7840（无代理头）仍免令牌放行
+	wLocal := serve(g, http.MethodPost, "/api/app/quit", "127.0.0.1:54321", nil)
+	if wLocal.Code != http.StatusOK {
+		t.Fatalf("本机直连回环应放行，实得 %d", wLocal.Code)
+	}
+}
+
+// TestGuardOriginSchemeIPv6AndForwarded 回归防线（MED-14）：
+// 验证 Origin 协议校验（仅 http/https）、IPv6 方括号归一化以及 RFC 7239 Forwarded 识别。
+func TestGuardOriginSchemeIPv6AndForwarded(t *testing.T) {
+	g := newTestGuard("tok")
+	g.configureProxy([]string{"[fd7a::1]", "pan.example.com"}, true, true)
+
+	// 1. 非 http/https 协议 Origin 必须拒绝
+	for _, badOrigin := range []string{"ftp://127.0.0.1:7840", "javascript://127.0.0.1:7840", "file://127.0.0.1:7840"} {
+		w := serve(g, http.MethodPost, "/api/vault/open", "127.0.0.1:52341", func(r *http.Request) {
+			r.Header.Set("Origin", badOrigin)
+		})
+		if w.Code != http.StatusForbidden {
+			t.Errorf("非法协议 Origin %q 应 403，实得 %d", badOrigin, w.Code)
+		}
+	}
+
+	// 2. 配置带方括号的 IPv6 允许匹配裸方括号与带端口形式；不闭合方括号必须拒绝
+	for _, goodHost := range []string{"[fd7a::1]", "[fd7a::1]:7840"} {
+		if !g.hostAllowed(goodHost) {
+			t.Errorf("合法 IPv6 Host %q 应放行", goodHost)
+		}
+	}
+	for _, badHost := range []string{"[::1", "::1]", "[fd7a::1"} {
+		if g.hostAllowed(badHost) {
+			t.Errorf("方括号不闭合 Host %q 应拒绝", badHost)
+		}
+	}
+
+	// 3. RFC 7239 Forwarded 触发非可信回环拦截
+	w := serve(g, http.MethodGet, "/api/app/state", "127.0.0.1:52341", func(r *http.Request) {
+		r.Header.Set("Forwarded", "for=198.51.100.2")
+	})
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("携带 RFC 7239 Forwarded 头未带令牌应 401，实得 %d", w.Code)
+	}
+}

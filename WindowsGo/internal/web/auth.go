@@ -173,18 +173,58 @@ func (g *guard) setDynamicBindings(list []hostPort) {
 	g.bindMu.Unlock()
 }
 
+// normalizeHostEntry 将配置或请求中的 Host / Host:Port 归一化为统一的小写形式，
+// 确保带方括号的 IPv6 字面量（如 "[fd7a::1]" 与 "fd7a::1"）在白名单匹配时一致。
+func normalizeHostEntry(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return ""
+	}
+	if h, p, err := net.SplitHostPort(low); err == nil {
+		h = strings.Trim(h, "[]")
+		if h == "" || p == "" {
+			return ""
+		}
+		return net.JoinHostPort(h, p)
+	}
+	if strings.HasPrefix(low, "[") || strings.HasSuffix(low, "]") {
+		if !strings.HasPrefix(low, "[") || !strings.HasSuffix(low, "]") {
+			return ""
+		}
+		inner := low[1 : len(low)-1]
+		if inner == "" || strings.ContainsAny(inner, "[]") {
+			return ""
+		}
+		return inner
+	}
+	return low
+}
+
 // setExtraHosts 运行期热更新界面配置的额外 Host / 端口映射白名单（无需重启）。
 func (g *guard) setExtraHosts(hosts []string) {
 	set := make(map[string]struct{}, len(hosts))
 	for _, raw := range hosts {
-		h := strings.ToLower(strings.TrimSpace(raw))
-		if h != "" {
+		if h := normalizeHostEntry(raw); h != "" {
 			set[h] = struct{}{}
 		}
 	}
 	g.bindMu.Lock()
 	g.extraHosts = set
 	g.bindMu.Unlock()
+}
+
+// hasExtraHosts 返回当前是否配置了界面动态额外放行域名。
+func (g *guard) hasExtraHosts() bool {
+	g.bindMu.RLock()
+	defer g.bindMu.RUnlock()
+	return len(g.extraHosts) > 0
+}
+
+// proxyAuthRequired 返回当前是否启用了配置侧的反代强制鉴权。
+func (g *guard) proxyAuthRequired() bool {
+	g.bindMu.RLock()
+	defer g.bindMu.RUnlock()
+	return g.requireAuthForProxy
 }
 
 // mdnsHost 返回本机 mDNS 主机名（如 "my-pc.local"）；未知时为空串。
@@ -196,8 +236,7 @@ func (g *guard) mdnsHost() string {
 func (g *guard) configureProxy(allowedHosts []string, trustProxy, requireAuthForProxy bool) {
 	set := make(map[string]struct{}, len(allowedHosts))
 	for _, raw := range allowedHosts {
-		h := strings.ToLower(strings.TrimSpace(raw))
-		if h != "" {
+		if h := normalizeHostEntry(raw); h != "" {
 			set[h] = struct{}{}
 		}
 	}
@@ -213,8 +252,9 @@ func (g *guard) allowDevOrigin(origin string) {
 }
 
 // isTrustedLoopback 判断请求是否属于可信的本机回环来源。
-// 开启 requireAuthForProxy 时，经反向代理转发或命中 allowed_hosts 的回环请求
-// 按远端处理（必须鉴权 + 受 localOnlyPaths 限制），杜绝反代绕过鉴权。
+// 命中 UI 动态配置的 extra_hosts（或配置了 extra_hosts 且携带代理转发头），
+// 以及开启 requireAuthForProxy 后经反向代理转发或命中 allowed_hosts 的回环请求，
+// 一律按远端处理（必须鉴权 + 受 localOnlyPaths 限制），杜绝反代/隧道绕过鉴权。
 func (g *guard) isTrustedLoopback(r *http.Request) bool {
 	if !isLoopback(r) {
 		return false
@@ -224,18 +264,23 @@ func (g *guard) isTrustedLoopback(r *http.Request) bool {
 	allowed := g.allowedHosts
 	extra := g.extraHosts
 	g.bindMu.RUnlock()
+	hasProxyHdr := r.Header.Get("X-Forwarded-For") != "" ||
+		r.Header.Get("X-Real-IP") != "" ||
+		r.Header.Get("CF-Connecting-IP") != "" ||
+		r.Header.Get("Forwarded") != ""
+	// UI 热配置的 extra_hosts 面向外部穿透/反代，不受 config.json 默认 require_auth_for_proxy=false 豁免
+	if len(extra) > 0 {
+		if matchesAllowedHost(r.Host, extra) || hasProxyHdr {
+			return false
+		}
+	}
 	if !reqProxyAuth {
 		return true
 	}
-	if r.Header.Get("X-Forwarded-For") != "" ||
-		r.Header.Get("X-Real-IP") != "" ||
-		r.Header.Get("CF-Connecting-IP") != "" {
+	if hasProxyHdr {
 		return false
 	}
 	if len(allowed) > 0 && matchesAllowedHost(r.Host, allowed) {
-		return false
-	}
-	if len(extra) > 0 && matchesAllowedHost(r.Host, extra) {
 		return false
 	}
 	return true
@@ -551,11 +596,22 @@ func (g *guard) hostAllowed(hostport string) bool {
 		host = strings.ToLower(strings.Trim(h, "[]"))
 		port = p
 	} else {
-		// 无端口形式（仅允许 80/443 默认端口或 allowed_hosts 中显式登记的主机名）
-		if strings.Contains(hostport, ":") && !strings.HasPrefix(hostport, "[") {
-			return false
+		// 无端口形式：方括号 IPv6 必须成对闭合，其余形式不得含孤立冒号或方括号
+		if strings.HasPrefix(hostport, "[") || strings.HasSuffix(hostport, "]") {
+			if !strings.HasPrefix(hostport, "[") || !strings.HasSuffix(hostport, "]") {
+				return false
+			}
+			inner := hostport[1 : len(hostport)-1]
+			if inner == "" || strings.ContainsAny(inner, "[]") {
+				return false
+			}
+			host = strings.ToLower(inner)
+		} else {
+			if strings.ContainsAny(hostport, ":[]") {
+				return false
+			}
+			host = strings.ToLower(hostport)
 		}
-		host = strings.ToLower(strings.Trim(hostport, "[]"))
 		port = ""
 	}
 	if host == "" {
@@ -605,11 +661,14 @@ func (g *guard) hostAllowed(hostport string) bool {
 }
 
 func matchesAllowedHost(hostport string, allowed map[string]struct{}) bool {
-	low := strings.ToLower(strings.TrimSpace(hostport))
-	if _, ok := allowed[low]; ok {
+	norm := normalizeHostEntry(hostport)
+	if norm == "" {
+		return false
+	}
+	if _, ok := allowed[norm]; ok {
 		return true
 	}
-	if h, _, err := net.SplitHostPort(low); err == nil {
+	if h, _, err := net.SplitHostPort(norm); err == nil {
 		h = strings.Trim(h, "[]")
 		if _, ok := allowed[h]; ok {
 			return true
@@ -629,6 +688,10 @@ func (g *guard) originAllowed(r *http.Request) bool {
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
+		return false
+	}
+	// 仅允许 http/https Origin，防止非 Web 协议头混入
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
 	if g.devOrigin != "" && origin == g.devOrigin {

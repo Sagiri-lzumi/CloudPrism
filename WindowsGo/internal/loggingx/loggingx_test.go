@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,5 +147,22 @@ func TestHandleConcurrentSafety(t *testing.T) {
 		if err := h.Handle(ctx, r); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestRedactMessageAndStringer 验证日志正文 r.Message 与 fmt.Stringer 属性中的敏感查询参数也会被打码。
+func TestRedactMessageAndStringer(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(&redactHandler{Handler: slog.NewTextHandler(&buf, nil)})
+	u, _ := url.Parse("https://example.com/s/abc/a.mp4?mt=deadbeef1234&access_token=topsecret")
+	log.Info("请求失败 https://127.0.0.1:7840/?token=mysecret999", "target", u)
+	out := buf.String()
+	for _, secret := range []string{"mysecret999", "deadbeef1234", "topsecret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("日志泄漏敏感值 %q: %s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "token=****") || !strings.Contains(out, "mt=****") || !strings.Contains(out, "access_token=****") {
+		t.Errorf("预期敏感查询参数被打码，实得: %s", out)
 	}
 }

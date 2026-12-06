@@ -212,13 +212,16 @@ func (s *Server) ConfiguredPort() int {
 }
 
 // ConfigureProxy 注入来自 config.json 的穿透白名单域名与反向代理安全策略。
-// 可在 Listen 之前或之后调用。
+// 可在 Listen 之前或之后调用；若 netMgr 已初始化则立即触发对账刷新访问令牌状态。
 func (s *Server) ConfigureProxy(allowedHosts []string, trustProxy, requireAuthForProxy bool) {
 	s.allowedHosts = append([]string(nil), allowedHosts...)
 	s.trustProxyHeaders = trustProxy
 	s.proxyAuthEnabled = requireAuthForProxy
 	if s.guard != nil {
 		s.guard.configureProxy(s.allowedHosts, trustProxy, requireAuthForProxy)
+	}
+	if s.netMgr != nil {
+		s.netMgr.Reconcile()
 	}
 }
 
@@ -946,7 +949,7 @@ func (s *Server) rotateAccessToken() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.guard != nil && (s.NetworkActiveCount() > 0 || s.proxyAuthEnabled) {
+	if s.guard != nil && (s.NetworkActiveCount() > 0 || s.proxyAuthEnabled || s.guard.proxyAuthRequired() || s.guard.hasExtraHosts()) {
 		s.guard.setToken(tok)
 	}
 	s.kickRemoteSSE()
@@ -1051,16 +1054,35 @@ func (s *Server) collect(name string, data any) {
 	}
 }
 
+const (
+	// maxRemoteSSEClients 限制远端并发 SSE 连接数，防止耗尽连接与拖慢 collect 广播；
+	// maxTotalSSEClients 为含本机在内的总上限，保证远端打满时本机控制台仍可接入。
+	maxRemoteSSEClients = 64
+	maxTotalSSEClients  = 128
+	sseWriteTimeout     = 10 * time.Second
+)
+
+func writeSSEWithDeadline(w http.ResponseWriter, flusher http.Flusher, writeFn func() error) error {
+	rc := http.NewResponseController(w)
+	// 单次写出设定上限防止慢/卡死 TCP 无限挂死 goroutine；写完立刻复位避免影响 15s 空闲心跳。
+	_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	err := writeFn()
+	if err == nil {
+		flusher.Flush()
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+	return err
+}
+
 func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev event) error {
 	var dataBytes []byte
 	if ev.data != nil {
 		dataBytes, _ = json.Marshal(ev.data)
 	}
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, string(dataBytes)); err != nil {
+	return writeSSEWithDeadline(w, flusher, func() error {
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, string(dataBytes))
 		return err
-	}
-	flusher.Flush()
-	return nil
+	})
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -1069,17 +1091,30 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "SSE 不支持", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	// 禁止 Nginx / 反向代理缓冲 SSE 事件流，保证状态帧与操作进度实时到达
-	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch := make(chan event, 8)
 	ctrl := make(chan event, 32)
 	isLocal := s.guard == nil || s.guard.isTrustedLoopback(r)
 	client := &sseClient{isLocal: isLocal, ctrl: ctrl, done: make(chan struct{})}
 	s.mu.Lock()
+	if len(s.clients) >= maxTotalSSEClients {
+		s.mu.Unlock()
+		http.Error(w, "实时事件连接数已达上限", http.StatusServiceUnavailable)
+		return
+	}
+	if !isLocal {
+		remoteCnt := 0
+		for _, c := range s.clients {
+			if c != nil && !c.isLocal {
+				remoteCnt++
+			}
+		}
+		if remoteCnt >= maxRemoteSSEClients {
+			s.mu.Unlock()
+			http.Error(w, "远端实时事件连接数已达上限", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	s.clients[ch] = client
 	s.mu.Unlock()
 	defer func() {
@@ -1088,8 +1123,17 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	// 禁止 Nginx / 反向代理缓冲 SSE 事件流，保证状态帧与操作进度实时到达
+	w.Header().Set("X-Accel-Buffering", "no")
+
 	// 声明浏览器默认重连退避（2 秒），并立即发一帧完整真实快照（带齐终态任务，绝不发空帧）。
-	if _, err := fmt.Fprint(w, "retry: 2000\n\n"); err != nil {
+	if err := writeSSEWithDeadline(w, flusher, func() error {
+		_, err := fmt.Fprint(w, "retry: 2000\n\n")
+		return err
+	}); err != nil {
 		return
 	}
 	if err := writeSSEEvent(w, flusher, event{name: "st:frame", data: s.buildFrame()}); err != nil {
@@ -1125,10 +1169,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-keepalive.C:
-			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+			if err := writeSSEWithDeadline(w, flusher, func() error {
+				_, err := fmt.Fprint(w, ": keepalive\n\n")
+				return err
+			}); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }
@@ -1203,6 +1249,8 @@ func (s *Server) registerStatic(mux *http.ServeMux) {
 						w.Header().Set("ETag", etag)
 						if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 							matchIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+							// 与 200 响应保持一致，通知中间缓存按 Accept-Encoding 区分表示
+							w.Header().Add("Vary", "Accept-Encoding")
 							w.WriteHeader(http.StatusNotModified)
 							return
 						}
@@ -1325,6 +1373,13 @@ func (s *Server) wrapJSON(h func(*http.Request, []byte) (any, error)) http.Handl
 // 暂存文件的回收**不在这里做**：任务入队是异步的，本函数返回时任务尚未读取
 // 本地文件。回收由任务终态回调 appstate.reapStagedUpload 负责；只有入队失败
 // 的分支才由本函数兜底清理。
+const (
+	maxUploadRemoteDirBytes = 64 << 10 // remoteDir 字段上限（超出报错而非静默截断）
+	maxUploadPathsBytes     = 16 << 20 // paths 清单字段上限（超出报错而非静默截断）
+	maxUploadFileParts      = 10000    // 单次上传最多允许的文件数
+	maxUploadTotalParts     = 10064    // 单次上传最多允许的 multipart 总段数
+)
+
 // handleUpload 处理浏览器 multipart 上传：直接通过 MultipartReader 流式写入
 // data/tmp/ 暂存目录（绝不经 ParseMultipartForm 溢出系统 %TEMP%，且内存 O(1)），
 // 兼容任意字段顺序（先落临时名再按 paths 原子归位到嵌套目录），再经 UploadPaths 入队。
@@ -1373,9 +1428,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		filename string
 	}
 	var (
-		remoteDir string
-		rawPaths  string
-		staged    []rawStaged
+		remoteDir  string
+		rawPaths   string
+		staged     []rawStaged
+		totalParts int
 	)
 
 	for {
@@ -1387,25 +1443,44 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, nil, fmt.Errorf("读取上传流失败: %w", perr))
 			return
 		}
+		totalParts++
+		if totalParts > maxUploadTotalParts {
+			_ = part.Close()
+			s.writeJSON(w, nil, fmt.Errorf("单次上传段数超过上限（%d）", maxUploadFileParts))
+			return
+		}
 		field := part.FormName()
 		switch field {
 		case "remoteDir":
-			b, rerr := io.ReadAll(io.LimitReader(part, 64<<10))
+			b, rerr := io.ReadAll(io.LimitReader(part, maxUploadRemoteDirBytes+1))
 			_ = part.Close()
 			if rerr != nil {
 				s.writeJSON(w, nil, fmt.Errorf("读取目标目录失败: %w", rerr))
 				return
 			}
+			if len(b) > maxUploadRemoteDirBytes {
+				s.writeJSON(w, nil, fmt.Errorf("目标目录路径超过长度上限"))
+				return
+			}
 			remoteDir = string(b)
 		case "paths":
-			b, rerr := io.ReadAll(io.LimitReader(part, 16<<20))
+			b, rerr := io.ReadAll(io.LimitReader(part, maxUploadPathsBytes+1))
 			_ = part.Close()
 			if rerr != nil {
 				s.writeJSON(w, nil, fmt.Errorf("读取路径清单失败: %w", rerr))
 				return
 			}
+			if len(b) > maxUploadPathsBytes {
+				s.writeJSON(w, nil, fmt.Errorf("上传路径清单超过大小上限"))
+				return
+			}
 			rawPaths = string(b)
 		case "files":
+			if len(staged) >= maxUploadFileParts {
+				_ = part.Close()
+				s.writeJSON(w, nil, fmt.Errorf("单次上传文件数超过上限（%d）", maxUploadFileParts))
+				return
+			}
 			tmpFile := filepath.Join(incomingDir, fmt.Sprintf("%d", len(staged)))
 			dst, cerr := os.Create(tmpFile)
 			if cerr != nil {
@@ -1516,6 +1591,23 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 //
 // 非法路径返回错误：调用方整体拒绝本次上传，不做「丢掉这段路径继续传」的降级，
 // 否则用户会得到一棵缺目录的密库树却毫无提示。
+// isWindowsReservedName 判断单段文件名是否命中 Windows DOS 保留设备名
+// （如 CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名或尾部空格/点的变体）。
+func isWindowsReservedName(seg string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(seg), " .")
+	if trimmed == "" {
+		return false
+	}
+	stem, _, _ := strings.Cut(trimmed, ".")
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
 func resolveStageRel(rels []string, i int, filename string) (string, error) {
 	rel := ""
 	if i < len(rels) {
@@ -1528,9 +1620,15 @@ func resolveStageRel(rels []string, i int, filename string) (string, error) {
 	if rel != "" {
 		return rel, nil
 	}
+	if strings.ContainsRune(filename, 0) {
+		return "", errors.New("文件名含 NUL")
+	}
 	base := filepath.Base(filepath.Clean(filename))
 	if base == "." || base == ".." || base == string(filepath.Separator) || base == "" || strings.ContainsRune(base, ':') {
 		return "", errors.New("无法从文件名推出可用名称")
+	}
+	if isWindowsReservedName(base) {
+		return "", fmt.Errorf("文件名使用了 Windows 保留设备名: %q", base)
 	}
 	return base, nil
 }
@@ -1570,6 +1668,9 @@ func sanitizeUploadRel(raw string) (string, error) {
 			continue // 冗余段直接丢弃
 		case "..":
 			return "", errors.New("路径含上跳段 ..")
+		}
+		if isWindowsReservedName(seg) {
+			return "", fmt.Errorf("路径含 Windows 保留设备名: %q", seg)
 		}
 		segs = append(segs, seg)
 	}

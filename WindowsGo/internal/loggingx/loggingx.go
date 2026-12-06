@@ -9,6 +9,7 @@ package loggingx
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -64,9 +65,10 @@ type redactHandler struct {
 	slog.Handler
 }
 
-// Handle 清洗记录属性后交给被包装 handler。
+// Handle 清洗记录消息与属性后交给被包装 handler。
 func (h *redactHandler) Handle(ctx context.Context, r slog.Record) error {
-	clean := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	msg := sensitiveQueryRe.ReplaceAllString(r.Message, "${1}****")
+	clean := slog.NewRecord(r.Time, r.Level, msg, r.PC)
 	r.Attrs(func(a slog.Attr) bool {
 		clean.AddAttrs(redact(a))
 		return true
@@ -122,10 +124,20 @@ func redact(a slog.Attr) slog.Attr {
 			return slog.Attr{Key: a.Key, Value: slog.StringValue(replaced)}
 		}
 	case slog.KindAny:
-		if err, ok := v.Any().(error); ok && err != nil {
-			s := err.Error()
-			if replaced := sensitiveQueryRe.ReplaceAllString(s, "${1}****"); replaced != s {
-				return slog.Attr{Key: a.Key, Value: slog.StringValue(replaced)}
+		switch val := v.Any().(type) {
+		case error:
+			if val != nil {
+				s := val.Error()
+				if replaced := sensitiveQueryRe.ReplaceAllString(s, "${1}****"); replaced != s {
+					return slog.Attr{Key: a.Key, Value: slog.StringValue(replaced)}
+				}
+			}
+		case fmt.Stringer:
+			if val != nil {
+				s := val.String()
+				if replaced := sensitiveQueryRe.ReplaceAllString(s, "${1}****"); replaced != s {
+					return slog.Attr{Key: a.Key, Value: slog.StringValue(replaced)}
+				}
 			}
 		}
 	}

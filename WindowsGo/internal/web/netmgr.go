@@ -202,9 +202,11 @@ func newNetManager(srv *Server, lan *bind.Lan, log *slog.Logger) *netManager {
 }
 
 // SetExtraHosts 保存并热生效动态额外 Host/NAT 端口映射白名单（无需重启程序）。
+// 同时触发一次对账，确保在未开启局域网网卡时也为反代/隧道域名启用或撤销访问令牌。
 func (m *netManager) SetExtraHosts(hosts []string) error {
 	m.reconcileMu.Lock()
 	defer m.reconcileMu.Unlock()
+	hadExtra := m.srv != nil && m.srv.guard != nil && m.srv.guard.hasExtraHosts()
 	if m.lan != nil {
 		if err := m.lan.SaveExtraHosts(hosts); err != nil {
 			return err
@@ -213,6 +215,11 @@ func (m *netManager) SetExtraHosts(hosts []string) error {
 	}
 	if m.srv != nil && m.srv.guard != nil {
 		m.srv.guard.setExtraHosts(hosts)
+	}
+	m.reconcileLocked()
+	// 清空或缩减额外放行域名后踢断存量远端 SSE，防止已移除域名的连接继续收帧
+	if hadExtra && m.srv != nil {
+		m.srv.kickRemoteSSE()
 	}
 	return nil
 }
@@ -363,10 +370,12 @@ func (m *netManager) reconcileLocked() {
 		}
 	}
 
-	// 只要启用了任意一张非回环网卡或开启了反代鉴权，就必须先拿到有效访问令牌（fail-closed）
+	// 只要启用了任意一张非回环网卡、开启了反代鉴权或配置了额外放行域名，就必须拿到有效访问令牌（fail-closed）
+	proxyAuth := m.srv.guard.proxyAuthRequired() || m.srv.proxyAuthEnabled
+	hasExtra := m.srv.guard.hasExtraHosts()
 	var activeTok string
 	var tokErr error
-	if enabledAny || m.srv.proxyAuthEnabled {
+	if enabledAny || proxyAuth || hasExtra {
 		if m.lan != nil {
 			activeTok, tokErr = m.lan.Token()
 		}
@@ -482,7 +491,7 @@ func (m *netManager) reconcileLocked() {
 	for _, b := range m.bindings {
 		activeHP = append(activeHP, hostPort{host: b.ip, port: b.port})
 	}
-	hasRemote := len(activeHP) > 0 || m.srv.proxyAuthEnabled
+	hasRemote := len(activeHP) > 0 || proxyAuth || hasExtra
 	m.mu.Unlock()
 
 	for _, b := range staleOpened {

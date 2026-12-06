@@ -1,7 +1,12 @@
 package web
 
 import (
+	"bytes"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +43,8 @@ func TestSanitizeUploadRel(t *testing.T) {
 		{"UNC 路径", "//server/share/a.txt", "", true},
 		{"反斜杠绕过上跳", `..\a.txt`, "", true},
 		{"含 NUL", "a\x00b.txt", "", true},
+		{"Windows 保留设备名 CON", "dir/CON.txt", "", true},
+		{"Windows 保留设备名 NUL", "nul", "", true},
 	}
 
 	for _, c := range cases {
@@ -76,6 +83,8 @@ func TestResolveStageRel(t *testing.T) {
 		{"非法路径整体拒绝", []string{"../x"}, 0, "x", "", true},
 		{"文件名含目录分隔符只取末段", []string{""}, 0, "evil/../f.txt", "f.txt", false},
 		{"文件名退化为点则报错", []string{""}, 0, ".", "", true},
+		{"回退文件名含 NUL 报错", nil, 0, "bad\x00.txt", "", true},
+		{"回退文件名保留设备名报错", nil, 0, "COM1.log", "", true},
 	}
 
 	for _, c := range cases {
@@ -115,5 +124,24 @@ func TestStageLayoutMirrorsRelativePath(t *testing.T) {
 	}
 	if inside != filepath.FromSlash(rel) {
 		t.Fatalf("暂存相对路径 = %q, 期望 %q", inside, filepath.FromSlash(rel))
+	}
+}
+
+// TestHandleUploadRejectsOversizedRemoteDir 验证 remoteDir 超过上限时显式报错，绝不静默截断。
+func TestHandleUploadRejectsOversizedRemoteDir(t *testing.T) {
+	t.Setenv("CLOUDPRISM_DATA_DIR", t.TempDir())
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("remoteDir", strings.Repeat("a", maxUploadRemoteDirBytes+10))
+	fw, _ := mw.CreateFormFile("files", "a.txt")
+	_, _ = fw.Write([]byte("hi"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/transfer/upload", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	(&Server{}).handleUpload(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "长度上限") {
+		t.Fatalf("超长 remoteDir 应返回 400 报错而非截断，实得 %d: %s", rec.Code, rec.Body.String())
 	}
 }

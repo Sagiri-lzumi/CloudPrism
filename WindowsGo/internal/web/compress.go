@@ -17,6 +17,7 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -69,12 +70,14 @@ func acceptsGzip(r *http.Request) bool {
 	return false
 }
 
-// qZero 判断参数串里有没有 q=0（表示显式拒绝该编码）。
+// qZero 判断参数串里有没有 q=0 / q=0.0 / q=0.000（表示显式拒绝该编码）。
 func qZero(params string) bool {
 	for _, p := range strings.Split(params, ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
-		if ok && strings.EqualFold(strings.TrimSpace(k), "q") && strings.TrimSpace(v) == "0" {
-			return true
+		if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+			if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+				return true
+			}
 		}
 	}
 	return false

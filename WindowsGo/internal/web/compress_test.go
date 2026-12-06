@@ -50,6 +50,8 @@ func TestAcceptsGzip(t *testing.T) {
 		{"", false},
 		{"deflate, br", false},
 		{"gzip;q=0", false},          // 显式拒绝
+		{"gzip;q=0.0", false},        // RFC 9110 等价于 0
+		{"gzip;q=0.000", false},      // 三位小数 0
 		{"deflate, gzip;q=0", false}, // 其它编码接受但 gzip 被拒
 		{"gzip;q=0.5", true},         // 只要不是 0 就接受
 	}

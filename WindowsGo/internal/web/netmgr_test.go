@@ -558,7 +558,7 @@ func TestStaticETagNotModified(t *testing.T) {
 		t.Fatalf("非 hashed 静态资源 Cache-Control 应为 no-cache，实得 %q", cc)
 	}
 
-	// 2. 带 If-None-Match 二次请求返回 304 且响应体为空
+	// 2. 带 If-None-Match 二次请求返回 304、响应体为空且保留 Vary: Accept-Encoding
 	req2 := httptest.NewRequest(http.MethodGet, "/manifest.json", nil)
 	req2.Header.Set("If-None-Match", etag)
 	rec2 := httptest.NewRecorder()
@@ -568,6 +568,9 @@ func TestStaticETagNotModified(t *testing.T) {
 	}
 	if rec2.Body.Len() != 0 {
 		t.Fatalf("304 响应体应为空，实得 %d", rec2.Body.Len())
+	}
+	if vary := rec2.Header().Get("Vary"); !strings.Contains(vary, "Accept-Encoding") {
+		t.Fatalf("304 响应应保留 Vary: Accept-Encoding，实得 %q", vary)
 	}
 
 	// 3. /assets/ 下构建哈希产物保持 immutable 强缓存，index.html 保持 no-store
@@ -580,5 +583,55 @@ func TestStaticETagNotModified(t *testing.T) {
 	mux.ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "/", nil))
 	if cc := rec4.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
 		t.Fatalf("index.html 应保持 no-store，实得 %q", cc)
+	}
+}
+
+// TestNetManagerExtraHostsActivatesTokenWithoutLAN 验证仅配置 extra_hosts（未启用任何 LAN 网卡）时：
+// SetExtraHosts 会立即触发对账启用 guard.token，经回环反代进入的请求必须携带令牌且受 localOnlyPaths 保护；
+// 清空 extra_hosts 后 guard.token 恢复为空（fail-closed）。
+func TestNetManagerExtraHostsActivatesTokenWithoutLAN(t *testing.T) {
+	srv, lan, nm, _ := newTestNetEnv(t)
+	defer nm.Stop()
+	nm.ifaceScan = func() []sysIface { return nil }
+
+	if err := nm.SetExtraHosts([]string{"cloud.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := lan.Token()
+	if err != nil || tok == "" {
+		t.Fatalf("配置 extra_hosts 后应有有效令牌: %v", err)
+	}
+	if srv.guard.getToken() != tok {
+		t.Fatalf("SetExtraHosts 后 guard.token 未热刷新")
+	}
+
+	h := srv.guard.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	reqNoTok := httptest.NewRequest(http.MethodPost, "/api/app/quit", nil)
+	reqNoTok.RemoteAddr = "127.0.0.1:45678"
+	reqNoTok.Host = "cloud.example.com"
+	recNoTok := httptest.NewRecorder()
+	h.ServeHTTP(recNoTok, reqNoTok)
+	if recNoTok.Code != http.StatusUnauthorized {
+		t.Fatalf("无令牌经 extra_hosts 应 401，实得 %d", recNoTok.Code)
+	}
+
+	reqLocalOnly := httptest.NewRequest(http.MethodPost, "/api/app/quit", nil)
+	reqLocalOnly.RemoteAddr = "127.0.0.1:45678"
+	reqLocalOnly.Host = "cloud.example.com"
+	reqLocalOnly.Header.Set("Authorization", "Bearer "+tok)
+	recLocalOnly := httptest.NewRecorder()
+	h.ServeHTTP(recLocalOnly, reqLocalOnly)
+	if recLocalOnly.Code != http.StatusForbidden {
+		t.Fatalf("持令牌经 extra_hosts 访问 localOnlyPaths 应 403，实得 %d", recLocalOnly.Code)
+	}
+
+	// 清空 extra_hosts 后恢复纯本机 fail-closed（空令牌）
+	if err := nm.SetExtraHosts(nil); err != nil {
+		t.Fatal(err)
+	}
+	if srv.guard.getToken() != "" {
+		t.Fatalf("清空 extra_hosts 且无活跃网卡时 guard.token 应置空，实得 %q", srv.guard.getToken())
 	}
 }
